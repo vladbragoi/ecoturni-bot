@@ -1,11 +1,10 @@
 /**
- * Provider-agnostic Free LLM Router.
- * Primary: Google Gemini Interactions API (@google/genai >= 3.8.0, default `gemini-helium`, natively multimodal).
+ * Provider-agnostic Free LLM Router (Edge-optimized, zero heavy SDK overhead).
+ * Primary: Google Gemini Interactions API v1 (default `gemini-helium`, natively multimodal).
  * Fallback: OpenRouter Free Tier (open models via OpenAI-compatible chat completions).
  * All structured outputs are strictly validated with Zod 4.5+.
  */
 
-import { GoogleGenAI } from "@google/genai";
 import { z } from "zod";
 import type { MediaAttachment } from "../types/channel.js";
 import type { ExtractedMunicipalSchedule } from "../types/domain.js";
@@ -192,6 +191,33 @@ export interface LLMRouterConfig {
   openRouterModel?: string;
 }
 
+interface GeminiInteractionResponse {
+  output_text?: string;
+  steps?: Array<{
+    type?: string;
+    content?: Array<{ type?: string; text?: string }>;
+  }>;
+}
+
+function extractGeminiOutputText(data: GeminiInteractionResponse): string {
+  if (typeof data.output_text === "string" && data.output_text.trim()) {
+    return data.output_text;
+  }
+  const steps = data.steps ?? [];
+  const textParts: string[] = [];
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const step = steps[i];
+    if (step?.type !== "model_output") continue;
+    for (const part of step.content ?? []) {
+      if (part.type === "text" && typeof part.text === "string") {
+        textParts.push(part.text);
+      }
+    }
+    if (textParts.length > 0) break;
+  }
+  return textParts.join("");
+}
+
 function extractJsonObject(raw: string): unknown {
   const trimmed = raw.trim();
   try {
@@ -230,8 +256,6 @@ export class FreeLLMRouter implements LLMClient {
     media?: MediaAttachment;
     jsonSchema?: Record<string, unknown>;
   }): Promise<string> {
-    const ai = new GoogleGenAI({ apiKey: this.geminiApiKey });
-
     const inputParts: Array<Record<string, unknown>> = [
       { type: "text", text: params.prompt },
     ];
@@ -258,10 +282,22 @@ export class FreeLLMRouter implements LLMClient {
       };
     }
 
-    const interaction = await ai.interactions.create(
-      requestBody as unknown as Parameters<typeof ai.interactions.create>[0]
-    );
-    const text = (interaction as { output_text?: string | null }).output_text;
+    const resp = await fetch("https://generativelanguage.googleapis.com/v1/interactions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": this.geminiApiKey,
+      },
+      body: JSON.stringify(requestBody),
+    });
+
+    if (!resp.ok) {
+      const errBody = await resp.text();
+      throw new Error(`Gemini Interactions HTTP ${resp.status}: ${errBody.slice(0, 200)}`);
+    }
+
+    const data = (await resp.json()) as GeminiInteractionResponse;
+    const text = extractGeminiOutputText(data);
     if (!text) {
       throw new Error("Gemini returned empty output_text");
     }

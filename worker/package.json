@@ -13,12 +13,12 @@
     "db:migrate:remote": "wrangler d1 migrations apply ecoturni-db --remote"
   },
   "dependencies": {
-    "@google/genai": "^3.8.0",
     "hono": "^4.10.0",
     "zod": "^4.5.0"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.0.0",
+    "@types/node": "^22.0.0",
     "typescript": "^5.8.0",
     "vitest": "^4.1.0",
     "wrangler": "^4.40.0"
