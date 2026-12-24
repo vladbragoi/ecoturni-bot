@@ -1,0 +1,486 @@
+/**
+ * Provider-agnostic Free LLM Router.
+ * Primary: Google Gemini Interactions API (@google/genai >= 3.8.0, default `gemini-helium`, natively multimodal).
+ * Fallback: OpenRouter Free Tier (open models via OpenAI-compatible chat completions).
+ * All structured outputs are strictly validated with Zod 4.5+.
+ */
+
+import { GoogleGenAI } from "@google/genai";
+import { z } from "zod";
+import type { MediaAttachment } from "../types/channel.js";
+import type { ExtractedMunicipalSchedule } from "../types/domain.js";
+
+// --- ZOD SCHEMAS FOR STRICT STRUCTURED OUTPUTS ---
+
+export const CensusReplySchema = z.object({
+  understood: z.boolean(),
+  participates: z.boolean().nullable(),
+  householdLabel: z.string().nullable().default(null),
+  sharedWithNames: z.array(z.string()).default([]),
+  isPrimaryContact: z.boolean().default(true),
+  notifyAllMembers: z.boolean().default(false),
+  clarificationQuestion: z.string().nullable().default(null),
+});
+
+export type ParsedCensusReply = z.infer<typeof CensusReplySchema>;
+
+export const MunicipalScheduleSchema = z.object({
+  municipality: z.string().min(1),
+  rules: z
+    .array(
+      z.object({
+        weekday: z.number().int().min(0).max(6),
+        binName: z.string().min(1),
+        frequency: z.enum(["weekly", "biweekly_even", "biweekly_odd"]).default("weekly"),
+        notes: z.string().nullable().optional(),
+      })
+    )
+    .min(1),
+  holidays: z
+    .array(
+      z.object({
+        originalDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+        movedToDate: z
+          .string()
+          .regex(/^\d{4}-\d{2}-\d{2}$/)
+          .nullable(),
+        binName: z.string().nullable().optional(),
+        note: z.string().min(1),
+      })
+    )
+    .default([]),
+  wasteRulesSummary: z.string().default(""),
+});
+
+export const UserIntentSchema = z.object({
+  intent: z.enum([
+    "today_shift",
+    "my_next_shift",
+    "upcoming_shifts",
+    "request_swap",
+    "accept_swap",
+    "reject_swap",
+    "mark_done",
+    "waste_question",
+    "census_update",
+    "municipal_schedule",
+    "show_calendar_link",
+    "help",
+    "unknown",
+  ]),
+  targetHouseholdHint: z.string().nullable().default(null),
+  wasteItemQuery: z.string().nullable().default(null),
+  conversationalReply: z.string().nullable().default(null),
+});
+
+export type ParsedUserIntent = z.infer<typeof UserIntentSchema>;
+
+// --- JSON SCHEMAS FOR PROVIDER STRUCTURED OUTPUTS ---
+
+const CENSUS_JSON_SCHEMA = {
+  type: "object",
+  properties: {
+    understood: { type: "boolean" },
+    participates: { type: ["boolean", "null"] },
+    householdLabel: { type: ["string", "null"] },
+    sharedWithNames: { type: "array", items: { type: "string" } },
+    isPrimaryContact: { type: "boolean" },
+    notifyAllMembers: { type: "boolean" },
+    clarificationQuestion: { type: ["string", "null"] },
+  },
+  required: ["understood", "participates"],
+};
+
+const SCHEDULE_JSON_SCHEMA = {
+  type: "object",
+  properties: {
+    municipality: { type: "string" },
+    rules: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          weekday: { type: "integer", minimum: 0, maximum: 6 },
+          binName: { type: "string" },
+          frequency: {
+            type: "string",
+            enum: ["weekly", "biweekly_even", "biweekly_odd"],
+          },
+          notes: { type: ["string", "null"] },
+        },
+        required: ["weekday", "binName", "frequency"],
+      },
+    },
+    holidays: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          originalDate: { type: "string" },
+          movedToDate: { type: ["string", "null"] },
+          binName: { type: ["string", "null"] },
+          note: { type: "string" },
+        },
+        required: ["originalDate", "movedToDate", "note"],
+      },
+    },
+    wasteRulesSummary: { type: "string" },
+  },
+  required: ["municipality", "rules", "holidays", "wasteRulesSummary"],
+};
+
+const INTENT_JSON_SCHEMA = {
+  type: "object",
+  properties: {
+    intent: {
+      type: "string",
+      enum: [
+        "today_shift",
+        "my_next_shift",
+        "upcoming_shifts",
+        "request_swap",
+        "accept_swap",
+        "reject_swap",
+        "mark_done",
+        "waste_question",
+        "census_update",
+        "municipal_schedule",
+        "show_calendar_link",
+        "help",
+        "unknown",
+      ],
+    },
+    targetHouseholdHint: { type: ["string", "null"] },
+    wasteItemQuery: { type: ["string", "null"] },
+    conversationalReply: { type: ["string", "null"] },
+  },
+  required: ["intent"],
+};
+
+export interface LLMClient {
+  readonly isConfigured: boolean;
+  parseCensusReply(params: {
+    senderName: string;
+    messageText: string;
+    otherMemberNames: string[];
+    media?: MediaAttachment;
+  }): Promise<ParsedCensusReply>;
+  extractMunicipalSchedule(params: {
+    messageText: string;
+    currentYear: number;
+    media?: MediaAttachment;
+  }): Promise<ExtractedMunicipalSchedule>;
+  classifyWasteItem(params: {
+    queryText: string;
+    municipality: string | null;
+    wasteRulesText: string | null;
+    media?: MediaAttachment;
+  }): Promise<string>;
+  parseUserIntent(params: {
+    messageText: string;
+    hasMedia: boolean;
+    mediaKind?: MediaAttachment["kind"];
+    hasPendingSwapForUser: boolean;
+    media?: MediaAttachment;
+  }): Promise<ParsedUserIntent>;
+}
+
+export interface LLMRouterConfig {
+  geminiApiKey?: string;
+  geminiModel?: string;
+  openRouterApiKey?: string;
+  openRouterModel?: string;
+}
+
+function extractJsonObject(raw: string): unknown {
+  const trimmed = raw.trim();
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const start = trimmed.indexOf("{");
+    const end = trimmed.lastIndexOf("}");
+    if (start !== -1 && end > start) {
+      return JSON.parse(trimmed.slice(start, end + 1));
+    }
+    throw new Error("LLM response did not contain valid JSON");
+  }
+}
+
+export class FreeLLMRouter implements LLMClient {
+  private readonly geminiApiKey: string;
+  private readonly geminiModel: string;
+  private readonly openRouterApiKey: string;
+  private readonly openRouterModel: string;
+
+  constructor(cfg: LLMRouterConfig) {
+    this.geminiApiKey = (cfg.geminiApiKey ?? "").trim();
+    this.geminiModel = (cfg.geminiModel ?? "gemini-helium").trim() || "gemini-helium";
+    this.openRouterApiKey = (cfg.openRouterApiKey ?? "").trim();
+    this.openRouterModel =
+      (cfg.openRouterModel ?? "openrouter/free").trim() || "openrouter/free";
+  }
+
+  get isConfigured(): boolean {
+    return Boolean(this.geminiApiKey || this.openRouterApiKey);
+  }
+
+  private async callGemini(params: {
+    systemInstruction: string;
+    prompt: string;
+    media?: MediaAttachment;
+    jsonSchema?: Record<string, unknown>;
+  }): Promise<string> {
+    const ai = new GoogleGenAI({ apiKey: this.geminiApiKey });
+
+    const inputParts: Array<Record<string, unknown>> = [
+      { type: "text", text: params.prompt },
+    ];
+    if (params.media) {
+      inputParts.push({
+        type: params.media.kind,
+        data: params.media.dataBase64,
+        mime_type: params.media.mimeType,
+      });
+    }
+
+    const requestBody: Record<string, unknown> = {
+      model: this.geminiModel,
+      system_instruction: params.systemInstruction,
+      input: inputParts,
+      store: false,
+    };
+
+    if (params.jsonSchema) {
+      requestBody.response_format = {
+        type: "text",
+        mime_type: "application/json",
+        schema: params.jsonSchema,
+      };
+    }
+
+    const interaction = await ai.interactions.create(
+      requestBody as unknown as Parameters<typeof ai.interactions.create>[0]
+    );
+    const text = (interaction as { output_text?: string | null }).output_text;
+    if (!text) {
+      throw new Error("Gemini returned empty output_text");
+    }
+    return text;
+  }
+
+  private async callOpenRouter(params: {
+    systemInstruction: string;
+    prompt: string;
+    media?: MediaAttachment;
+    expectJson?: boolean;
+  }): Promise<string> {
+    const userContent: Array<Record<string, unknown>> = [
+      { type: "text", text: params.prompt },
+    ];
+    if (params.media && params.media.kind === "image") {
+      userContent.push({
+        type: "image_url",
+        image_url: {
+          url: `data:${params.media.mimeType};base64,${params.media.dataBase64}`,
+        },
+      });
+    }
+
+    const payload: Record<string, unknown> = {
+      model: this.openRouterModel,
+      messages: [
+        { role: "system", content: params.systemInstruction },
+        { role: "user", content: userContent },
+      ],
+      temperature: 0.1,
+    };
+
+    if (params.expectJson) {
+      payload.response_format = { type: "json_object" };
+    }
+
+    const resp = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${this.openRouterApiKey}`,
+        "Content-Type": "application/json",
+        "HTTP-Referer": "https://github.com/vladbragoi/ecoturni-bot",
+        "X-Title": "EcoTurni Bot",
+      },
+      body: JSON.stringify(payload),
+    });
+
+    if (!resp.ok) {
+      const errBody = await resp.text();
+      throw new Error(`OpenRouter HTTP ${resp.status}: ${errBody.slice(0, 200)}`);
+    }
+
+    const data = (await resp.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const content = data.choices?.[0]?.message?.content;
+    if (!content) {
+      throw new Error("OpenRouter returned empty content");
+    }
+    return content;
+  }
+
+  private async generate(params: {
+    systemInstruction: string;
+    prompt: string;
+    media?: MediaAttachment;
+    jsonSchema?: Record<string, unknown>;
+  }): Promise<string> {
+    if (!this.isConfigured) {
+      throw new Error("No LLM provider configured (set GEMINI_API_KEY or OPENROUTER_API_KEY)");
+    }
+
+    if (this.geminiApiKey) {
+      try {
+        return await this.callGemini(params);
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            message: "gemini_call_failed",
+            error: err instanceof Error ? err.message : String(err),
+            fallbackAvailable: Boolean(this.openRouterApiKey),
+          })
+        );
+        if (!this.openRouterApiKey) throw err;
+      }
+    }
+
+    return this.callOpenRouter({
+      systemInstruction: params.systemInstruction,
+      prompt: params.prompt,
+      media: params.media,
+      expectJson: Boolean(params.jsonSchema),
+    });
+  }
+
+  async parseCensusReply(params: {
+    senderName: string;
+    messageText: string;
+    otherMemberNames: string[];
+    media?: MediaAttachment;
+  }): Promise<ParsedCensusReply> {
+    const systemInstruction =
+      "Sei l'assistente di censimento condominiale EcoTurni. " +
+      "Devi capire dal messaggio di un condomino se partecipa ai turni di esposizione bidoni, " +
+      "se condivide l'appartamento/nucleo familiare con altri membri del gruppo (es. partner, coniuge, coinquilino), " +
+      "un'eventuale etichetta del nucleo (es. 'Famiglia Rossi' o 'Int. 4'), e se e il referente principale. " +
+      "Rispondi ESCLUSIVAMENTE con JSON conforme allo schema.";
+
+    const prompt = [
+      `Mittente: ${params.senderName}`,
+      `Altri membri noti del gruppo: ${params.otherMemberNames.join(", ") || "(nessuno)"}`,
+      `Messaggio del condomino: "${params.messageText}"`,
+      "Regole:",
+      "- Se dice che non abita li, e anziano/esentato o non partecipa: participates=false, understood=true.",
+      "- Se dice che partecipa da solo: participates=true, sharedWithNames=[], understood=true.",
+      "- Se nomina un familiare/partner/coinquilino con cui condivide un unico turno: participates=true, sharedWithNames=[...], isPrimaryContact=true salvo che indichi esplicitamente che se ne occupa solo l'altro.",
+      "- Se il messaggio e ambiguo, imposta understood=false e scrivi una breve clarificationQuestion in italiano.",
+    ].join("\n");
+
+    const raw = await this.generate({
+      systemInstruction,
+      prompt,
+      media: params.media,
+      jsonSchema: CENSUS_JSON_SCHEMA,
+    });
+    return CensusReplySchema.parse(extractJsonObject(raw));
+  }
+
+  async extractMunicipalSchedule(params: {
+    messageText: string;
+    currentYear: number;
+    media?: MediaAttachment;
+  }): Promise<ExtractedMunicipalSchedule> {
+    const systemInstruction =
+      "Sei un estrattore strutturato di calendari comunali della raccolta rifiuti porta a porta in Italia. " +
+      "Estrai con estrema precisione: nome del Comune, regole settimanali (weekday: 0=Lunedi .. 6=Domenica, " +
+      "frequency: 'weekly' | 'biweekly_even' | 'biweekly_odd'), eventuali eccezioni/festivita in formato YYYY-MM-DD, " +
+      "e un riepilogo testuale chiaro delle regole di conferimento (wasteRulesSummary). " +
+      "Rispondi ESCLUSIVAMENTE in JSON conforme allo schema.";
+
+    const prompt = [
+      `Anno di riferimento: ${params.currentYear}`,
+      `Testo fornito dal gruppo: "${params.messageText || "(vedi allegato)"}"`,
+      "Mappatura weekday obbligatoria: 0=Lunedi, 1=Martedi, 2=Mercoledi, 3=Giovedi, 4=Venerdi, 5=Sabato, 6=Domenica.",
+      "Se una frazione passa ogni 2 settimane nelle settimane pari usa 'biweekly_even', dispari 'biweekly_odd', altrimenti 'weekly'.",
+      "Per le festivita soppresse imposta movedToDate=null; per quelle spostate imposta movedToDate='YYYY-MM-DD'.",
+    ].join("\n");
+
+    const raw = await this.generate({
+      systemInstruction,
+      prompt,
+      media: params.media,
+      jsonSchema: SCHEDULE_JSON_SCHEMA,
+    });
+    return MunicipalScheduleSchema.parse(extractJsonObject(raw));
+  }
+
+  async classifyWasteItem(params: {
+    queryText: string;
+    municipality: string | null;
+    wasteRulesText: string | null;
+    media?: MediaAttachment;
+  }): Promise<string> {
+    const systemInstruction =
+      "Sei EcoTurni, assistente AI per la raccolta differenziata condominiale in Italia. " +
+      "Rispondi in modo conciso (massimo 4 righe), pratico e amichevole in italiano (o nella lingua dell'utente). " +
+      "Dai sempre priorita al regolamento comunale/condominiale fornito. Se il regolamento locale non specifica un dettaglio, " +
+      "applica le buone pratiche standard italiane avvisando brevemente di verificare in caso di dubbi.";
+
+    const prompt = [
+      `Comune del condominio: ${params.municipality ?? "Non specificato"}`,
+      `Regolamento locale salvato:\n${params.wasteRulesText ?? "(Nessun regolamento caricato)"}`,
+      `Richiesta del condomino: "${params.queryText || "Dove devo buttare l'oggetto mostrato nell'immagine?"}"`,
+    ].join("\n\n");
+
+    return this.generate({
+      systemInstruction,
+      prompt,
+      media: params.media,
+    });
+  }
+
+  async parseUserIntent(params: {
+    messageText: string;
+    hasMedia: boolean;
+    mediaKind?: MediaAttachment["kind"];
+    hasPendingSwapForUser: boolean;
+    media?: MediaAttachment;
+  }): Promise<ParsedUserIntent> {
+    const systemInstruction =
+      "Classifica l'intento di un messaggio (testo, foto o vocale) indirizzato al bot condominiale EcoTurni. " +
+      "Non inventare mai date di turni: scegli solo lo strumento/intento corretto in JSON.";
+
+    const prompt = [
+      `Messaggio: "${params.messageText}"`,
+      `Allegato presente: ${params.hasMedia ? params.mediaKind ?? "media" : "nessuno"}`,
+      `Utente ha una proposta di scambio turno in attesa: ${params.hasPendingSwapForUser ? "si" : "no"}`,
+      "Intenti disponibili:",
+      "- today_shift: chiede chi e di turno oggi",
+      "- my_next_shift: chiede quando tocca a lui/lei",
+      "- upcoming_shifts: chiede i prossimi turni del condominio",
+      "- request_swap: chiede di scambiare/spostare il proprio turno (es. 'sono via settimana prossima, scambio con Mario')",
+      "- accept_swap / reject_swap: risponde a una proposta di scambio in attesa",
+      "- mark_done: avvisa di aver gia portato fuori il bidone",
+      "- waste_question: chiede dove buttare un rifiuto o invia foto di un oggetto",
+      "- municipal_schedule: invia o aggiorna il calendario/volantino della raccolta del comune",
+      "- census_update: aggiorna la propria partecipazione o nucleo familiare",
+      "- show_calendar_link: chiede il calendario completo / PDF / link iCal",
+      "- help: chiede cosa sa fare il bot",
+      "- unknown: altro (fornisci una breve conversationalReply cortese in italiano)",
+    ].join("\n");
+
+    const raw = await this.generate({
+      systemInstruction,
+      prompt,
+      media: params.media,
+      jsonSchema: INTENT_JSON_SCHEMA,
+    });
+    return UserIntentSchema.parse(extractJsonObject(raw));
+  }
+}

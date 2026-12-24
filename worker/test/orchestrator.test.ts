@@ -1,0 +1,432 @@
+import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { beforeEach, describe, expect, it } from "vitest";
+import { signHmacSha256, verifyHmacSha256 } from "../src/adapters/crypto.js";
+import { CondoRepository } from "../src/db/repository.js";
+import type { LLMClient } from "../src/llm/router.js";
+import { BotOrchestrator } from "../src/services/orchestrator.js";
+import type { ChannelAdapter, GroupParticipant, OutgoingMessage } from "../src/types/channel.js";
+import { renderCalendarHtml } from "../src/web/calendarPage.js";
+
+/**
+ * Minimal in-memory SQLite shim implementing Cloudflare D1Database interface
+ * using Node 22 built-in `node:sqlite` for fast deterministic integration tests.
+ */
+function createInMemoryD1(): D1Database {
+  const sqlite = new DatabaseSync(":memory:");
+  const migrationSql = readFileSync(
+    resolve(process.cwd(), "migrations/0001_initial.sql"),
+    "utf-8"
+  );
+  sqlite.exec(migrationSql);
+
+  const makeStmt = (sql: string, bound: unknown[] = []): D1PreparedStatement => {
+    const stmtObj = {
+      bind(...values: unknown[]) {
+        return makeStmt(sql, values);
+      },
+      async first<T = unknown>() {
+        const prepared = sqlite.prepare(sql);
+        const row = prepared.get(...(bound as never[]));
+        return (row ?? null) as T | null;
+      },
+      async all<T = unknown>() {
+        const prepared = sqlite.prepare(sql);
+        const rows = prepared.all(...(bound as never[]));
+        return {
+          results: rows as T[],
+          success: true,
+          meta: { changes: 0 },
+        };
+      },
+      async run() {
+        const prepared = sqlite.prepare(sql);
+        const info = prepared.run(...(bound as never[]));
+        return {
+          success: true,
+          meta: { changes: Number(info.changes) },
+          results: [],
+        };
+      },
+    };
+    return stmtObj as unknown as D1PreparedStatement;
+  };
+
+  return {
+    prepare(sql: string) {
+      return makeStmt(sql);
+    },
+    async batch(statements: D1PreparedStatement[]) {
+      const results = [];
+      for (const s of statements) {
+        results.push(await s.run());
+      }
+      return results;
+    },
+  } as unknown as D1Database;
+}
+
+class MockAdapter implements ChannelAdapter {
+  readonly channel = "whatsapp" as const;
+  groupMessages: OutgoingMessage[] = [];
+  directMessages: Array<{ userId: string; text: string }> = [];
+  participants: GroupParticipant[] = [];
+
+  async sendMessage(msg: OutgoingMessage): Promise<boolean> {
+    this.groupMessages.push(msg);
+    return true;
+  }
+
+  async sendDirectMessage(externalUserId: string, text: string): Promise<boolean> {
+    this.directMessages.push({ userId: externalUserId, text });
+    return true;
+  }
+
+  async fetchGroupParticipants(): Promise<GroupParticipant[]> {
+    return this.participants;
+  }
+}
+
+function createMockLLM(): LLMClient {
+  return {
+    isConfigured: true,
+    async parseCensusReply({ messageText }) {
+      if (messageText.toLowerCase().includes("giulia")) {
+        return {
+          understood: true,
+          participates: true,
+          householdLabel: "Int. 4 (Marco & Giulia)",
+          sharedWithNames: ["Giulia Bianchi"],
+          isPrimaryContact: true,
+          notifyAllMembers: false,
+          clarificationQuestion: null,
+        };
+      }
+      return {
+        understood: true,
+        participates: true,
+        householdLabel: null,
+        sharedWithNames: [],
+        isPrimaryContact: true,
+        notifyAllMembers: false,
+        clarificationQuestion: null,
+      };
+    },
+    async extractMunicipalSchedule() {
+      return {
+        municipality: "Milano",
+        rules: [
+          { weekday: 0, binName: "Plastica", frequency: "weekly" },
+          { weekday: 3, binName: "Carta", frequency: "weekly" },
+        ],
+        holidays: [],
+        wasteRulesSummary: "A Milano il Tetra Pak va nella Carta.",
+      };
+    },
+    async classifyWasteItem({ wasteRulesText }) {
+      return `♻️ In base alle regole locali: ${wasteRulesText ?? "Carta"}`;
+    },
+    async parseUserIntent({ messageText }) {
+      const lower = messageText.toLowerCase();
+      if (lower.includes("scambi")) {
+        return {
+          intent: "request_swap",
+          targetHouseholdHint: null,
+          wasteItemQuery: null,
+          conversationalReply: null,
+        };
+      }
+      if (lower.includes("tetrapak") || lower.includes("dove")) {
+        return {
+          intent: "waste_question",
+          targetHouseholdHint: null,
+          wasteItemQuery: messageText,
+          conversationalReply: null,
+        };
+      }
+      return {
+        intent: "today_shift",
+        targetHouseholdHint: null,
+        wasteItemQuery: null,
+        conversationalReply: null,
+      };
+    },
+  };
+}
+
+describe("EcoTurni Zero-Admin End-to-End Flow", () => {
+  let repo: CondoRepository;
+  let adapter: MockAdapter;
+  let orchestrator: BotOrchestrator;
+
+  beforeEach(() => {
+    repo = new CondoRepository(createInMemoryD1());
+    adapter = new MockAdapter();
+    orchestrator = new BotOrchestrator(repo, createMockLLM(), {
+      defaultTimezone: "Europe/Rome",
+      defaultReminderTime: "09:00",
+      publicBaseUrl: "https://ecoturni.example.com",
+      censusDmsPerTick: 2,
+    });
+  });
+
+  it("runs automatic census, merges couples into ONE household, excludes exempt members, generates calendar & supports swaps", async () => {
+    const fixedNow = new Date("2026-01-05T09:15:00Z"); // Monday 10:15 Europe/Rome
+
+    // 1. Bot joins WhatsApp group with 4 humans + 1 bot
+    await orchestrator.handleEvent(
+      {
+        type: "group_joined",
+        channel: "whatsapp",
+        eventId: "evt-join-1",
+        chatId: "120363001@g.us",
+        chatName: "Condominio Via Roma",
+        participants: [
+          { externalUserId: "393330001@s.whatsapp.net", displayName: "Marco Rossi" },
+          { externalUserId: "393330002@s.whatsapp.net", displayName: "Giulia Bianchi" },
+          { externalUserId: "393330003@s.whatsapp.net", displayName: "Anna Verdi" },
+          { externalUserId: "393330004@s.whatsapp.net", displayName: "Carlo Proprietario" },
+          { externalUserId: "393000999@s.whatsapp.net", displayName: "EcoTurni", isBot: true },
+        ],
+        timestampIso: fixedNow.toISOString(),
+      },
+      adapter,
+      fixedNow
+    );
+
+    expect(adapter.groupMessages).toHaveLength(1);
+    expect(adapter.groupMessages[0]?.text).toContain("4 membri rilevati");
+
+    // 2. Normal unmentioned group chatter MUST be ignored (zero spam / zero LLM cost)
+    await orchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "evt-chatter",
+        chatId: "120363001@g.us",
+        isGroup: true,
+        senderId: "393330001@s.whatsapp.net",
+        senderName: "Marco Rossi",
+        text: "Buongiorno vicini!",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: fixedNow.toISOString(),
+      },
+      adapter,
+      fixedNow
+    );
+    expect(adapter.groupMessages).toHaveLength(1);
+
+    // 3. Cron tick sends staggered anti-spam DMs (max 2 per tick!)
+    const tick1 = await orchestrator.runScheduledTick(() => adapter, fixedNow);
+    expect(tick1.censusDmsSent).toBe(2);
+    expect(adapter.directMessages).toHaveLength(2);
+
+    // 4. Marco replies in DM saying he & Giulia share Int. 4 -> merges BOTH into 1 household!
+    await orchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "evt-dm-marco",
+        chatId: "393330001@s.whatsapp.net",
+        isGroup: false,
+        senderId: "393330001@s.whatsapp.net",
+        senderName: "Marco Rossi",
+        text: "Io e Giulia Bianchi stiamo insieme all'interno 4, i turni li faccio io",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: fixedNow.toISOString(),
+      },
+      adapter,
+      fixedNow
+    );
+
+    // 5. Carlo replies in DM that he is exempt
+    await orchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "evt-dm-carlo",
+        chatId: "393330004@s.whatsapp.net",
+        isGroup: false,
+        senderId: "393330004@s.whatsapp.net",
+        senderName: "Carlo Proprietario",
+        text: "non partecipo",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: fixedNow.toISOString(),
+      },
+      adapter,
+      fixedNow
+    );
+
+    // 6. Anna replies directly in the group via @mention (hybrid flow!) -> completes census!
+    await orchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "evt-grp-anna",
+        chatId: "120363001@g.us",
+        isGroup: true,
+        senderId: "393330003@s.whatsapp.net",
+        senderName: "Anna Verdi",
+        text: "partecipo",
+        isMentioningBot: true,
+        isReplyToBot: false,
+        timestampIso: fixedNow.toISOString(),
+      },
+      adapter,
+      fixedNow
+    );
+
+    const group = await repo.getGroupByExternalChat("whatsapp", "120363001@g.us");
+    expect(group?.onboardingState).toBe("awaiting_schedule");
+
+    const households = await repo.listHouseholds(group!.id);
+    // 4 residents -> 2 active households (Marco&Giulia merged into 1, Anna solo; Carlo exempt)
+    expect(households.filter((h) => h.participates)).toHaveLength(2);
+
+    // 7. Anna uploads municipal calendar text/flyer -> bot previews -> group sends /confermo
+    await orchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "evt-sched",
+        chatId: "120363001@g.us",
+        isGroup: true,
+        senderId: "393330003@s.whatsapp.net",
+        senderName: "Anna Verdi",
+        text: "Comune di Milano: plastica lunedi, carta giovedi",
+        isMentioningBot: true,
+        isReplyToBot: false,
+        timestampIso: fixedNow.toISOString(),
+      },
+      adapter,
+      fixedNow
+    );
+
+    await orchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "evt-confirm",
+        chatId: "120363001@g.us",
+        isGroup: true,
+        senderId: "393330003@s.whatsapp.net",
+        senderName: "Anna Verdi",
+        text: "/confermo",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: fixedNow.toISOString(),
+      },
+      adapter,
+      fixedNow
+    );
+
+    const activeGroup = await repo.getGroupByExternalChat("whatsapp", "120363001@g.us");
+    expect(activeGroup?.onboardingState).toBe("active");
+    expect(activeGroup?.municipality).toBe("Milano");
+
+    // 8. Cron tick sends today's reminder ONCE (deduplicated on second tick!)
+    const tick2 = await orchestrator.runScheduledTick(() => adapter, fixedNow);
+    expect(tick2.remindersSent).toBe(1);
+    const tick3 = await orchestrator.runScheduledTick(() => adapter, fixedNow);
+    expect(tick3.remindersSent).toBe(0);
+
+    // 9. Natural-language swap request by Marco -> accepted by Anna -> shifts swapped atomically!
+    const beforeShifts = await repo.listUpcomingShifts(activeGroup!.id, "2026-01-05", 4);
+    const week1OwnerBefore = beforeShifts[0]!.householdId;
+    const week2OwnerBefore = beforeShifts[2]!.householdId;
+    expect(week1OwnerBefore).not.toBe(week2OwnerBefore);
+
+    await orchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "evt-swap-req",
+        chatId: "120363001@g.us",
+        isGroup: true,
+        senderId: "393330001@s.whatsapp.net",
+        senderName: "Marco Rossi",
+        text: "Questa settimana sono via, posso scambiare turno?",
+        isMentioningBot: true,
+        isReplyToBot: false,
+        timestampIso: fixedNow.toISOString(),
+      },
+      adapter,
+      fixedNow
+    );
+
+    await orchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "evt-swap-acc",
+        chatId: "120363001@g.us",
+        isGroup: true,
+        senderId: "393330003@s.whatsapp.net",
+        senderName: "Anna Verdi",
+        text: "accetto",
+        isMentioningBot: true,
+        isReplyToBot: false,
+        timestampIso: fixedNow.toISOString(),
+      },
+      adapter,
+      fixedNow
+    );
+
+    const afterShifts = await repo.listUpcomingShifts(activeGroup!.id, "2026-01-05", 4);
+    expect(afterShifts[0]!.householdId).toBe(week2OwnerBefore);
+    expect(afterShifts[2]!.householdId).toBe(week1OwnerBefore);
+
+    // 10. AI Waste classification grounded in local municipal rules
+    await orchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "evt-dove",
+        chatId: "120363001@g.us",
+        isGroup: true,
+        senderId: "393330001@s.whatsapp.net",
+        senderName: "Marco Rossi",
+        text: "/dove tetrapak",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: fixedNow.toISOString(),
+      },
+      adapter,
+      fixedNow
+    );
+    expect(adapter.groupMessages[adapter.groupMessages.length - 1]?.text).toContain("Tetra Pak");
+  });
+
+  it("signs and verifies HMAC-SHA256 bridge payloads and escapes HTML on public web calendar", async () => {
+    const payload = JSON.stringify({ type: "message", channel: "whatsapp" });
+    const sig = await signHmacSha256("super-secret", payload);
+    expect(await verifyHmacSha256("super-secret", payload, sig)).toBe(true);
+    expect(await verifyHmacSha256("super-secret", payload, "sha256=bad")).toBe(false);
+
+    const html = renderCalendarHtml({
+      group: {
+        id: "g-1",
+        channel: "whatsapp",
+        externalChatId: "123@g.us",
+        name: "Condo <script>alert(1)</script>",
+        publicToken: "abc",
+        municipality: "Milano",
+        timezone: "Europe/Rome",
+        reminderTime: "09:00",
+        onboardingState: "active",
+        pendingScheduleJson: null,
+        wasteRulesText: null,
+        lastReminderDate: null,
+      },
+      households: [],
+      shifts: [],
+      icsUrl: "https://example.com/c/abc.ics",
+    });
+    expect(html).not.toContain("<script>");
+    expect(html).toContain("&lt;script&gt;");
+  });
+});

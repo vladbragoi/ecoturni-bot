@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+worker/node_modules/
+
+# Secrets & local env
+.env
+.env.*
+!.env.example
+.dev.vars
+worker/.dev.vars
+!.dev.vars.example
+
+# Build & runtime state
+worker/.wrangler/
+worker/dist/
+whatsapp-bridge/data/
+whatsapp-bridge/ecoturni-bridge
+*.sqlite
+*.sqlite-*
+*.db
+*.log
+
+# OS & editor
+.DS_Store
+.vscode/
+.idea/

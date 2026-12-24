@@ -1,0 +1,37 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ecoturni-bot",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-24",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.05
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "ecoturni-db",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
+  "vars": {
+    "DEFAULT_TIMEZONE": "Europe/Rome",
+    "DEFAULT_REMINDER_TIME": "09:00",
+    "GEMINI_MODEL": "gemini-helium",
+    "OPENROUTER_MODEL": "openrouter/free",
+    "CENSUS_DMS_PER_TICK": "3",
+    "PUBLIC_BASE_URL": "http://localhost:8787"
+  }
+}

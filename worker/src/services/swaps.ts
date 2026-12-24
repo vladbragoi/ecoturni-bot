@@ -1,0 +1,115 @@
+/**
+ * Natural-Language Shift Swap Service.
+ * Allows residents to request a week swap with another household;
+ * updates shifts atomically in D1 once the target household accepts.
+ */
+
+import {
+  formatItalianDate,
+  getLocalDateTime,
+  getMondayOfWeek,
+} from "../calendar/engine.js";
+import type { CondoRepository } from "../db/repository.js";
+import type { CondoGroup, GroupMember } from "../types/domain.js";
+
+export class SwapService {
+  constructor(private readonly repo: CondoRepository) {}
+
+  async proposeSwap(params: {
+    group: CondoGroup;
+    requester: GroupMember;
+    targetHouseholdHint?: string | null;
+    now?: Date;
+  }): Promise<string> {
+    if (!params.requester.householdId) {
+      return "⚠️ Non risulti ancora assegnato a un nucleo familiare attivo. Rispondi prima al censimento (es. *\"partecipo\"*).";
+    }
+
+    const { isoDate: todayIso } = getLocalDateTime(
+      params.now ?? new Date(),
+      params.group.timezone
+    );
+
+    const upcoming = await this.repo.listUpcomingShifts(params.group.id, todayIso, 60);
+    const reqNext = upcoming.find(
+      (s) => s.householdId === params.requester.householdId && s.status === "scheduled"
+    );
+
+    if (!reqNext) {
+      return "ℹ️ Non hai turni programmati nei prossimi mesi da poter scambiare.";
+    }
+
+    const reqWeekStart = getMondayOfWeek(reqNext.shiftDate);
+    const hint = (params.targetHouseholdHint ?? "").trim().toLowerCase();
+
+    // Find candidate shift of another household (matching hint if provided, else next distinct household)
+    let targetShift = hint
+      ? upcoming.find(
+          (s) =>
+            s.householdId !== params.requester.householdId &&
+            s.status === "scheduled" &&
+            s.householdLabel.toLowerCase().includes(hint)
+        )
+      : undefined;
+
+    if (!targetShift) {
+      targetShift = upcoming.find(
+        (s) =>
+          s.householdId !== params.requester.householdId &&
+          s.status === "scheduled" &&
+          getMondayOfWeek(s.shiftDate) !== reqWeekStart
+      );
+    }
+
+    if (!targetShift) {
+      return "ℹ️ Non ho trovato un altro nucleo con un turno disponibile per lo scambio.";
+    }
+
+    const targetWeekStart = getMondayOfWeek(targetShift.shiftDate);
+
+    await this.repo.createShiftSwap({
+      groupId: params.group.id,
+      requesterHouseholdId: params.requester.householdId,
+      targetHouseholdId: targetShift.householdId,
+      requesterWeekStart: reqWeekStart,
+      targetWeekStart,
+    });
+
+    return (
+      `🔄 *Proposta di Scambio Turno*\n\n` +
+      `• *${reqNext.householdLabel}* (settimana del *${formatItalianDate(reqWeekStart)}*)\n` +
+      `⇄\n` +
+      `• *${targetShift.householdLabel}* (settimana del *${formatItalianDate(targetWeekStart)}*)\n\n` +
+      `👉 *${targetShift.householdLabel}*, rispondi citandomi con *"accetto"* o *"rifiuto"* per confermare lo scambio!`
+    );
+  }
+
+  async resolveSwap(params: {
+    group: CondoGroup;
+    responder: GroupMember;
+    accept: boolean;
+  }): Promise<string> {
+    if (!params.responder.householdId) {
+      return "ℹ️ Non hai proposte di scambio in attesa.";
+    }
+
+    const pending = await this.repo.findPendingSwapForTarget(
+      params.group.id,
+      params.responder.householdId
+    );
+    if (!pending) {
+      return "ℹ️ Non risultano proposte di scambio in attesa per il tuo nucleo.";
+    }
+
+    if (!params.accept) {
+      await this.repo.rejectSwap(pending.id);
+      return "❌ Proposta di scambio rifiutata. Il calendario resta invariato.";
+    }
+
+    await this.repo.applySwap(pending);
+    return (
+      `✅ *Scambio Confermato!*\n` +
+      `Le settimane del *${formatItalianDate(pending.requesterWeekStart)}* e del *${formatItalianDate(pending.targetWeekStart)}* sono state scambiate e i promemoria aggiornati automaticamente.`
+    );
+  }
+}

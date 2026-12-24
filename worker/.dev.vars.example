@@ -1,0 +1,16 @@
+# Local development secrets for Wrangler (copy to `.dev.vars`, never commit `.dev.vars`)
+# In production set each secret with: npx wrangler secret put <SECRET_NAME>
+
+# --- LLM Providers (at least one recommended for AI features; both have Free Tiers) ---
+GEMINI_API_KEY=
+OPENROUTER_API_KEY=
+
+# --- Bridge Channel Adapter (WhatsApp Go Bridge or any custom bridge) ---
+# Shared HMAC-SHA256 secret used to sign & verify webhooks between Worker and Bridge
+BRIDGE_SHARED_SECRET=replace-with-strong-random-hex-secret
+# Public HTTPS URL of the Go WhatsApp bridge (e.g., https://wa-bridge.example.com)
+WHATSAPP_BRIDGE_URL=
+
+# --- Optional Native Telegram Adapter (100% Serverless, zero VM required) ---
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_WEBHOOK_SECRET=replace-with-telegram-secret-token

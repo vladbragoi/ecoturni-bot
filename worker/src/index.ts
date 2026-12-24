@@ -1,0 +1,287 @@
+/**
+ * Cloudflare Worker Entrypoint (Hono HTTP routes + Cron Trigger scheduler).
+ * Strictly uses wrangler-generated Env binding types plus runtime Wrangler secrets.
+ */
+
+import { Hono } from "hono";
+import { z } from "zod";
+import { HttpBridgeAdapter } from "./adapters/bridge.js";
+import { timingSafeStringEqual, verifyHmacSha256 } from "./adapters/crypto.js";
+import { TelegramAdapter, parseTelegramUpdate } from "./adapters/telegram.js";
+import { getLocalDateTime } from "./calendar/engine.js";
+import { generateIcalFeed } from "./calendar/ical.js";
+import { CondoRepository } from "./db/repository.js";
+import { FreeLLMRouter } from "./llm/router.js";
+import { BotOrchestrator } from "./services/orchestrator.js";
+import type { ChannelAdapter, ChannelWebhookEvent } from "./types/channel.js";
+import { renderCalendarHtml } from "./web/calendarPage.js";
+
+/** Runtime secrets configured via `wrangler secret put` (never stored in wrangler.jsonc). */
+export interface WorkerSecrets {
+  GEMINI_API_KEY?: string;
+  OPENROUTER_API_KEY?: string;
+  BRIDGE_SHARED_SECRET?: string;
+  WHATSAPP_BRIDGE_URL?: string;
+  TELEGRAM_BOT_TOKEN?: string;
+  TELEGRAM_WEBHOOK_SECRET?: string;
+  TELEGRAM_BOT_USERNAME?: string;
+}
+
+export type AppEnv = Env & WorkerSecrets;
+
+const MediaSchema = z.object({
+  kind: z.enum(["image", "document", "audio"]),
+  mimeType: z.string().min(3),
+  dataBase64: z.string().min(1),
+  filename: z.string().optional(),
+});
+
+const BridgeEventSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("message"),
+    channel: z.string().min(1),
+    eventId: z.string().min(1),
+    chatId: z.string().min(1),
+    chatName: z.string().optional(),
+    isGroup: z.boolean(),
+    senderId: z.string().min(1),
+    senderName: z.string().min(1),
+    senderHandle: z.string().optional(),
+    text: z.string().default(""),
+    isMentioningBot: z.boolean().default(false),
+    isReplyToBot: z.boolean().default(false),
+    mentionedUserIds: z.array(z.string()).optional(),
+    media: MediaSchema.optional(),
+    timestampIso: z.string().default(() => new Date().toISOString()),
+  }),
+  z.object({
+    type: z.literal("group_joined"),
+    channel: z.string().min(1),
+    eventId: z.string().min(1),
+    chatId: z.string().min(1),
+    chatName: z.string().min(1),
+    participants: z.array(
+      z.object({
+        externalUserId: z.string().min(1),
+        displayName: z.string().min(1),
+        phoneOrHandle: z.string().optional(),
+        isBot: z.boolean().optional(),
+      })
+    ),
+    timestampIso: z.string().default(() => new Date().toISOString()),
+  }),
+]);
+
+function buildOrchestrator(env: AppEnv): {
+  repo: CondoRepository;
+  orchestrator: BotOrchestrator;
+} {
+  const repo = new CondoRepository(env.DB);
+  const llm = new FreeLLMRouter({
+    geminiApiKey: env.GEMINI_API_KEY,
+    geminiModel: env.GEMINI_MODEL,
+    openRouterApiKey: env.OPENROUTER_API_KEY,
+    openRouterModel: env.OPENROUTER_MODEL,
+  });
+  const orchestrator = new BotOrchestrator(repo, llm, {
+    defaultTimezone: env.DEFAULT_TIMEZONE || "Europe/Rome",
+    defaultReminderTime: env.DEFAULT_REMINDER_TIME || "09:00",
+    publicBaseUrl: env.PUBLIC_BASE_URL || "http://localhost:8787",
+    censusDmsPerTick: Math.max(1, Number.parseInt(env.CENSUS_DMS_PER_TICK || "3", 10) || 3),
+  });
+  return { repo, orchestrator };
+}
+
+function resolveAdapter(channel: string, env: AppEnv): ChannelAdapter | null {
+  if (channel === "telegram") {
+    return env.TELEGRAM_BOT_TOKEN ? new TelegramAdapter(env.TELEGRAM_BOT_TOKEN) : null;
+  }
+  if (channel === "whatsapp") {
+    return env.WHATSAPP_BRIDGE_URL && env.BRIDGE_SHARED_SECRET
+      ? new HttpBridgeAdapter({
+          channel: "whatsapp",
+          bridgeUrl: env.WHATSAPP_BRIDGE_URL,
+          sharedSecret: env.BRIDGE_SHARED_SECRET,
+        })
+      : null;
+  }
+  return null;
+}
+
+const app = new Hono<{ Bindings: AppEnv }>();
+
+app.get("/health", async (c) => {
+  const repo = new CondoRepository(c.env.DB);
+  const groups = await repo.listAllGroups();
+  return c.json({
+    status: "ok",
+    service: "ecoturni-bot",
+    groups: groups.length,
+    llmConfigured: Boolean(c.env.GEMINI_API_KEY || c.env.OPENROUTER_API_KEY),
+    channels: {
+      whatsappBridge: Boolean(c.env.WHATSAPP_BRIDGE_URL && c.env.BRIDGE_SHARED_SECRET),
+      telegram: Boolean(c.env.TELEGRAM_BOT_TOKEN),
+    },
+  });
+});
+
+// Public iCal feed (/c/:token.ics) and print-ready HTML calendar (/c/:token)
+app.get("/c/:tokenWithExt", async (c) => {
+  const raw = c.req.param("tokenWithExt");
+  const isIcs = raw.endsWith(".ics");
+  const token = isIcs ? raw.slice(0, -4) : raw;
+
+  const repo = new CondoRepository(c.env.DB);
+  const group = await repo.getGroupByPublicToken(token);
+  if (!group) {
+    return c.text("Calendario non trovato.", 404);
+  }
+
+  const { isoDate: todayIso } = getLocalDateTime(new Date(), group.timezone);
+  const shifts = await repo.listUpcomingShifts(group.id, todayIso, 150);
+
+  if (isIcs) {
+    const ics = generateIcalFeed(group, shifts);
+    return new Response(ics, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/calendar; charset=utf-8",
+        "Content-Disposition": `inline; filename="ecoturni-${group.publicToken.slice(0, 8)}.ics"`,
+        "Cache-Control": "public, max-age=300",
+      },
+    });
+  }
+
+  const households = await repo.listHouseholds(group.id);
+  const base = (c.env.PUBLIC_BASE_URL || new URL(c.req.url).origin).replace(/\/+$/, "");
+  const html = renderCalendarHtml({
+    group,
+    households,
+    shifts,
+    icsUrl: `${base}/c/${group.publicToken}.ics`,
+  });
+
+  return c.html(html, 200, { "Cache-Control": "public, max-age=60" });
+});
+
+// Generic signed webhook for WhatsApp Go Bridge (or any interchangeable channel bridge)
+app.post("/webhook/bridge/:channel", async (c) => {
+  const channel = c.req.param("channel");
+  const secret = c.env.BRIDGE_SHARED_SECRET ?? "";
+  const rawBody = await c.req.text();
+  const signature = c.req.header("X-EcoTurni-Signature");
+
+  const valid = await verifyHmacSha256(secret, rawBody, signature);
+  if (!valid) {
+    console.error(JSON.stringify({ message: "invalid_bridge_signature", channel }));
+    return c.json({ error: "unauthorized" }, 401);
+  }
+
+  let parsedEvent: ChannelWebhookEvent;
+  try {
+    parsedEvent = BridgeEventSchema.parse(JSON.parse(rawBody));
+  } catch (err) {
+    return c.json(
+      { error: "invalid_payload", detail: err instanceof Error ? err.message : String(err) },
+      400
+    );
+  }
+
+  const adapter = resolveAdapter(channel, c.env);
+  if (!adapter) {
+    return c.json({ error: "adapter_not_configured", channel }, 503);
+  }
+
+  const { orchestrator } = buildOrchestrator(c.env);
+  c.executionCtx.waitUntil(
+    orchestrator.handleEvent(parsedEvent, adapter).catch((err) => {
+      console.error(
+        JSON.stringify({
+          message: "bridge_event_processing_failed",
+          channel,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+    })
+  );
+
+  return c.json({ ok: true }, 202);
+});
+
+// Native 100% Serverless Telegram webhook
+app.post("/webhook/telegram", async (c) => {
+  const expectedSecret = c.env.TELEGRAM_WEBHOOK_SECRET ?? "";
+  const providedSecret = c.req.header("X-Telegram-Bot-Api-Secret-Token") ?? "";
+  if (expectedSecret) {
+    const ok = await timingSafeStringEqual(providedSecret, expectedSecret);
+    if (!ok) {
+      return c.json({ error: "unauthorized" }, 401);
+    }
+  }
+
+  const adapter = resolveAdapter("telegram", c.env);
+  if (!adapter) {
+    return c.json({ error: "telegram_not_configured" }, 503);
+  }
+
+  const body = await c.req.json();
+  const event = parseTelegramUpdate(body, c.env.TELEGRAM_BOT_USERNAME);
+  if (!event) {
+    return c.json({ ok: true, ignored: true });
+  }
+
+  const { orchestrator } = buildOrchestrator(c.env);
+  c.executionCtx.waitUntil(
+    orchestrator.handleEvent(event, adapter).catch((err) => {
+      console.error(
+        JSON.stringify({
+          message: "telegram_event_processing_failed",
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+    })
+  );
+
+  return c.json({ ok: true });
+});
+
+app.onError((err, c) => {
+  console.error(
+    JSON.stringify({
+      message: "unhandled_worker_error",
+      path: new URL(c.req.url).pathname,
+      error: err.message,
+    })
+  );
+  return c.json({ error: "internal_server_error" }, 500);
+});
+
+export default {
+  fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> | Response {
+    return app.fetch(request, env as AppEnv, ctx);
+  },
+
+  async scheduled(
+    _controller: ScheduledController,
+    env: Env,
+    ctx: ExecutionContext
+  ): Promise<void> {
+    const appEnv = env as AppEnv;
+    const { orchestrator } = buildOrchestrator(appEnv);
+    ctx.waitUntil(
+      orchestrator
+        .runScheduledTick((channel) => resolveAdapter(channel, appEnv))
+        .then((stats) => {
+          console.log(JSON.stringify({ message: "cron_tick_completed", ...stats }));
+        })
+        .catch((err) => {
+          console.error(
+            JSON.stringify({
+              message: "cron_tick_failed",
+              error: err instanceof Error ? err.message : String(err),
+            })
+          );
+        })
+    );
+  },
+} satisfies ExportedHandler<Env>;

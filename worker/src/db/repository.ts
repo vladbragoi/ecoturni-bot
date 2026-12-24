@@ -1,0 +1,725 @@
+/**
+ * D1 SQLite repository for multi-tenant condominium data.
+ */
+
+import type {
+  CensusStatus,
+  CollectionFrequency,
+  CollectionRule,
+  CondoGroup,
+  GroupMember,
+  HolidayOverride,
+  Household,
+  OnboardingState,
+  Shift,
+  ShiftSwap,
+  ShiftWithHousehold,
+  SwapStatus,
+} from "../types/domain.js";
+import type { ChannelName, GroupParticipant } from "../types/channel.js";
+import { addDays, formatIsoDate, parseIsoDate } from "../calendar/engine.js";
+
+function randomToken(bytesLength = 16): string {
+  const bytes = new Uint8Array(bytesLength);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function mapGroup(row: Record<string, unknown>): CondoGroup {
+  return {
+    id: String(row.id),
+    channel: String(row.channel),
+    externalChatId: String(row.external_chat_id),
+    name: String(row.name),
+    publicToken: String(row.public_token),
+    municipality: row.municipality ? String(row.municipality) : null,
+    timezone: String(row.timezone),
+    reminderTime: String(row.reminder_time),
+    onboardingState: String(row.onboarding_state) as OnboardingState,
+    pendingScheduleJson: row.pending_schedule_json
+      ? String(row.pending_schedule_json)
+      : null,
+    wasteRulesText: row.waste_rules_text ? String(row.waste_rules_text) : null,
+    lastReminderDate: row.last_reminder_date ? String(row.last_reminder_date) : null,
+  };
+}
+
+function mapHousehold(row: Record<string, unknown>): Household {
+  return {
+    id: String(row.id),
+    groupId: String(row.group_id),
+    label: String(row.label),
+    participates: Number(row.participates) === 1,
+    rotationOrder: Number(row.rotation_order),
+    notifyAllMembers: Number(row.notify_all_members) === 1,
+  };
+}
+
+function mapMember(row: Record<string, unknown>): GroupMember {
+  return {
+    id: String(row.id),
+    groupId: String(row.group_id),
+    externalUserId: String(row.external_user_id),
+    displayName: String(row.display_name),
+    phoneOrHandle: row.phone_or_handle ? String(row.phone_or_handle) : null,
+    householdId: row.household_id ? String(row.household_id) : null,
+    isPrimaryContact: Number(row.is_primary_contact) === 1,
+    participates:
+      row.participates === null || row.participates === undefined
+        ? null
+        : Number(row.participates) === 1,
+    censusStatus: String(row.census_status) as CensusStatus,
+    dmSentAt: row.dm_sent_at ? String(row.dm_sent_at) : null,
+    confirmedAt: row.confirmed_at ? String(row.confirmed_at) : null,
+  };
+}
+
+export class CondoRepository {
+  constructor(private readonly db: D1Database) {}
+
+  // --- GROUPS ---
+
+  async findOrCreateGroup(params: {
+    channel: ChannelName;
+    externalChatId: string;
+    name: string;
+    timezone: string;
+    reminderTime: string;
+  }): Promise<{ group: CondoGroup; created: boolean }> {
+    const existing = await this.getGroupByExternalChat(
+      params.channel,
+      params.externalChatId
+    );
+    if (existing) {
+      return { group: existing, created: false };
+    }
+
+    const id = crypto.randomUUID();
+    const publicToken = randomToken(16);
+    await this.db
+      .prepare(
+        `INSERT INTO groups (id, channel, external_chat_id, name, public_token, timezone, reminder_time)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(
+        id,
+        params.channel,
+        params.externalChatId,
+        params.name || "Condominio",
+        publicToken,
+        params.timezone,
+        params.reminderTime
+      )
+      .run();
+
+    const created = await this.getGroupById(id);
+    if (!created) {
+      throw new Error("Failed to reload newly created group");
+    }
+    return { group: created, created: true };
+  }
+
+  async getGroupById(id: string): Promise<CondoGroup | null> {
+    const row = await this.db
+      .prepare("SELECT * FROM groups WHERE id = ?")
+      .bind(id)
+      .first<Record<string, unknown>>();
+    return row ? mapGroup(row) : null;
+  }
+
+  async getGroupByExternalChat(
+    channel: string,
+    externalChatId: string
+  ): Promise<CondoGroup | null> {
+    const row = await this.db
+      .prepare("SELECT * FROM groups WHERE channel = ? AND external_chat_id = ?")
+      .bind(channel, externalChatId)
+      .first<Record<string, unknown>>();
+    return row ? mapGroup(row) : null;
+  }
+
+  async getGroupByPublicToken(token: string): Promise<CondoGroup | null> {
+    const row = await this.db
+      .prepare("SELECT * FROM groups WHERE public_token = ?")
+      .bind(token)
+      .first<Record<string, unknown>>();
+    return row ? mapGroup(row) : null;
+  }
+
+  async listAllGroups(): Promise<CondoGroup[]> {
+    const { results } = await this.db
+      .prepare("SELECT * FROM groups ORDER BY created_at ASC")
+      .all<Record<string, unknown>>();
+    return (results ?? []).map(mapGroup);
+  }
+
+  async updateGroupOnboarding(
+    groupId: string,
+    patch: {
+      onboardingState?: OnboardingState;
+      municipality?: string | null;
+      pendingScheduleJson?: string | null;
+      wasteRulesText?: string | null;
+      lastReminderDate?: string | null;
+    }
+  ): Promise<void> {
+    const fields: string[] = [];
+    const values: unknown[] = [];
+
+    if (patch.onboardingState !== undefined) {
+      fields.push("onboarding_state = ?");
+      values.push(patch.onboardingState);
+    }
+    if (patch.municipality !== undefined) {
+      fields.push("municipality = ?");
+      values.push(patch.municipality);
+    }
+    if (patch.pendingScheduleJson !== undefined) {
+      fields.push("pending_schedule_json = ?");
+      values.push(patch.pendingScheduleJson);
+    }
+    if (patch.wasteRulesText !== undefined) {
+      fields.push("waste_rules_text = ?");
+      values.push(patch.wasteRulesText);
+    }
+    if (patch.lastReminderDate !== undefined) {
+      fields.push("last_reminder_date = ?");
+      values.push(patch.lastReminderDate);
+    }
+    if (fields.length === 0) return;
+
+    fields.push("updated_at = datetime('now')");
+    values.push(groupId);
+
+    await this.db
+      .prepare(`UPDATE groups SET ${fields.join(", ")} WHERE id = ?`)
+      .bind(...values)
+      .run();
+  }
+
+  // --- MEMBERS & HOUSEHOLDS ---
+
+  async upsertParticipants(
+    groupId: string,
+    participants: GroupParticipant[]
+  ): Promise<number> {
+    let inserted = 0;
+    for (const p of participants) {
+      if (p.isBot) continue;
+      const existing = await this.getMemberByExternalUser(groupId, p.externalUserId);
+      if (existing) {
+        if (p.displayName && p.displayName !== existing.displayName) {
+          await this.db
+            .prepare("UPDATE members SET display_name = ? WHERE id = ?")
+            .bind(p.displayName, existing.id)
+            .run();
+        }
+        continue;
+      }
+
+      await this.db
+        .prepare(
+          `INSERT INTO members (id, group_id, external_user_id, display_name, phone_or_handle, census_status)
+           VALUES (?, ?, ?, ?, ?, 'pending')`
+        )
+        .bind(
+          crypto.randomUUID(),
+          groupId,
+          p.externalUserId,
+          p.displayName || p.externalUserId,
+          p.phoneOrHandle ?? null
+        )
+        .run();
+      inserted++;
+    }
+    return inserted;
+  }
+
+  async getMemberByExternalUser(
+    groupId: string,
+    externalUserId: string
+  ): Promise<GroupMember | null> {
+    const row = await this.db
+      .prepare("SELECT * FROM members WHERE group_id = ? AND external_user_id = ?")
+      .bind(groupId, externalUserId)
+      .first<Record<string, unknown>>();
+    return row ? mapMember(row) : null;
+  }
+
+  async findMembersByExternalUserAcrossGroups(
+    externalUserId: string
+  ): Promise<Array<{ member: GroupMember; group: CondoGroup }>> {
+    const { results } = await this.db
+      .prepare(
+        `SELECT m.*, g.channel as g_channel, g.external_chat_id as g_chat_id,
+                g.name as g_name, g.public_token as g_token, g.municipality as g_muni,
+                g.timezone as g_tz, g.reminder_time as g_rem, g.onboarding_state as g_state,
+                g.pending_schedule_json as g_pending, g.waste_rules_text as g_rules,
+                g.last_reminder_date as g_last_rem
+         FROM members m
+         JOIN groups g ON g.id = m.group_id
+         WHERE m.external_user_id = ?
+         ORDER BY CASE m.census_status WHEN 'dm_sent' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END`
+      )
+      .bind(externalUserId)
+      .all<Record<string, unknown>>();
+
+    return (results ?? []).map((row) => ({
+      member: mapMember(row),
+      group: {
+        id: String(row.group_id),
+        channel: String(row.g_channel),
+        externalChatId: String(row.g_chat_id),
+        name: String(row.g_name),
+        publicToken: String(row.g_token),
+        municipality: row.g_muni ? String(row.g_muni) : null,
+        timezone: String(row.g_tz),
+        reminderTime: String(row.g_rem),
+        onboardingState: String(row.g_state) as OnboardingState,
+        pendingScheduleJson: row.g_pending ? String(row.g_pending) : null,
+        wasteRulesText: row.g_rules ? String(row.g_rules) : null,
+        lastReminderDate: row.g_last_rem ? String(row.g_last_rem) : null,
+      },
+    }));
+  }
+
+  async listMembers(groupId: string): Promise<GroupMember[]> {
+    const { results } = await this.db
+      .prepare("SELECT * FROM members WHERE group_id = ? ORDER BY display_name ASC")
+      .bind(groupId)
+      .all<Record<string, unknown>>();
+    return (results ?? []).map(mapMember);
+  }
+
+  async listPendingCensusMembers(
+    groupId: string,
+    limit: number
+  ): Promise<GroupMember[]> {
+    const { results } = await this.db
+      .prepare(
+        `SELECT * FROM members
+         WHERE group_id = ? AND census_status = 'pending'
+         ORDER BY display_name ASC
+         LIMIT ?`
+      )
+      .bind(groupId, limit)
+      .all<Record<string, unknown>>();
+    return (results ?? []).map(mapMember);
+  }
+
+  async markMemberDmSent(memberId: string): Promise<void> {
+    await this.db
+      .prepare(
+        `UPDATE members SET census_status = 'dm_sent', dm_sent_at = datetime('now') WHERE id = ?`
+      )
+      .bind(memberId)
+      .run();
+  }
+
+  async listHouseholds(groupId: string): Promise<Household[]> {
+    const { results } = await this.db
+      .prepare(
+        "SELECT * FROM households WHERE group_id = ? ORDER BY rotation_order ASC, label ASC"
+      )
+      .bind(groupId)
+      .all<Record<string, unknown>>();
+    return (results ?? []).map(mapHousehold);
+  }
+
+  async createHousehold(params: {
+    groupId: string;
+    label: string;
+    participates: boolean;
+    notifyAllMembers?: boolean;
+  }): Promise<Household> {
+    const existing = await this.listHouseholds(params.groupId);
+    const nextOrder =
+      existing.reduce((max, h) => Math.max(max, h.rotationOrder), -1) + 1;
+    const id = crypto.randomUUID();
+    await this.db
+      .prepare(
+        `INSERT INTO households (id, group_id, label, participates, rotation_order, notify_all_members)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .bind(
+        id,
+        params.groupId,
+        params.label,
+        params.participates ? 1 : 0,
+        nextOrder,
+        params.notifyAllMembers ? 1 : 0
+      )
+      .run();
+
+    return {
+      id,
+      groupId: params.groupId,
+      label: params.label,
+      participates: params.participates,
+      rotationOrder: nextOrder,
+      notifyAllMembers: Boolean(params.notifyAllMembers),
+    };
+  }
+
+  async assignMemberToHousehold(params: {
+    memberId: string;
+    householdId: string | null;
+    participates: boolean;
+    isPrimaryContact: boolean;
+    censusStatus: CensusStatus;
+  }): Promise<void> {
+    await this.db
+      .prepare(
+        `UPDATE members
+         SET household_id = ?, participates = ?, is_primary_contact = ?,
+             census_status = ?, confirmed_at = datetime('now')
+         WHERE id = ?`
+      )
+      .bind(
+        params.householdId,
+        params.participates ? 1 : 0,
+        params.isPrimaryContact ? 1 : 0,
+        params.censusStatus,
+        params.memberId
+      )
+      .run();
+  }
+
+  async getHouseholdContacts(householdId: string): Promise<GroupMember[]> {
+    const { results } = await this.db
+      .prepare(
+        `SELECT * FROM members
+         WHERE household_id = ?
+         ORDER BY is_primary_contact DESC, display_name ASC`
+      )
+      .bind(householdId)
+      .all<Record<string, unknown>>();
+    return (results ?? []).map(mapMember);
+  }
+
+  // --- MUNICIPAL COLLECTION RULES & HOLIDAYS ---
+
+  async replaceMunicipalSchedule(
+    groupId: string,
+    rules: Array<{
+      weekday: number;
+      binName: string;
+      frequency: CollectionFrequency;
+      notes?: string | null;
+    }>,
+    holidays: Array<{
+      originalDate: string;
+      movedToDate: string | null;
+      binName?: string | null;
+      note: string;
+    }>
+  ): Promise<void> {
+    const stmts: D1PreparedStatement[] = [
+      this.db.prepare("DELETE FROM collection_rules WHERE group_id = ?").bind(groupId),
+      this.db.prepare("DELETE FROM holiday_overrides WHERE group_id = ?").bind(groupId),
+    ];
+
+    for (const r of rules) {
+      stmts.push(
+        this.db
+          .prepare(
+            `INSERT INTO collection_rules (id, group_id, weekday, bin_name, frequency, notes)
+             VALUES (?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            crypto.randomUUID(),
+            groupId,
+            r.weekday,
+            r.binName,
+            r.frequency,
+            r.notes ?? null
+          )
+      );
+    }
+
+    for (const h of holidays) {
+      stmts.push(
+        this.db
+          .prepare(
+            `INSERT INTO holiday_overrides (id, group_id, original_date, moved_to_date, bin_name, note)
+             VALUES (?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            crypto.randomUUID(),
+            groupId,
+            h.originalDate,
+            h.movedToDate,
+            h.binName ?? null,
+            h.note
+          )
+      );
+    }
+
+    await this.db.batch(stmts);
+  }
+
+  async listCollectionRules(groupId: string): Promise<CollectionRule[]> {
+    const { results } = await this.db
+      .prepare("SELECT * FROM collection_rules WHERE group_id = ? ORDER BY weekday ASC, bin_name ASC")
+      .bind(groupId)
+      .all<Record<string, unknown>>();
+    return (results ?? []).map((r) => ({
+      id: String(r.id),
+      groupId: String(r.group_id),
+      weekday: Number(r.weekday),
+      binName: String(r.bin_name),
+      frequency: String(r.frequency) as CollectionFrequency,
+      notes: r.notes ? String(r.notes) : null,
+    }));
+  }
+
+  async listHolidayOverrides(groupId: string): Promise<HolidayOverride[]> {
+    const { results } = await this.db
+      .prepare("SELECT * FROM holiday_overrides WHERE group_id = ? ORDER BY original_date ASC")
+      .bind(groupId)
+      .all<Record<string, unknown>>();
+    return (results ?? []).map((h) => ({
+      id: String(h.id),
+      groupId: String(h.group_id),
+      originalDate: String(h.original_date),
+      movedToDate: h.moved_to_date ? String(h.moved_to_date) : null,
+      binName: h.bin_name ? String(h.bin_name) : null,
+      note: String(h.note),
+    }));
+  }
+
+  // --- SHIFTS ---
+
+  async replaceFutureShifts(
+    groupId: string,
+    fromDateIso: string,
+    shifts: Omit<Shift, "id">[]
+  ): Promise<void> {
+    const stmts: D1PreparedStatement[] = [
+      this.db
+        .prepare("DELETE FROM shifts WHERE group_id = ? AND shift_date >= ?")
+        .bind(groupId, fromDateIso),
+    ];
+
+    for (const s of shifts) {
+      stmts.push(
+        this.db
+          .prepare(
+            `INSERT INTO shifts (id, group_id, shift_date, bin_name, household_id, status, note)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            crypto.randomUUID(),
+            s.groupId,
+            s.shiftDate,
+            s.binName,
+            s.householdId,
+            s.status,
+            s.note
+          )
+      );
+    }
+
+    await this.db.batch(stmts);
+  }
+
+  async getShiftsOnDate(
+    groupId: string,
+    isoDate: string
+  ): Promise<ShiftWithHousehold[]> {
+    const { results } = await this.db
+      .prepare(
+        `SELECT s.*, h.label AS household_label
+         FROM shifts s
+         JOIN households h ON h.id = s.household_id
+         WHERE s.group_id = ? AND s.shift_date = ?
+         ORDER BY s.bin_name ASC`
+      )
+      .bind(groupId, isoDate)
+      .all<Record<string, unknown>>();
+
+    return (results ?? []).map((r) => ({
+      id: String(r.id),
+      groupId: String(r.group_id),
+      shiftDate: String(r.shift_date),
+      binName: String(r.bin_name),
+      householdId: String(r.household_id),
+      status: String(r.status) as Shift["status"],
+      note: r.note ? String(r.note) : null,
+      householdLabel: String(r.household_label),
+    }));
+  }
+
+  async listUpcomingShifts(
+    groupId: string,
+    fromDateIso: string,
+    limit = 20
+  ): Promise<ShiftWithHousehold[]> {
+    const { results } = await this.db
+      .prepare(
+        `SELECT s.*, h.label AS household_label
+         FROM shifts s
+         JOIN households h ON h.id = s.household_id
+         WHERE s.group_id = ? AND s.shift_date >= ?
+         ORDER BY s.shift_date ASC, s.bin_name ASC
+         LIMIT ?`
+      )
+      .bind(groupId, fromDateIso, limit)
+      .all<Record<string, unknown>>();
+
+    return (results ?? []).map((r) => ({
+      id: String(r.id),
+      groupId: String(r.group_id),
+      shiftDate: String(r.shift_date),
+      binName: String(r.bin_name),
+      householdId: String(r.household_id),
+      status: String(r.status) as Shift["status"],
+      note: r.note ? String(r.note) : null,
+      householdLabel: String(r.household_label),
+    }));
+  }
+
+  async getNextShiftForHousehold(
+    groupId: string,
+    householdId: string,
+    fromDateIso: string
+  ): Promise<ShiftWithHousehold | null> {
+    const row = await this.db
+      .prepare(
+        `SELECT s.*, h.label AS household_label
+         FROM shifts s
+         JOIN households h ON h.id = s.household_id
+         WHERE s.group_id = ? AND s.household_id = ? AND s.shift_date >= ? AND s.status = 'scheduled'
+         ORDER BY s.shift_date ASC
+         LIMIT 1`
+      )
+      .bind(groupId, householdId, fromDateIso)
+      .first<Record<string, unknown>>();
+
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      groupId: String(row.group_id),
+      shiftDate: String(row.shift_date),
+      binName: String(row.bin_name),
+      householdId: String(row.household_id),
+      status: String(row.status) as Shift["status"],
+      note: row.note ? String(row.note) : null,
+      householdLabel: String(row.household_label),
+    };
+  }
+
+  async markHouseholdShiftsCompleted(
+    groupId: string,
+    householdId: string,
+    isoDate: string
+  ): Promise<number> {
+    const res = await this.db
+      .prepare(
+        `UPDATE shifts SET status = 'completed'
+         WHERE group_id = ? AND household_id = ? AND shift_date = ? AND status = 'scheduled'`
+      )
+      .bind(groupId, householdId, isoDate)
+      .run();
+    return res.meta.changes ?? 0;
+  }
+
+  // --- SHIFT SWAPS ---
+
+  async createShiftSwap(params: {
+    groupId: string;
+    requesterHouseholdId: string;
+    targetHouseholdId: string;
+    requesterWeekStart: string;
+    targetWeekStart: string;
+  }): Promise<ShiftSwap> {
+    const id = crypto.randomUUID();
+    await this.db
+      .prepare(
+        `INSERT INTO shift_swaps (id, group_id, requester_household_id, target_household_id, requester_week_start, target_week_start, status)
+         VALUES (?, ?, ?, ?, ?, ?, 'pending')`
+      )
+      .bind(
+        id,
+        params.groupId,
+        params.requesterHouseholdId,
+        params.targetHouseholdId,
+        params.requesterWeekStart,
+        params.targetWeekStart
+      )
+      .run();
+    return { ...params, id, status: "pending" };
+  }
+
+  async findPendingSwapForTarget(
+    groupId: string,
+    targetHouseholdId: string
+  ): Promise<ShiftSwap | null> {
+    const row = await this.db
+      .prepare(
+        `SELECT * FROM shift_swaps
+         WHERE group_id = ? AND target_household_id = ? AND status = 'pending'
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .bind(groupId, targetHouseholdId)
+      .first<Record<string, unknown>>();
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      groupId: String(row.group_id),
+      requesterHouseholdId: String(row.requester_household_id),
+      targetHouseholdId: String(row.target_household_id),
+      requesterWeekStart: String(row.requester_week_start),
+      targetWeekStart: String(row.target_week_start),
+      status: String(row.status) as SwapStatus,
+    };
+  }
+
+  async applySwap(swap: ShiftSwap): Promise<void> {
+    const reqEnd = formatIsoDate(addDays(parseIsoDate(swap.requesterWeekStart), 6));
+    const tgtEnd = formatIsoDate(addDays(parseIsoDate(swap.targetWeekStart), 6));
+
+    await this.db.batch([
+      this.db
+        .prepare(
+          `UPDATE shifts SET household_id = ?, note = COALESCE(note || ' | ', '') || 'Scambio confermato'
+           WHERE group_id = ? AND household_id = ? AND shift_date BETWEEN ? AND ?`
+        )
+        .bind(
+          swap.targetHouseholdId,
+          swap.groupId,
+          swap.requesterHouseholdId,
+          swap.requesterWeekStart,
+          reqEnd
+        ),
+      this.db
+        .prepare(
+          `UPDATE shifts SET household_id = ?, note = COALESCE(note || ' | ', '') || 'Scambio confermato'
+           WHERE group_id = ? AND household_id = ? AND shift_date BETWEEN ? AND ?`
+        )
+        .bind(
+          swap.requesterHouseholdId,
+          swap.groupId,
+          swap.targetHouseholdId,
+          swap.targetWeekStart,
+          tgtEnd
+        ),
+      this.db
+        .prepare(
+          `UPDATE shift_swaps SET status = 'accepted', resolved_at = datetime('now') WHERE id = ?`
+        )
+        .bind(swap.id),
+    ]);
+  }
+
+  async rejectSwap(swapId: string): Promise<void> {
+    await this.db
+      .prepare(
+        `UPDATE shift_swaps SET status = 'rejected', resolved_at = datetime('now') WHERE id = ?`
+      )
+      .bind(swapId)
+      .run();
+  }
+}

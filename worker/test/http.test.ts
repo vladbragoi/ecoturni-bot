@@ -1,0 +1,136 @@
+import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { describe, expect, it } from "vitest";
+import { signHmacSha256 } from "../src/adapters/crypto.js";
+import worker from "../src/index.js";
+
+function createTestEnv(): { env: Env; waitPromises: Promise<unknown>[] } {
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(
+    readFileSync(resolve(process.cwd(), "migrations/0001_initial.sql"), "utf-8")
+  );
+
+  const makeStmt = (sql: string, bound: unknown[] = []): D1PreparedStatement =>
+    ({
+      bind(...values: unknown[]) {
+        return makeStmt(sql, values);
+      },
+      async first() {
+        return sqlite.prepare(sql).get(...(bound as never[])) ?? null;
+      },
+      async all() {
+        return {
+          results: sqlite.prepare(sql).all(...(bound as never[])),
+          success: true,
+          meta: { changes: 0 },
+        };
+      },
+      async run() {
+        const info = sqlite.prepare(sql).run(...(bound as never[]));
+        return { success: true, meta: { changes: Number(info.changes) }, results: [] };
+      },
+    }) as unknown as D1PreparedStatement;
+
+  const db = {
+    prepare: (sql: string) => makeStmt(sql),
+    batch: async (stmts: D1PreparedStatement[]) =>
+      Promise.all(stmts.map((s) => s.run())),
+  } as unknown as D1Database;
+
+  const env = {
+    DB: db,
+    DEFAULT_TIMEZONE: "Europe/Rome",
+    DEFAULT_REMINDER_TIME: "09:00",
+    GEMINI_MODEL: "gemini-helium",
+    OPENROUTER_MODEL: "openrouter/free",
+    CENSUS_DMS_PER_TICK: "3",
+    PUBLIC_BASE_URL: "https://ecoturni.example.com",
+    BRIDGE_SHARED_SECRET: "test-hmac-secret",
+    WHATSAPP_BRIDGE_URL: "https://bridge.example.com",
+  } as unknown as Env;
+
+  return { env, waitPromises: [] };
+}
+
+function makeCtx(waitPromises: Promise<unknown>[]): ExecutionContext {
+  return {
+    waitUntil(p: Promise<unknown>) {
+      waitPromises.push(p);
+    },
+    passThroughOnException() {},
+    props: {},
+  } as unknown as ExecutionContext;
+}
+
+describe("Cloudflare Worker HTTP Routes", () => {
+  it("serves GET /health with structured JSON telemetry", async () => {
+    const { env, waitPromises } = createTestEnv();
+    const res = await worker.fetch(
+      new Request("https://ecoturni.example.com/health"),
+      env,
+      makeCtx(waitPromises)
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { status: string; service: string; groups: number };
+    expect(body.status).toBe("ok");
+    expect(body.service).toBe("ecoturni-bot");
+    expect(body.groups).toBe(0);
+  });
+
+  it("rejects unsigned or tampered bridge webhooks with 401 and accepts valid HMAC-SHA256 webhooks", async () => {
+    const { env, waitPromises } = createTestEnv();
+    const payload = JSON.stringify({
+      type: "message",
+      channel: "whatsapp",
+      eventId: "e-1",
+      chatId: "120363@g.us",
+      isGroup: true,
+      senderId: "393331@s.whatsapp.net",
+      senderName: "Mario",
+      text: "ciao a tutti",
+      isMentioningBot: false,
+      isReplyToBot: false,
+    });
+
+    const badRes = await worker.fetch(
+      new Request("https://ecoturni.example.com/webhook/bridge/whatsapp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-EcoTurni-Signature": "sha256=invalid",
+        },
+        body: payload,
+      }),
+      env,
+      makeCtx(waitPromises)
+    );
+    expect(badRes.status).toBe(401);
+
+    const validSig = await signHmacSha256("test-hmac-secret", payload);
+    const okRes = await worker.fetch(
+      new Request("https://ecoturni.example.com/webhook/bridge/whatsapp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-EcoTurni-Signature": validSig,
+        },
+        body: payload,
+      }),
+      env,
+      makeCtx(waitPromises)
+    );
+    expect(okRes.status).toBe(202);
+    await Promise.all(waitPromises);
+  });
+
+  it("returns 404 for unknown public calendar tokens", async () => {
+    const { env, waitPromises } = createTestEnv();
+    const res = await worker.fetch(
+      new Request("https://ecoturni.example.com/c/nonexistent"),
+      env,
+      makeCtx(waitPromises)
+    );
+    expect(res.status).toBe(404);
+  });
+});
