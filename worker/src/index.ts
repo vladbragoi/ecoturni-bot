@@ -4,7 +4,6 @@
  */
 
 import { Hono } from "hono";
-import { z } from "zod";
 import { HttpBridgeAdapter } from "./adapters/bridge.js";
 import { timingSafeStringEqual, verifyHmacSha256 } from "./adapters/crypto.js";
 import { TelegramAdapter, parseTelegramUpdate } from "./adapters/telegram.js";
@@ -14,6 +13,7 @@ import { CondoRepository } from "./db/repository.js";
 import { FreeLLMRouter } from "./llm/router.js";
 import { BotOrchestrator } from "./services/orchestrator.js";
 import type { ChannelAdapter, ChannelWebhookEvent } from "./types/channel.js";
+import { validateBridgeEvent } from "./types/validators.js";
 import { renderCalendarHtml } from "./web/calendarPage.js";
 
 /** Runtime secrets configured via `wrangler secret put` (never stored in wrangler.jsonc). */
@@ -28,49 +28,6 @@ export interface WorkerSecrets {
 }
 
 export type AppEnv = Env & WorkerSecrets;
-
-const MediaSchema = z.object({
-  kind: z.enum(["image", "document", "audio"]),
-  mimeType: z.string().min(3),
-  dataBase64: z.string().min(1),
-  filename: z.string().optional(),
-});
-
-const BridgeEventSchema = z.discriminatedUnion("type", [
-  z.object({
-    type: z.literal("message"),
-    channel: z.string().min(1),
-    eventId: z.string().min(1),
-    chatId: z.string().min(1),
-    chatName: z.string().optional(),
-    isGroup: z.boolean(),
-    senderId: z.string().min(1),
-    senderName: z.string().min(1),
-    senderHandle: z.string().optional(),
-    text: z.string().default(""),
-    isMentioningBot: z.boolean().default(false),
-    isReplyToBot: z.boolean().default(false),
-    mentionedUserIds: z.array(z.string()).optional(),
-    media: MediaSchema.optional(),
-    timestampIso: z.string().default(() => new Date().toISOString()),
-  }),
-  z.object({
-    type: z.literal("group_joined"),
-    channel: z.string().min(1),
-    eventId: z.string().min(1),
-    chatId: z.string().min(1),
-    chatName: z.string().min(1),
-    participants: z.array(
-      z.object({
-        externalUserId: z.string().min(1),
-        displayName: z.string().min(1),
-        phoneOrHandle: z.string().optional(),
-        isBot: z.boolean().optional(),
-      })
-    ),
-    timestampIso: z.string().default(() => new Date().toISOString()),
-  }),
-]);
 
 function buildOrchestrator(env: AppEnv): {
   repo: CondoRepository;
@@ -179,7 +136,7 @@ app.post("/webhook/bridge/:channel", async (c) => {
 
   let parsedEvent: ChannelWebhookEvent;
   try {
-    parsedEvent = BridgeEventSchema.parse(JSON.parse(rawBody));
+    parsedEvent = validateBridgeEvent(JSON.parse(rawBody));
   } catch (err) {
     return c.json(
       { error: "invalid_payload", detail: err instanceof Error ? err.message : String(err) },

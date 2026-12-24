@@ -5,74 +5,18 @@
  * All structured outputs are strictly validated with Zod 4.5+.
  */
 
-import { z } from "zod";
 import type { MediaAttachment } from "../types/channel.js";
 import type { ExtractedMunicipalSchedule } from "../types/domain.js";
+import {
+  validateCensusReply,
+  validateMunicipalSchedule,
+  validateUserIntent,
+  type ParsedCensusReply,
+  type ParsedUserIntent,
+} from "../types/validators.js";
 
-// --- ZOD SCHEMAS FOR STRICT STRUCTURED OUTPUTS ---
-
-export const CensusReplySchema = z.object({
-  understood: z.boolean(),
-  participates: z.boolean().nullable(),
-  householdLabel: z.string().nullable().default(null),
-  sharedWithNames: z.array(z.string()).default([]),
-  isPrimaryContact: z.boolean().default(true),
-  notifyAllMembers: z.boolean().default(false),
-  clarificationQuestion: z.string().nullable().default(null),
-});
-
-export type ParsedCensusReply = z.infer<typeof CensusReplySchema>;
-
-export const MunicipalScheduleSchema = z.object({
-  municipality: z.string().min(1),
-  rules: z
-    .array(
-      z.object({
-        weekday: z.number().int().min(0).max(6),
-        binName: z.string().min(1),
-        frequency: z.enum(["weekly", "biweekly_even", "biweekly_odd"]).default("weekly"),
-        notes: z.string().nullable().optional(),
-      })
-    )
-    .min(1),
-  holidays: z
-    .array(
-      z.object({
-        originalDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-        movedToDate: z
-          .string()
-          .regex(/^\d{4}-\d{2}-\d{2}$/)
-          .nullable(),
-        binName: z.string().nullable().optional(),
-        note: z.string().min(1),
-      })
-    )
-    .default([]),
-  wasteRulesSummary: z.string().default(""),
-});
-
-export const UserIntentSchema = z.object({
-  intent: z.enum([
-    "today_shift",
-    "my_next_shift",
-    "upcoming_shifts",
-    "request_swap",
-    "accept_swap",
-    "reject_swap",
-    "mark_done",
-    "waste_question",
-    "census_update",
-    "municipal_schedule",
-    "show_calendar_link",
-    "help",
-    "unknown",
-  ]),
-  targetHouseholdHint: z.string().nullable().default(null),
-  wasteItemQuery: z.string().nullable().default(null),
-  conversationalReply: z.string().nullable().default(null),
-});
-
-export type ParsedUserIntent = z.infer<typeof UserIntentSchema>;
+export type { ParsedCensusReply, ParsedUserIntent };
+export const MunicipalScheduleSchema = { parse: validateMunicipalSchedule };
 
 // --- JSON SCHEMAS FOR PROVIDER STRUCTURED OUTPUTS ---
 
@@ -424,7 +368,7 @@ export class FreeLLMRouter implements LLMClient {
       media: params.media,
       jsonSchema: CENSUS_JSON_SCHEMA,
     });
-    return CensusReplySchema.parse(extractJsonObject(raw));
+    return validateCensusReply(extractJsonObject(raw));
   }
 
   async extractMunicipalSchedule(params: {
@@ -453,7 +397,7 @@ export class FreeLLMRouter implements LLMClient {
       media: params.media,
       jsonSchema: SCHEDULE_JSON_SCHEMA,
     });
-    return MunicipalScheduleSchema.parse(extractJsonObject(raw));
+    return validateMunicipalSchedule(extractJsonObject(raw));
   }
 
   async classifyWasteItem(params: {
@@ -517,6 +461,6 @@ export class FreeLLMRouter implements LLMClient {
       media: params.media,
       jsonSchema: INTENT_JSON_SCHEMA,
     });
-    return UserIntentSchema.parse(extractJsonObject(raw));
+    return validateUserIntent(extractJsonObject(raw));
   }
 }

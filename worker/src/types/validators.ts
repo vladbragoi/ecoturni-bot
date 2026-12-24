@@ -1,0 +1,278 @@
+/**
+ * Zero-dependency strict runtime validators for LLM outputs and Bridge webhook payloads.
+ * Keeps the Cloudflare Worker bundle tiny (~35 KiB) for minimal edge cold starts.
+ */
+
+import type { ChannelWebhookEvent, MediaAttachment } from "../types/channel.js";
+import type { CollectionFrequency, ExtractedMunicipalSchedule } from "../types/domain.js";
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+const VALID_FREQUENCIES = new Set<CollectionFrequency>([
+  "weekly",
+  "biweekly_even",
+  "biweekly_odd",
+]);
+
+const VALID_INTENTS = new Set([
+  "today_shift",
+  "my_next_shift",
+  "upcoming_shifts",
+  "request_swap",
+  "accept_swap",
+  "reject_swap",
+  "mark_done",
+  "waste_question",
+  "census_update",
+  "municipal_schedule",
+  "show_calendar_link",
+  "help",
+  "unknown",
+] as const);
+
+export type ValidIntent =
+  | "today_shift"
+  | "my_next_shift"
+  | "upcoming_shifts"
+  | "request_swap"
+  | "accept_swap"
+  | "reject_swap"
+  | "mark_done"
+  | "waste_question"
+  | "census_update"
+  | "municipal_schedule"
+  | "show_calendar_link"
+  | "help"
+  | "unknown";
+
+export interface ParsedCensusReply {
+  understood: boolean;
+  participates: boolean | null;
+  householdLabel: string | null;
+  sharedWithNames: string[];
+  isPrimaryContact: boolean;
+  notifyAllMembers: boolean;
+  clarificationQuestion: string | null;
+}
+
+export interface ParsedUserIntent {
+  intent: ValidIntent;
+  targetHouseholdHint: string | null;
+  wasteItemQuery: string | null;
+  conversationalReply: string | null;
+}
+
+function asRecord(value: unknown, label: string): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`${label} must be an object`);
+  }
+  return value as Record<string, unknown>;
+}
+
+export function validateCensusReply(raw: unknown): ParsedCensusReply {
+  const obj = asRecord(raw, "CensusReply");
+  if (typeof obj.understood !== "boolean") {
+    throw new Error("CensusReply.understood must be boolean");
+  }
+  if (obj.participates !== null && typeof obj.participates !== "boolean") {
+    throw new Error("CensusReply.participates must be boolean or null");
+  }
+  const sharedRaw = Array.isArray(obj.sharedWithNames) ? obj.sharedWithNames : [];
+  return {
+    understood: obj.understood,
+    participates: obj.participates,
+    householdLabel: typeof obj.householdLabel === "string" ? obj.householdLabel : null,
+    sharedWithNames: sharedRaw.filter((x): x is string => typeof x === "string"),
+    isPrimaryContact:
+      typeof obj.isPrimaryContact === "boolean" ? obj.isPrimaryContact : true,
+    notifyAllMembers:
+      typeof obj.notifyAllMembers === "boolean" ? obj.notifyAllMembers : false,
+    clarificationQuestion:
+      typeof obj.clarificationQuestion === "string" ? obj.clarificationQuestion : null,
+  };
+}
+
+export function validateMunicipalSchedule(raw: unknown): ExtractedMunicipalSchedule {
+  const obj = asRecord(raw, "MunicipalSchedule");
+  if (typeof obj.municipality !== "string" || !obj.municipality.trim()) {
+    throw new Error("MunicipalSchedule.municipality must be a non-empty string");
+  }
+  if (!Array.isArray(obj.rules) || obj.rules.length === 0) {
+    throw new Error("MunicipalSchedule.rules must be a non-empty array");
+  }
+
+  const rules = obj.rules.map((item, idx) => {
+    const r = asRecord(item, `rules[${idx}]`);
+    if (
+      typeof r.weekday !== "number" ||
+      !Number.isInteger(r.weekday) ||
+      r.weekday < 0 ||
+      r.weekday > 6
+    ) {
+      throw new Error(`rules[${idx}].weekday must be integer 0..6`);
+    }
+    if (typeof r.binName !== "string" || !r.binName.trim()) {
+      throw new Error(`rules[${idx}].binName must be non-empty string`);
+    }
+    const freq = (
+      typeof r.frequency === "string" && VALID_FREQUENCIES.has(r.frequency as CollectionFrequency)
+        ? r.frequency
+        : "weekly"
+    ) as CollectionFrequency;
+    return {
+      weekday: r.weekday,
+      binName: r.binName.trim(),
+      frequency: freq,
+      notes: typeof r.notes === "string" ? r.notes : null,
+    };
+  });
+
+  const holidaysRaw = Array.isArray(obj.holidays) ? obj.holidays : [];
+  const holidays = holidaysRaw.map((item, idx) => {
+    const h = asRecord(item, `holidays[${idx}]`);
+    if (typeof h.originalDate !== "string" || !ISO_DATE_RE.test(h.originalDate)) {
+      throw new Error(`holidays[${idx}].originalDate must be YYYY-MM-DD`);
+    }
+    if (
+      h.movedToDate !== null &&
+      (typeof h.movedToDate !== "string" || !ISO_DATE_RE.test(h.movedToDate))
+    ) {
+      throw new Error(`holidays[${idx}].movedToDate must be YYYY-MM-DD or null`);
+    }
+    if (typeof h.note !== "string" || !h.note.trim()) {
+      throw new Error(`holidays[${idx}].note must be non-empty string`);
+    }
+    return {
+      originalDate: h.originalDate,
+      movedToDate: h.movedToDate,
+      binName: typeof h.binName === "string" ? h.binName : null,
+      note: h.note.trim(),
+    };
+  });
+
+  return {
+    municipality: obj.municipality.trim(),
+    rules,
+    holidays,
+    wasteRulesSummary:
+      typeof obj.wasteRulesSummary === "string" ? obj.wasteRulesSummary : "",
+  };
+}
+
+export function validateUserIntent(raw: unknown): ParsedUserIntent {
+  const obj = asRecord(raw, "UserIntent");
+  const intent =
+    typeof obj.intent === "string" && VALID_INTENTS.has(obj.intent as ValidIntent)
+      ? (obj.intent as ValidIntent)
+      : "unknown";
+  return {
+    intent,
+    targetHouseholdHint:
+      typeof obj.targetHouseholdHint === "string" ? obj.targetHouseholdHint : null,
+    wasteItemQuery:
+      typeof obj.wasteItemQuery === "string" ? obj.wasteItemQuery : null,
+    conversationalReply:
+      typeof obj.conversationalReply === "string" ? obj.conversationalReply : null,
+  };
+}
+
+function validateMedia(raw: unknown): MediaAttachment | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const obj = asRecord(raw, "media");
+  if (obj.kind !== "image" && obj.kind !== "document" && obj.kind !== "audio") {
+    throw new Error("media.kind must be image, document, or audio");
+  }
+  if (typeof obj.mimeType !== "string" || obj.mimeType.length < 3) {
+    throw new Error("media.mimeType is required");
+  }
+  if (typeof obj.dataBase64 !== "string" || !obj.dataBase64) {
+    throw new Error("media.dataBase64 is required");
+  }
+  return {
+    kind: obj.kind,
+    mimeType: obj.mimeType,
+    dataBase64: obj.dataBase64,
+    filename: typeof obj.filename === "string" ? obj.filename : undefined,
+  };
+}
+
+export function validateBridgeEvent(raw: unknown): ChannelWebhookEvent {
+  const obj = asRecord(raw, "BridgeEvent");
+  if (obj.type === "group_joined") {
+    if (
+      typeof obj.channel !== "string" ||
+      !obj.channel ||
+      typeof obj.eventId !== "string" ||
+      !obj.eventId ||
+      typeof obj.chatId !== "string" ||
+      !obj.chatId ||
+      typeof obj.chatName !== "string" ||
+      !obj.chatName ||
+      !Array.isArray(obj.participants)
+    ) {
+      throw new Error("Invalid group_joined event payload");
+    }
+    const participants = obj.participants.map((p, idx) => {
+      const rec = asRecord(p, `participants[${idx}]`);
+      if (typeof rec.externalUserId !== "string" || typeof rec.displayName !== "string") {
+        throw new Error(`Invalid participant at index ${idx}`);
+      }
+      return {
+        externalUserId: rec.externalUserId,
+        displayName: rec.displayName,
+        phoneOrHandle: typeof rec.phoneOrHandle === "string" ? rec.phoneOrHandle : undefined,
+        isBot: typeof rec.isBot === "boolean" ? rec.isBot : undefined,
+      };
+    });
+    return {
+      type: "group_joined",
+      channel: obj.channel,
+      eventId: obj.eventId,
+      chatId: obj.chatId,
+      chatName: obj.chatName,
+      participants,
+      timestampIso:
+        typeof obj.timestampIso === "string" ? obj.timestampIso : new Date().toISOString(),
+    };
+  }
+
+  if (obj.type === "message") {
+    if (
+      typeof obj.channel !== "string" ||
+      !obj.channel ||
+      typeof obj.eventId !== "string" ||
+      !obj.eventId ||
+      typeof obj.chatId !== "string" ||
+      !obj.chatId ||
+      typeof obj.isGroup !== "boolean" ||
+      typeof obj.senderId !== "string" ||
+      !obj.senderId ||
+      typeof obj.senderName !== "string" ||
+      !obj.senderName
+    ) {
+      throw new Error("Invalid message event payload");
+    }
+    return {
+      type: "message",
+      channel: obj.channel,
+      eventId: obj.eventId,
+      chatId: obj.chatId,
+      chatName: typeof obj.chatName === "string" ? obj.chatName : undefined,
+      isGroup: obj.isGroup,
+      senderId: obj.senderId,
+      senderName: obj.senderName,
+      senderHandle: typeof obj.senderHandle === "string" ? obj.senderHandle : undefined,
+      text: typeof obj.text === "string" ? obj.text : "",
+      isMentioningBot: Boolean(obj.isMentioningBot),
+      isReplyToBot: Boolean(obj.isReplyToBot),
+      mentionedUserIds: Array.isArray(obj.mentionedUserIds)
+        ? obj.mentionedUserIds.filter((x): x is string => typeof x === "string")
+        : undefined,
+      media: validateMedia(obj.media),
+      timestampIso:
+        typeof obj.timestampIso === "string" ? obj.timestampIso : new Date().toISOString(),
+    };
+  }
+
+  throw new Error("Unsupported BridgeEvent type");
+}
