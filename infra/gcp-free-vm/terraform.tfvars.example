@@ -1,0 +1,14 @@
+# Copy to `terraform.tfvars` (gitignored) and fill in your values.
+# Authenticate first with: gcloud auth application-default login
+
+gcp_project_id = "REPLACE_WITH_YOUR_GCP_PROJECT_ID"
+gcp_region     = "us-west1"
+gcp_zone       = "us-west1-b"
+instance_name  = "ecoturni-wa-bridge"
+
+# URL of your deployed Cloudflare Worker
+worker_webhook_url = "https://ecoturni-bot.YOUR-SUBDOMAIN.workers.dev"
+
+# Pull both secrets from `tofu -chdir=infra/cloudflare output -raw ...`
+bridge_shared_secret    = "REPLACE_WITH_BRIDGE_SHARED_SECRET"
+cloudflare_tunnel_token = ""

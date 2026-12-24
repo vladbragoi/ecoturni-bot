@@ -1,0 +1,67 @@
+name: Deploy Cloudflare Worker
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - "worker/**"
+      - "scripts/deploy.sh"
+  workflow_dispatch:
+    inputs:
+      apply_opentofu:
+        description: "Run OpenTofu apply in infra/cloudflare before deploying Worker"
+        type: boolean
+        default: false
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: worker/package-lock.json
+
+      - name: Setup OpenTofu
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.apply_opentofu }}
+        uses: opentofu/setup-opentofu@v1
+
+      - name: Provision Cloudflare Infrastructure (Optional via workflow_dispatch)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.apply_opentofu }}
+        working-directory: infra/cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          TF_VAR_cloudflare_account_id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TF_VAR_cloudflare_zone_id: ${{ secrets.CLOUDFLARE_ZONE_ID }}
+          TF_VAR_enable_whatsapp_tunnel: ${{ vars.ENABLE_WHATSAPP_TUNNEL || 'false' }}
+          TF_VAR_bridge_hostname: ${{ vars.BRIDGE_HOSTNAME || '' }}
+          TF_VAR_worker_custom_domain: ${{ vars.WORKER_CUSTOM_DOMAIN || '' }}
+        run: |
+          tofu init
+          tofu apply -auto-approve
+          echo "D1_DATABASE_ID=$(tofu output -raw d1_database_id)" >> "$GITHUB_ENV"
+
+      - name: Direct Deploy (D1 Migrations + Worker + Secrets)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          D1_DATABASE_ID: ${{ env.D1_DATABASE_ID || secrets.D1_DATABASE_ID }}
+          PUBLIC_BASE_URL: ${{ vars.PUBLIC_BASE_URL || '' }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          BRIDGE_SHARED_SECRET: ${{ secrets.BRIDGE_SHARED_SECRET }}
+          WHATSAPP_BRIDGE_URL: ${{ secrets.WHATSAPP_BRIDGE_URL }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
+          TELEGRAM_BOT_USERNAME: ${{ vars.TELEGRAM_BOT_USERNAME || '' }}
+        run: bash scripts/deploy.sh --skip-infra

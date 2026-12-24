@@ -34,8 +34,19 @@ Assistente condominiale **Zero-Admin** per la gestione automatizzata dei turni d
 
 ## Setup Rapido (100% Gratuito)
 
+> **Deploy Diretto & IaC (OpenTofu / Terraform + GitHub Actions CD):** per provisionare D1, Tunnel Zero-Trust, VM gratuita GCP `e2-micro` e deployare in **1 solo comando** (`bash scripts/deploy.sh`), consulta [INFRA_AND_DEPLOY.md](INFRA_AND_DEPLOY.md).
+
 ### 1. Deploy del Cervello su Cloudflare Workers (Free Tier)
 
+```bash
+# Metodo automatico (OpenTofu/Terraform + D1 + Segreti + Worker):
+cp infra/cloudflare/terraform.tfvars.example infra/cloudflare/terraform.tfvars
+export CLOUDFLARE_API_TOKEN="..."
+export GEMINI_API_KEY="..."
+bash scripts/deploy.sh
+```
+
+Oppure manualmente con Wrangler:
 ```bash
 cd worker
 npm install
@@ -68,13 +79,12 @@ Aggiorna `PUBLIC_BASE_URL` in `worker/wrangler.jsonc` con l'URL del tuo Worker (
 ```bash
 cd whatsapp-bridge
 cp .env.example .env
-# Imposta WORKER_WEBHOOK_URL e lo stesso BRIDGE_SHARED_SECRET del Worker
-docker compose up -d
+# Imposta WORKER_WEBHOOK_URL, BRIDGE_SHARED_SECRET (e opzionale CLOUDFLARE_TUNNEL_TOKEN)
+docker compose --profile tunnel up -d   # oppure `docker compose up -d` senza tunnel
 docker compose logs -f
 ```
 
 Scansiona il QR code mostrato nei log da **WhatsApp > Dispositivi collegati**.
-Per esporre il bridge in HTTPS al Cloudflare Worker senza aprire porte sul router, puoi affiancare **Cloudflare Tunnel (`cloudflared`)** gratuitamente.
 
 ---
 

@@ -1,0 +1,15 @@
+# Copy to `terraform.tfvars` (gitignored) and fill in your Cloudflare Account ID.
+# Pass your API token via environment variable: export CLOUDFLARE_API_TOKEN="..."
+
+cloudflare_account_id    = "REPLACE_WITH_YOUR_CLOUDFLARE_ACCOUNT_ID"
+project_name             = "ecoturni-bot"
+d1_database_name         = "ecoturni-db"
+d1_primary_location_hint = "weur"
+
+# --- Optional: Enable if you own a domain on Cloudflare for the Go WhatsApp Bridge Tunnel ---
+enable_whatsapp_tunnel = false
+cloudflare_zone_id     = ""
+bridge_hostname        = "" # e.g. "wa-bridge.yourdomain.com"
+
+# --- Optional: Attach a custom domain to the Worker (after initial Worker deploy) ---
+worker_custom_domain = "" # e.g. "ecoturni.yourdomain.com"

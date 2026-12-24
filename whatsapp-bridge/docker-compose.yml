@@ -15,3 +15,20 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+  # Optional free Zero-Trust Cloudflare Tunnel sidecar (exposes bridge over HTTPS with zero open firewall ports).
+  # Launch with: docker compose --profile tunnel up -d
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: ecoturni-cloudflared
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
+    depends_on:
+      - whatsapp-bridge
+    mem_limit: 64m
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
