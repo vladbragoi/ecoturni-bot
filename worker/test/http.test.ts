@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { signHmacSha256 } from "../src/adapters/crypto.js";
+import { parseTelegramUpdate } from "../src/adapters/telegram.js";
 import worker from "../src/index.js";
 
 function createTestEnv(): { env: Env; waitPromises: Promise<unknown>[] } {
@@ -132,5 +133,58 @@ describe("Cloudflare Worker HTTP Routes", () => {
       makeCtx(waitPromises)
     );
     expect(res.status).toBe(404);
+  });
+
+  it("rejects wrong secret on POST /admin/telegram/sync-webhook with 401", async () => {
+    const { env, waitPromises } = createTestEnv();
+    const tgEnv = {
+      ...env,
+      TELEGRAM_BOT_TOKEN: "dummy-token",
+      TELEGRAM_WEBHOOK_SECRET: "real-secret",
+    } as unknown as Env;
+    const res = await worker.fetch(
+      new Request("https://ecoturni.example.com/admin/telegram/sync-webhook", {
+        method: "POST",
+        headers: {
+          "X-Telegram-Bot-Api-Secret-Token": "wrong-secret",
+        },
+      }),
+      tgEnv,
+      makeCtx(waitPromises)
+    );
+    expect(res.status).toBe(401);
+  });
+
+  it("returns 503 on POST /admin/telegram/sync-webhook when Telegram secrets are missing", async () => {
+    const { env, waitPromises } = createTestEnv();
+    const res = await worker.fetch(
+      new Request("https://ecoturni.example.com/admin/telegram/sync-webhook", {
+        method: "POST",
+      }),
+      env,
+      makeCtx(waitPromises)
+    );
+    expect(res.status).toBe(503);
+  });
+
+  it("parses Telegram my_chat_member join transitions into group_joined events", () => {
+    const event = parseTelegramUpdate({
+      update_id: 901,
+      my_chat_member: {
+        chat: { id: -100123456, type: "supergroup", title: "Condominio Test" },
+        from: { id: 42, first_name: "Mario", last_name: "Rossi", username: "mario" },
+        date: 1766670000,
+        old_chat_member: { status: "left" },
+        new_chat_member: { status: "member", user: { is_bot: true } },
+      },
+    });
+    expect(event).not.toBeNull();
+    expect(event?.type).toBe("group_joined");
+    if (event?.type === "group_joined") {
+      expect(event.chatId).toBe("-100123456");
+      expect(event.chatName).toBe("Condominio Test");
+      expect(event.participants).toHaveLength(1);
+      expect(event.participants[0]?.displayName).toBe("Mario Rossi");
+    }
   });
 });

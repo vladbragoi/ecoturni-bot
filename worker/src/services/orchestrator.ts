@@ -49,13 +49,16 @@ export class BotOrchestrator {
     now: Date = new Date()
   ): Promise<void> {
     if (event.type === "group_joined") {
-      const { group } = await this.repo.findOrCreateGroup({
+      const { group, created } = await this.repo.findOrCreateGroup({
         channel: event.channel,
         externalChatId: event.chatId,
         name: event.chatName,
         timezone: this.cfg.defaultTimezone,
         reminderTime: this.cfg.defaultReminderTime,
       });
+      if (!created) {
+        return;
+      }
       await this.census.startGroupCensus({
         group,
         adapter,

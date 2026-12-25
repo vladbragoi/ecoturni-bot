@@ -202,6 +202,74 @@ app.post("/webhook/telegram", async (c) => {
   return c.json({ ok: true });
 });
 
+async function syncTelegramWebhook(
+  env: AppEnv,
+  opts: { force: boolean }
+): Promise<{ status: 200 | 400 | 502 | 503; body: Record<string, unknown> }> {
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_WEBHOOK_SECRET) {
+    return {
+      status: 503,
+      body: { ok: false, error: "telegram_secrets_missing" },
+    };
+  }
+  const base = (env.PUBLIC_BASE_URL || "").replace(/\/+$/, "");
+  if (!base.startsWith("https://")) {
+    return {
+      status: 400,
+      body: { ok: false, error: "https_public_base_url_required" },
+    };
+  }
+
+  const expectedUrl = `${base}/webhook/telegram`;
+  const adapter = new TelegramAdapter(env.TELEGRAM_BOT_TOKEN);
+  const info = await adapter.getWebhookInfo();
+
+  if (!opts.force && info && info.url) {
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        alreadyConfigured: true,
+        matchesExpected: info.url === expectedUrl,
+        url: info.url === expectedUrl ? expectedUrl : "(other)",
+        pendingUpdateCount: info.pendingUpdateCount,
+        lastErrorMessage: info.lastErrorMessage ?? null,
+      },
+    };
+  }
+
+  const res = await adapter.setWebhook(expectedUrl, env.TELEGRAM_WEBHOOK_SECRET);
+  return {
+    status: res.ok ? 200 : 502,
+    body: {
+      ok: res.ok,
+      registered: res.ok,
+      url: expectedUrl,
+      description: res.description ?? null,
+    },
+  };
+}
+
+// Idempotent Telegram webhook registration (bootstrap-only without secret header; force-update with valid secret header)
+app.post("/admin/telegram/sync-webhook", async (c) => {
+  const providedSecret = c.req.header("X-Telegram-Bot-Api-Secret-Token") ?? "";
+  const expectedSecret = c.env.TELEGRAM_WEBHOOK_SECRET ?? "";
+  let force = false;
+
+  if (providedSecret) {
+    const ok =
+      Boolean(expectedSecret) &&
+      (await timingSafeStringEqual(providedSecret, expectedSecret));
+    if (!ok) {
+      return c.json({ error: "unauthorized" }, 401);
+    }
+    force = true;
+  }
+
+  const result = await syncTelegramWebhook(c.env, { force });
+  return c.json(result.body, result.status);
+});
+
 app.onError((err, c) => {
   console.error(
     JSON.stringify({
@@ -226,19 +294,43 @@ export default {
     const appEnv = env as AppEnv;
     const { orchestrator } = buildOrchestrator(appEnv);
     ctx.waitUntil(
-      orchestrator
-        .runScheduledTick((channel) => resolveAdapter(channel, appEnv))
-        .then((stats) => {
-          console.log(JSON.stringify({ message: "cron_tick_completed", ...stats }));
-        })
-        .catch((err) => {
-          console.error(
-            JSON.stringify({
-              message: "cron_tick_failed",
-              error: err instanceof Error ? err.message : String(err),
-            })
-          );
-        })
+      (async () => {
+        if (
+          appEnv.TELEGRAM_BOT_TOKEN &&
+          appEnv.TELEGRAM_WEBHOOK_SECRET &&
+          appEnv.PUBLIC_BASE_URL?.startsWith("https://")
+        ) {
+          try {
+            const syncResult = await syncTelegramWebhook(appEnv, { force: false });
+            console.log(
+              JSON.stringify({
+                message: "telegram_webhook_sync",
+                status: syncResult.status,
+                ...syncResult.body,
+              })
+            );
+          } catch (err) {
+            console.error(
+              JSON.stringify({
+                message: "telegram_webhook_sync_failed",
+                error: err instanceof Error ? err.message : String(err),
+              })
+            );
+          }
+        }
+
+        const stats = await orchestrator.runScheduledTick((channel) =>
+          resolveAdapter(channel, appEnv)
+        );
+        console.log(JSON.stringify({ message: "cron_tick_completed", ...stats }));
+      })().catch((err) => {
+        console.error(
+          JSON.stringify({
+            message: "cron_tick_failed",
+            error: err instanceof Error ? err.message : String(err),
+          })
+        );
+      })
     );
   },
 } satisfies ExportedHandler<Env>;
