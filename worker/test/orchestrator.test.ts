@@ -429,4 +429,124 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(html).not.toContain("<script>");
     expect(html).toContain("&lt;script&gt;");
   });
+
+  it("auto-accepts an unmentioned group PDF in awaiting_schedule while ignoring normal chatter", async () => {
+    const adapter = new MockAdapter();
+    const { group } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100999",
+      name: "EcoTurni Test",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    await repo.updateGroupOnboarding(group.id, { onboardingState: "awaiting_schedule" });
+
+    // Normal unmentioned chatter must stay ignored
+    await orchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "evt-chat",
+        chatId: "-100999",
+        chatName: "EcoTurni Test",
+        isGroup: true,
+        senderId: "1001",
+        senderName: "Mario",
+        text: "buongiorno a tutti come va",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: "2026-01-05T08:00:00.000Z",
+      },
+      adapter
+    );
+    expect(adapter.groupMessages).toHaveLength(0);
+    expect((await repo.getGroupById(group.id))?.onboardingState).toBe("awaiting_schedule");
+
+    // Unmentioned PDF upload in awaiting_schedule must be extracted and staged
+    await orchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "evt-pdf",
+        chatId: "-100999",
+        chatName: "EcoTurni Test",
+        isGroup: true,
+        senderId: "1001",
+        senderName: "Mario",
+        text: "Calendario attuale",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        media: {
+          kind: "document",
+          mimeType: "application/pdf",
+          dataBase64: "JVBERi0xLjQK",
+          filename: "calendario.pdf",
+        },
+        timestampIso: "2026-01-05T08:01:00.000Z",
+      },
+      adapter
+    );
+    expect((await repo.getGroupById(group.id))?.onboardingState).toBe(
+      "awaiting_schedule_confirm"
+    );
+    expect(adapter.groupMessages).toHaveLength(1);
+    expect(adapter.groupMessages[0]?.text).toContain("Milano");
+  });
+
+  it("routes a PDF sent in DM directly to extractMunicipalSchedule during awaiting_schedule", async () => {
+    const adapter = new MockAdapter();
+    const { group } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100888",
+      name: "EcoTurni DM",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    await repo.upsertParticipants(group.id, [
+      { externalUserId: "2001", displayName: "Giulia" },
+    ]);
+    await repo.updateGroupOnboarding(group.id, { onboardingState: "awaiting_schedule" });
+    const member = await repo.getMemberByExternalUser(group.id, "2001");
+    const hh = await repo.createHousehold({
+      groupId: group.id,
+      label: "Giulia",
+      participates: true,
+    });
+    await repo.assignMemberToHousehold({
+      memberId: member!.id,
+      householdId: hh.id,
+      participates: true,
+      isPrimaryContact: true,
+      censusStatus: "confirmed",
+    });
+
+    await orchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "evt-dm-pdf",
+        chatId: "2001",
+        isGroup: false,
+        senderId: "2001",
+        senderName: "Giulia",
+        text: "Calendario attuale",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        media: {
+          kind: "document",
+          mimeType: "application/pdf",
+          dataBase64: "JVBERi0xLjQK",
+          filename: "calendario.pdf",
+        },
+        timestampIso: "2026-01-05T08:02:00.000Z",
+      },
+      adapter
+    );
+
+    expect((await repo.getGroupById(group.id))?.onboardingState).toBe(
+      "awaiting_schedule_confirm"
+    );
+    expect(adapter.directMessages).toHaveLength(1);
+    expect(adapter.directMessages[0]?.text).toContain("Milano");
+  });
 });

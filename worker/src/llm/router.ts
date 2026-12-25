@@ -233,6 +233,7 @@ export class FreeLLMRouter implements LLMClient {
         "x-goog-api-key": this.geminiApiKey,
       },
       body: JSON.stringify(requestBody),
+      signal: AbortSignal.timeout(15_000),
     });
 
     if (!resp.ok) {
@@ -278,7 +279,7 @@ export class FreeLLMRouter implements LLMClient {
       ? `${params.systemInstruction}\n\nRispondi ESCLUSIVAMENTE con un singolo oggetto JSON valido conforme a questo JSON Schema (nessun testo extra fuori dal JSON):\n${JSON.stringify(params.jsonSchema)}`
       : params.systemInstruction;
 
-    const buildPayload = (useJsonMode: boolean): Record<string, unknown> => {
+    const buildPayload = (useEnhancedOptions: boolean): Record<string, unknown> => {
       const payload: Record<string, unknown> = {
         model: this.openRouterModel,
         messages: [
@@ -286,6 +287,7 @@ export class FreeLLMRouter implements LLMClient {
           { role: "user", content: userContent },
         ],
         temperature: 0.1,
+        max_tokens: 2048,
       };
 
       const plugins: Array<Record<string, unknown>> = [];
@@ -293,9 +295,12 @@ export class FreeLLMRouter implements LLMClient {
         // Use cloudflare-ai explicitly so PDF parsing remains free instead of defaulting to paid mistral-ocr.
         plugins.push({ id: "file-parser", pdf: { engine: "cloudflare-ai" } });
       }
-      if (useJsonMode) {
-        plugins.push({ id: "response-healing" });
-        payload.response_format = { type: "json_object" };
+      if (useEnhancedOptions) {
+        payload.reasoning = { effort: "low", exclude: true };
+        if (params.jsonSchema) {
+          plugins.push({ id: "response-healing" });
+          payload.response_format = { type: "json_object" };
+        }
       }
       if (plugins.length > 0) {
         payload.plugins = plugins;
@@ -304,7 +309,7 @@ export class FreeLLMRouter implements LLMClient {
       return payload;
     };
 
-    const sendRequest = (useJsonMode: boolean) =>
+    const sendRequest = (useEnhancedOptions: boolean) =>
       fetch("https://openrouter.ai/api/v1/chat/completions", {
         method: "POST",
         headers: {
@@ -313,17 +318,13 @@ export class FreeLLMRouter implements LLMClient {
           "HTTP-Referer": "https://github.com/vladbragoi/ecoturni-bot",
           "X-Title": "EcoTurni Bot",
         },
-        body: JSON.stringify(buildPayload(useJsonMode)),
+        body: JSON.stringify(buildPayload(useEnhancedOptions)),
+        signal: AbortSignal.timeout(40_000),
       });
 
-    const useJsonInitially = Boolean(params.jsonSchema);
-    let resp = await sendRequest(useJsonInitially);
+    let resp = await sendRequest(true);
 
-    if (
-      !resp.ok &&
-      useJsonInitially &&
-      (resp.status === 400 || resp.status === 404)
-    ) {
+    if (!resp.ok && (resp.status === 400 || resp.status === 404)) {
       resp = await sendRequest(false);
     }
 

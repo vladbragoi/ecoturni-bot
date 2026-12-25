@@ -192,47 +192,73 @@ app.post("/webhook/telegram", async (c) => {
   }
   const mediaRef = extractTelegramMediaRef(body);
 
-  const { orchestrator } = buildOrchestrator(c.env);
-  c.executionCtx.waitUntil(
-    (async () => {
-      if (event.type === "message" && mediaRef) {
-        const willProcess =
-          !event.isGroup ||
-          event.text.trim().startsWith("/") ||
-          event.isMentioningBot ||
-          event.isReplyToBot;
-        if (willProcess && adapter instanceof TelegramAdapter) {
-          event.media = await adapter.downloadFile(mediaRef);
+  const { repo, orchestrator } = buildOrchestrator(c.env);
+  try {
+    if (event.type === "message" && mediaRef) {
+      let willProcess =
+        !event.isGroup ||
+        event.text.trim().startsWith("/") ||
+        event.isMentioningBot ||
+        event.isReplyToBot;
+      if (
+        !willProcess &&
+        event.isGroup &&
+        (mediaRef.kind === "document" ||
+          (mediaRef.kind === "image" &&
+            /calendario|raccolta|comune|volantino|bidon/i.test(event.text)))
+      ) {
+        const existing = await repo.getGroupByExternalChat("telegram", event.chatId);
+        if (existing?.onboardingState === "awaiting_schedule") {
+          willProcess = true;
         }
       }
-      await orchestrator.handleEvent(event, adapter);
-    })().catch(async (err) => {
-      const errorMsg = err instanceof Error ? err.message : String(err);
-      console.error(
-        JSON.stringify({
-          message: "telegram_event_processing_failed",
-          error: errorMsg,
-        })
-      );
-      if (event.type === "message") {
-        let userMessage: string;
-        if (errorMsg.includes("HTTP 402") || errorMsg.includes("prepayment credits")) {
-          userMessage = errorMsg.includes("OpenRouter")
-            ? "⚠️ Errore AI (OpenRouter HTTP 402): crediti insufficienti o funzione a pagamento richiesta su OpenRouter."
-            : "⚠️ Errore AI (Gemini HTTP 402): i crediti prepagati del progetto Google AI Studio risultano esauriti. Per usare il piano gratuito disattiva la fatturazione sul progetto AI Studio (o usa una chiave di un progetto Free Tier) oppure aggiungi OPENROUTER_API_KEY gratuito su Cloudflare.";
-        } else if (errorMsg.includes("HTTP 429")) {
-          userMessage =
-            "⚠️ Limite temporaneo del modello AI raggiunto (429). Riprova tra un minuto.";
-        } else {
-          userMessage =
-            "⚠️ Si è verificato un errore temporaneo nell'elaborazione della richiesta AI. Riprova tra poco.";
+      if (willProcess && adapter instanceof TelegramAdapter) {
+        if (mediaRef.kind === "document") {
+          await adapter
+            .sendMessage({
+              chatId: event.chatId,
+              text: "⏳ Ho ricevuto il PDF, sto estraendo il calendario comunale (può richiedere 15–30 secondi)...",
+              replyToEventId: event.eventId,
+            })
+            .catch(() => {});
         }
-        await adapter
-          .sendMessage({ chatId: event.chatId, text: userMessage })
-          .catch(() => {});
+        event.media = await adapter.downloadFile(mediaRef);
       }
-    })
-  );
+    }
+    await orchestrator.handleEvent(event, adapter);
+  } catch (err) {
+    const errorMsg = err instanceof Error ? err.message : String(err);
+    console.error(
+      JSON.stringify({
+        message: "telegram_event_processing_failed",
+        error: errorMsg,
+      })
+    );
+    if (event.type === "message") {
+      let userMessage: string;
+      const isTimeout =
+        (err instanceof Error &&
+          (err.name === "TimeoutError" || err.name === "AbortError")) ||
+        /timeout|aborted/i.test(errorMsg);
+      if (isTimeout) {
+        userMessage =
+          "⏱️ Il modello AI gratuito ha impiegato troppo tempo a rispondere. Riprova tra qualche secondo!";
+      } else if (errorMsg.includes("HTTP 402") || errorMsg.includes("prepayment credits")) {
+        userMessage = errorMsg.includes("OpenRouter")
+          ? "⚠️ Errore AI (OpenRouter HTTP 402): crediti insufficienti o funzione a pagamento richiesta su OpenRouter."
+          : "⚠️ Errore AI (Gemini HTTP 402): i crediti prepagati del progetto Google AI Studio risultano esauriti. Per usare il piano gratuito disattiva la fatturazione sul progetto AI Studio (o usa una chiave di un progetto Free Tier) oppure aggiungi OPENROUTER_API_KEY gratuito su Cloudflare.";
+      } else if (errorMsg.includes("HTTP 429")) {
+        userMessage =
+          "⚠️ Limite temporaneo del modello AI raggiunto (429). Riprova tra un minuto.";
+      } else {
+        userMessage =
+          "⚠️ Si è verificato un errore temporaneo nell'elaborazione della richiesta AI. Riprova tra poco.";
+      }
+      await adapter
+        .sendMessage({ chatId: event.chatId, text: userMessage })
+        .catch(() => {});
+    }
+  }
 
   return c.json({ ok: true });
 });

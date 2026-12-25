@@ -66,6 +66,8 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     const orReq = capturedRequests[1]!;
     expect(orReq.url).toBe("https://openrouter.ai/api/v1/chat/completions");
     expect(orReq.body.model).toBe("openrouter/free");
+    expect(orReq.body.max_tokens).toBe(2048);
+    expect(orReq.body.reasoning).toEqual({ effort: "low", exclude: true });
     expect(orReq.body.response_format).toEqual({ type: "json_object" });
     expect(orReq.body.plugins).toEqual([
       { id: "file-parser", pdf: { engine: "cloudflare-ai" } },
@@ -148,11 +150,13 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     });
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(capturedBodies[0]?.reasoning).toEqual({ effort: "low", exclude: true });
     expect(capturedBodies[0]?.response_format).toEqual({ type: "json_object" });
     expect(capturedBodies[0]?.plugins).toEqual([
       { id: "file-parser", pdf: { engine: "cloudflare-ai" } },
       { id: "response-healing" },
     ]);
+    expect(capturedBodies[1]?.reasoning).toBeUndefined();
     expect(capturedBodies[1]?.response_format).toBeUndefined();
     expect(capturedBodies[1]?.plugins).toEqual([
       { id: "file-parser", pdf: { engine: "cloudflare-ai" } },
@@ -199,6 +203,8 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     });
 
     expect(answer).toBe("Va nell'indifferenziata.");
+    expect(capturedBody.max_tokens).toBe(2048);
+    expect(capturedBody.reasoning).toEqual({ effort: "low", exclude: true });
     expect(capturedBody.plugins).toBeUndefined();
     expect(capturedBody.response_format).toBeUndefined();
     const messages = capturedBody.messages as Array<{ role: string; content: unknown }>;

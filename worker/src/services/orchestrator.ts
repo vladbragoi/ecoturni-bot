@@ -134,6 +134,39 @@ export class BotOrchestrator {
       return;
     }
 
+    // Handle schedule confirmation or municipal calendar upload sent directly in DM
+    const trimmedDm = event.text.trim();
+    if (
+      group.onboardingState === "awaiting_schedule_confirm" &&
+      /^(?:\/confermo|confermo|si confermo|ok confermo)$/i.test(trimmedDm)
+    ) {
+      const confirmReply = await this.onboarding.confirmAndGenerateCalendar({
+        group,
+        publicBaseUrl: this.cfg.publicBaseUrl,
+        now,
+      });
+      await adapter.sendDirectMessage(event.senderId, confirmReply);
+      await adapter.sendMessage({
+        chatId: group.externalChatId,
+        text: confirmReply,
+      });
+      return;
+    }
+    if (
+      event.media?.kind === "document" ||
+      (group.onboardingState === "awaiting_schedule" &&
+        (event.media || trimmedDm.length > 8))
+    ) {
+      const preview = await this.onboarding.extractAndStageMunicipalSchedule({
+        group,
+        text: trimmedDm,
+        media: event.media,
+        now,
+      });
+      await adapter.sendDirectMessage(event.senderId, preview);
+      return;
+    }
+
     // Active member messaging in DM: handle swaps, personal shifts, or waste queries
     const reply = await this.dispatchActiveIntent(group, event, now);
     if (reply) {
@@ -143,7 +176,8 @@ export class BotOrchestrator {
 
   /**
    * Group message handler with strict activation gating:
-   * NEVER processes normal group chatter unless explicitly addressed via @mention, reply, or `/command`.
+   * NEVER processes normal group chatter unless explicitly addressed via @mention, reply, or `/command`
+   * (or when uploading the requested calendar PDF / confirming it during onboarding).
    */
   private async handleGroupMessage(
     event: IncomingMessageEvent,
@@ -154,7 +188,21 @@ export class BotOrchestrator {
     const isCommand = trimmed.startsWith("/");
 
     if (!isCommand && !event.isMentioningBot && !event.isReplyToBot) {
-      return;
+      const existing = await this.repo.getGroupByExternalChat(
+        event.channel,
+        event.chatId
+      );
+      const isExpectedScheduleUpload =
+        existing?.onboardingState === "awaiting_schedule" &&
+        (event.media?.kind === "document" ||
+          (event.media?.kind === "image" &&
+            /calendario|raccolta|comune|volantino|bidon/i.test(trimmed)));
+      const isExpectedScheduleConfirm =
+        existing?.onboardingState === "awaiting_schedule_confirm" &&
+        /^(confermo|si confermo|ok confermo)$/i.test(trimmed);
+      if (!isExpectedScheduleUpload && !isExpectedScheduleConfirm) {
+        return;
+      }
     }
 
     const { group } = await this.repo.findOrCreateGroup({
