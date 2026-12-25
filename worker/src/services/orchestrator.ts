@@ -48,6 +48,15 @@ export class BotOrchestrator {
     adapter: ChannelAdapter,
     now: Date = new Date()
   ): Promise<void> {
+    if (event.type === "chat_migrated") {
+      await this.repo.migrateGroupChatId(
+        event.channel,
+        event.oldChatId,
+        event.newChatId
+      );
+      return;
+    }
+
     if (event.type === "group_joined") {
       const { group, created } = await this.repo.findOrCreateGroup({
         channel: event.channel,

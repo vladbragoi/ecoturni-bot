@@ -255,4 +255,22 @@ describe("Cloudflare Worker HTTP Routes", () => {
       kind: "image",
     });
   });
+
+  it("parses Telegram migrate_to_chat_id into chat_migrated events", () => {
+    const event = parseTelegramUpdate({
+      update_id: 905,
+      message: {
+        message_id: 58,
+        date: 1766670400,
+        chat: { id: -5562383439, type: "group", title: "EcoTurni" },
+        migrate_to_chat_id: -1005629433670,
+      },
+    });
+    expect(event).not.toBeNull();
+    expect(event?.type).toBe("chat_migrated");
+    if (event?.type === "chat_migrated") {
+      expect(event.oldChatId).toBe("-5562383439");
+      expect(event.newChatId).toBe("-1005629433670");
+    }
+  });
 });

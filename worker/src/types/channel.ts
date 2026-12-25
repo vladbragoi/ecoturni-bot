@@ -48,7 +48,19 @@ export interface GroupJoinedEvent {
   timestampIso: string;
 }
 
-export type ChannelWebhookEvent = IncomingMessageEvent | GroupJoinedEvent;
+export interface ChatMigratedEvent {
+  type: "chat_migrated";
+  channel: ChannelName;
+  eventId: string;
+  oldChatId: string;
+  newChatId: string;
+  timestampIso: string;
+}
+
+export type ChannelWebhookEvent =
+  | IncomingMessageEvent
+  | GroupJoinedEvent
+  | ChatMigratedEvent;
 
 export interface OutgoingMessage {
   chatId: string;

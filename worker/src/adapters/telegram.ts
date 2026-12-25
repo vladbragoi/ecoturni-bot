@@ -205,6 +205,7 @@ interface TelegramUpdate {
     new_chat_members?: Array<{ id: number; first_name: string; is_bot?: boolean }>;
     photo?: Array<{ file_id: string; file_size?: number; width?: number; height?: number }>;
     document?: { file_id: string; file_name?: string; mime_type?: string; file_size?: number };
+    migrate_to_chat_id?: number;
   };
   my_chat_member?: {
     chat: { id: number; type: string; title?: string };
@@ -290,6 +291,16 @@ export function parseTelegramUpdate(
   }
 
   const msg = update.message;
+  if (msg && typeof msg.migrate_to_chat_id === "number") {
+    return {
+      type: "chat_migrated",
+      channel: "telegram",
+      eventId: String(msg.message_id),
+      oldChatId: String(msg.chat.id),
+      newChatId: String(msg.migrate_to_chat_id),
+      timestampIso: new Date(msg.date * 1000).toISOString(),
+    };
+  }
   if (!msg || !msg.from || msg.from.is_bot) return null;
 
   const isGroup = msg.chat.type === "group" || msg.chat.type === "supergroup";

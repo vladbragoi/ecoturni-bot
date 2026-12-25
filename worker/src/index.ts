@@ -206,13 +206,30 @@ app.post("/webhook/telegram", async (c) => {
         }
       }
       await orchestrator.handleEvent(event, adapter);
-    })().catch((err) => {
+    })().catch(async (err) => {
+      const errorMsg = err instanceof Error ? err.message : String(err);
       console.error(
         JSON.stringify({
           message: "telegram_event_processing_failed",
-          error: err instanceof Error ? err.message : String(err),
+          error: errorMsg,
         })
       );
+      if (event.type === "message") {
+        let userMessage: string;
+        if (errorMsg.includes("HTTP 402") || errorMsg.includes("prepayment credits")) {
+          userMessage =
+            "⚠️ Errore AI (Gemini HTTP 402): i crediti prepagati del progetto Google AI Studio risultano esauriti. Per usare il piano gratuito disattiva la fatturazione sul progetto AI Studio (o usa una chiave di un progetto Free Tier) oppure aggiungi OPENROUTER_API_KEY gratuito su Cloudflare.";
+        } else if (errorMsg.includes("HTTP 429")) {
+          userMessage =
+            "⚠️ Limite temporaneo del modello AI raggiunto (429). Riprova tra un minuto.";
+        } else {
+          userMessage =
+            "⚠️ Si è verificato un errore temporaneo nell'elaborazione della richiesta AI. Riprova tra poco.";
+        }
+        await adapter
+          .sendMessage({ chatId: event.chatId, text: userMessage })
+          .catch(() => {});
+      }
     })
   );
 

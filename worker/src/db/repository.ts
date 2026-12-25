@@ -125,6 +125,36 @@ export class CondoRepository {
     return { group, created };
   }
 
+  async migrateGroupChatId(
+    channel: ChannelName,
+    oldChatId: string,
+    newChatId: string
+  ): Promise<boolean> {
+    if (!oldChatId || !newChatId || oldChatId === newChatId) return false;
+    try {
+      const existingTarget = await this.getGroupByExternalChat(channel, newChatId);
+      if (existingTarget) return false;
+      const res = await this.db
+        .prepare(
+          "UPDATE groups SET external_chat_id = ? WHERE channel = ? AND external_chat_id = ?"
+        )
+        .bind(newChatId, channel, oldChatId)
+        .run();
+      return Number(res.meta?.changes ?? 0) > 0;
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          message: "group_chat_id_migration_failed",
+          channel,
+          oldChatId,
+          newChatId,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+      return false;
+    }
+  }
+
   async getGroupById(id: string): Promise<CondoGroup | null> {
     const row = await this.db
       .prepare("SELECT * FROM groups WHERE id = ?")
