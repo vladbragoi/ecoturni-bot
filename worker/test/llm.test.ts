@@ -297,4 +297,56 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
       },
     ]);
   });
+
+  it("retries OpenRouter without enhanced options when attempt 1 throws TimeoutError", async () => {
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      capturedBodies.push(body);
+
+      if (capturedBodies.length === 1) {
+        throw Object.assign(new Error("The operation was aborted due to timeout"), {
+          name: "TimeoutError",
+        });
+      }
+
+      return new Response(
+        JSON.stringify({
+          model: "qwen/qwen2.5-vl-72b-instruct:free",
+          choices: [
+            {
+              message: {
+                content: "Va nella plastica.",
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const router = new FreeLLMRouter({
+      openRouterApiKey: "test-openrouter-key",
+    });
+
+    const answer = await router.classifyWasteItem({
+      queryText: "dove posso buttarlo?",
+      municipality: "Verona (AMIA)",
+      wasteRulesText: "Tubetto dentifricio vuoto: Multi Plastica e Metalli.",
+      media: {
+        kind: "image",
+        mimeType: "image/jpeg",
+        dataBase64: "AQID",
+        filename: "photo.jpg",
+      },
+    });
+
+    expect(answer).toBe("Va nella plastica.");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(capturedBodies[0]?.max_tokens).toBe(8192);
+    expect(capturedBodies[1]?.max_tokens).toBeUndefined();
+    expect(capturedBodies[1]?.response_format).toBeUndefined();
+    expect(capturedBodies[1]?.plugins).toBeUndefined();
+  });
 });

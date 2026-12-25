@@ -34,7 +34,7 @@ const SCHEDULE_WEEKDAY_RE =
 const SCHEDULE_BIN_RE =
   /\b(umido|organico|plastica|carta|cartone|vetro|metalli|lattine|indifferenziat[ao]|secco|residuo|multimateriale|bidon[ei]|raccolta|calendario)\b/i;
 const WASTE_QUESTION_RE =
-  /\b(dove\s+(si\s+|posso\s+)?butt|dove\s+va\b|che\s+bidone|quale\s+bidone|cos['’]?è\b)/i;
+  /\b(dove\s+(si\s+|posso\s+|lo\s+|la\s+|li\s+|le\s+)?(butt|gett|mett)|dove\s+va\b|che\s+bidone|quale\s+bidone|come\s+(si\s+)?(smalt|differenzi)|cos['’]?è\b)/i;
 const REGULATION_KEYWORD_RE =
   /\b(regolamento|dizionario|guida\s+(alla\s+)?differenziata|dove\s+lo\s+butto|regole\s+(di\s+)?conferimento)\b/i;
 
@@ -440,6 +440,18 @@ export class BotOrchestrator {
       return this.formatHelpText(group);
     }
 
+    const isDirectImageWasteQuery =
+      event.media?.kind === "image" &&
+      (!trimmed || /^(?:e\s+)?(?:quest[oaie]|dove)\s*\??$/i.test(trimmed));
+    if (WASTE_QUESTION_RE.test(trimmed) || isDirectImageWasteQuery) {
+      return this.llm.classifyWasteItem({
+        queryText: trimmed,
+        municipality: group.municipality,
+        wasteRulesText: group.wasteRulesText,
+        media: event.media,
+      });
+    }
+
     const hasPendingSwap = member?.householdId
       ? Boolean(await this.repo.findPendingSwapForTarget(group.id, member.householdId))
       : false;
@@ -449,7 +461,6 @@ export class BotOrchestrator {
       hasMedia: Boolean(event.media),
       mediaKind: event.media?.kind,
       hasPendingSwapForUser: hasPendingSwap,
-      media: event.media,
     });
 
     switch (intent.intent) {

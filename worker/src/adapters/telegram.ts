@@ -88,6 +88,13 @@ export class TelegramAdapter implements ChannelAdapter {
     return this.sendMessage({ chatId: externalUserId, text });
   }
 
+  async sendTypingAction(chatId: string): Promise<void> {
+    await this.callTelegram("sendChatAction", {
+      chat_id: chatId,
+      action: "typing",
+    });
+  }
+
   async fetchGroupParticipants(_chatId: string): Promise<GroupParticipant[]> {
     // Telegram Bot API restricts listing all non-admin members; members register via group replies/DMs
     return [];

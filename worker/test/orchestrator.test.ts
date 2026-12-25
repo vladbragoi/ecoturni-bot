@@ -686,4 +686,131 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(updated?.pendingScheduleJson).toBeNull();
     expect(adapter.groupMessages[0]?.text).toContain("Verona (AMIA)");
   });
+
+  it("calls classifyWasteItem directly without parseUserIntent when replying to a photo with 'dove posso buttarlo?'", async () => {
+    const adapter = new MockAdapter();
+    let parseIntentCalls = 0;
+    let classifyCalls = 0;
+    let capturedMediaKind: string | undefined;
+    const baseLlm = createMockLLM();
+    const spyLlm: LLMClient = {
+      ...baseLlm,
+      async parseUserIntent(params) {
+        parseIntentCalls += 1;
+        return baseLlm.parseUserIntent(params);
+      },
+      async classifyWasteItem(params) {
+        classifyCalls += 1;
+        capturedMediaKind = params.media?.kind;
+        return "Multi Plastica e Metalli (AMIA Verona 2025).";
+      },
+    };
+    const spyOrchestrator = new BotOrchestrator(repo, spyLlm, {
+      defaultTimezone: "Europe/Rome",
+      defaultReminderTime: "09:00",
+      publicBaseUrl: "https://ecoturni.example.com",
+      censusDmsPerTick: 2,
+    });
+
+    const { group } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100777",
+      name: "EcoTurni Foto Test",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    await repo.updateGroupOnboarding(group.id, {
+      onboardingState: "active",
+      municipality: "Verona (AMIA)",
+    });
+
+    await spyOrchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "evt-waste-photo",
+        chatId: "-100777",
+        isGroup: true,
+        senderId: "5001",
+        senderName: "V",
+        text: "dove posso buttarlo?",
+        isMentioningBot: true,
+        isReplyToBot: false,
+        media: {
+          kind: "image",
+          mimeType: "image/jpeg",
+          dataBase64: "AQID",
+          filename: "photo.jpg",
+        },
+        timestampIso: "2026-12-25T22:42:37.000Z",
+      },
+      adapter
+    );
+
+    expect(parseIntentCalls).toBe(0);
+    expect(classifyCalls).toBe(1);
+    expect(capturedMediaKind).toBe("image");
+    expect(adapter.groupMessages[0]?.text).toContain("Multi Plastica e Metalli");
+  });
+
+  it("keeps parseUserIntent text-only when an active user sends an image with non-waste text", async () => {
+    const adapter = new MockAdapter();
+    const capturedIntentCalls: Array<Parameters<LLMClient["parseUserIntent"]>[0]> = [];
+    const baseLlm = createMockLLM();
+    const spyLlm: LLMClient = {
+      ...baseLlm,
+      async parseUserIntent(params) {
+        capturedIntentCalls.push(params);
+        return {
+          intent: "help",
+          targetHouseholdHint: null,
+          wasteItemQuery: null,
+          conversationalReply: null,
+        };
+      },
+    };
+    const spyOrchestrator = new BotOrchestrator(repo, spyLlm, {
+      defaultTimezone: "Europe/Rome",
+      defaultReminderTime: "09:00",
+      publicBaseUrl: "https://ecoturni.example.com",
+      censusDmsPerTick: 2,
+    });
+
+    const { group } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100888",
+      name: "EcoTurni Intent Text Only",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    await repo.updateGroupOnboarding(group.id, { onboardingState: "active" });
+
+    await spyOrchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "evt-non-waste-photo",
+        chatId: "-100888",
+        isGroup: true,
+        senderId: "5002",
+        senderName: "Marco",
+        text: "scambio il mio turno",
+        isMentioningBot: true,
+        isReplyToBot: false,
+        media: {
+          kind: "image",
+          mimeType: "image/jpeg",
+          dataBase64: "AQID",
+          filename: "photo.jpg",
+        },
+        timestampIso: "2026-12-25T22:45:00.000Z",
+      },
+      adapter
+    );
+
+    expect(capturedIntentCalls).toHaveLength(1);
+    expect(capturedIntentCalls[0]?.hasMedia).toBe(true);
+    expect(capturedIntentCalls[0]?.mediaKind).toBe("image");
+    expect(capturedIntentCalls[0]?.media).toBeUndefined();
+  });
 });

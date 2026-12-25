@@ -227,6 +227,8 @@ app.post("/webhook/telegram", async (c) => {
               replyToEventId: event.eventId,
             })
             .catch(() => {});
+        } else if (mediaRef.kind === "image") {
+          await adapter.sendTypingAction(event.chatId).catch(() => {});
         }
         event.media = await adapter.downloadFile(mediaRef);
       }

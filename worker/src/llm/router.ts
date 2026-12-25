@@ -338,7 +338,7 @@ export class FreeLLMRouter implements LLMClient {
       return payload;
     };
 
-    const sendRequest = (useEnhancedOptions: boolean) =>
+    const sendRequest = (useEnhancedOptions: boolean, timeoutMs: number) =>
       fetch("https://openrouter.ai/api/v1/chat/completions", {
         method: "POST",
         headers: {
@@ -348,12 +348,42 @@ export class FreeLLMRouter implements LLMClient {
           "X-Title": "EcoTurni Bot",
         },
         body: JSON.stringify(buildPayload(useEnhancedOptions)),
-        signal: AbortSignal.timeout(40_000),
+        signal: AbortSignal.timeout(timeoutMs),
       });
 
     for (const useEnhancedOptions of [true, false]) {
       const attempt = useEnhancedOptions ? 1 : 2;
-      const resp = await sendRequest(useEnhancedOptions);
+      const timeoutMs =
+        params.media?.kind === "document"
+          ? useEnhancedOptions
+            ? 30_000
+            : 25_000
+          : useEnhancedOptions
+            ? 22_000
+            : 25_000;
+
+      let resp: Response;
+      try {
+        resp = await sendRequest(useEnhancedOptions, timeoutMs);
+      } catch (err) {
+        const isTimeout =
+          (err instanceof Error &&
+            (err.name === "TimeoutError" || err.name === "AbortError")) ||
+          /timeout|aborted/i.test(String(err));
+        if (useEnhancedOptions && isTimeout) {
+          console.warn(
+            JSON.stringify({
+              message: "openrouter_retry_timeout",
+              attempt,
+              timeoutMs,
+              hasMedia: Boolean(params.media),
+              mediaKind: params.media?.kind ?? null,
+            })
+          );
+          continue;
+        }
+        throw err;
+      }
 
       if (!resp.ok) {
         const errBody = await resp.text();
@@ -548,7 +578,8 @@ export class FreeLLMRouter implements LLMClient {
       "Sei EcoTurni, assistente AI per la raccolta differenziata condominiale in Italia. " +
       "Rispondi in modo conciso (massimo 4 righe), pratico e amichevole in italiano (o nella lingua dell'utente). " +
       "Dai sempre priorita al regolamento comunale/condominiale fornito. Se il regolamento locale non specifica un dettaglio, " +
-      "applica le buone pratiche standard italiane avvisando brevemente di verificare in caso di dubbi.";
+      "applica le buone pratiche standard italiane avvisando brevemente di verificare in caso di dubbi. " +
+      "Se e presente una foto di una confezione, leggi anche eventuali simboli o diciture di smaltimento sull'etichetta (es. codici materiale o 'Raccolta Plastica/Carta/Alluminio') e combinali con il regolamento del comune.";
 
     const prompt = [
       `Comune del condominio: ${params.municipality ?? "Non specificato"}`,
