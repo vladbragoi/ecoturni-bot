@@ -28,6 +28,30 @@ export interface OrchestratorConfig {
   censusDmsPerTick: number;
 }
 
+const SCHEDULE_WEEKDAY_RE =
+  /\b(luned[iì]|marted[iì]|mercoled[iì]|gioved[iì]|venerd[iì]|sabat[oi]|domenic[ae])\b/i;
+const SCHEDULE_BIN_RE =
+  /\b(umido|organico|plastica|carta|cartone|vetro|metalli|lattine|indifferenziat[ao]|secco|residuo|multimateriale|bidon[ei]|raccolta|calendario)\b/i;
+const WASTE_QUESTION_RE =
+  /\b(dove\s+(si\s+|posso\s+)?butt|dove\s+va\b|che\s+bidone|quale\s+bidone|cos['’]?è\b)/i;
+
+function shouldExtractScheduleDirectly(
+  group: CondoGroup,
+  event: IncomingMessageEvent,
+  trimmed: string
+): boolean {
+  if (event.media?.kind === "document") return true;
+  if (group.onboardingState !== "awaiting_schedule") return false;
+  if (event.media?.kind === "image") {
+    return !WASTE_QUESTION_RE.test(trimmed);
+  }
+  return (
+    !WASTE_QUESTION_RE.test(trimmed) &&
+    SCHEDULE_WEEKDAY_RE.test(trimmed) &&
+    SCHEDULE_BIN_RE.test(trimmed)
+  );
+}
+
 export class BotOrchestrator {
   readonly census: CensusService;
   readonly onboarding: OnboardingService;
@@ -152,11 +176,7 @@ export class BotOrchestrator {
       });
       return;
     }
-    if (
-      event.media?.kind === "document" ||
-      (group.onboardingState === "awaiting_schedule" &&
-        (event.media || trimmedDm.length > 8))
-    ) {
+    if (shouldExtractScheduleDirectly(group, event, trimmedDm)) {
       const preview = await this.onboarding.extractAndStageMunicipalSchedule({
         group,
         text: trimmedDm,
@@ -305,10 +325,7 @@ export class BotOrchestrator {
     }
 
     // --- CONTEXTUAL ONBOARDING & AI NATURAL LANGUAGE ---
-    if (
-      event.media?.kind === "document" ||
-      (group.onboardingState === "awaiting_schedule" && (event.media || trimmed.length > 8))
-    ) {
+    if (shouldExtractScheduleDirectly(group, event, trimmed)) {
       return this.onboarding.extractAndStageMunicipalSchedule({
         group,
         text: trimmed,

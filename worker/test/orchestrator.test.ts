@@ -549,4 +549,40 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(adapter.directMessages).toHaveLength(1);
     expect(adapter.directMessages[0]?.text).toContain("Milano");
   });
+
+  it("routes waste questions during awaiting_schedule to classifyWasteItem instead of extractMunicipalSchedule", async () => {
+    const adapter = new MockAdapter();
+    const { group } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100777",
+      name: "EcoTurni Waste Q&A",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    await repo.updateGroupOnboarding(group.id, { onboardingState: "awaiting_schedule" });
+
+    await orchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "evt-waste-q",
+        chatId: "-100777",
+        chatName: "EcoTurni Waste Q&A",
+        isGroup: true,
+        senderId: "3001",
+        senderName: "Luca",
+        text: "Dove posso buttare il bicchiere di carta?",
+        isMentioningBot: true,
+        isReplyToBot: false,
+        timestampIso: "2026-01-05T08:03:00.000Z",
+      },
+      adapter
+    );
+
+    expect((await repo.getGroupById(group.id))?.onboardingState).toBe(
+      "awaiting_schedule"
+    );
+    expect(adapter.groupMessages).toHaveLength(1);
+    expect(adapter.groupMessages[0]?.text).toContain("regole locali");
+  });
 });

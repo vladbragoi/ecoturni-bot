@@ -201,7 +201,13 @@ interface TelegramUpdate {
     caption?: string;
     chat: { id: number; type: string; title?: string };
     from?: { id: number; first_name: string; last_name?: string; username?: string; is_bot?: boolean };
-    reply_to_message?: { from?: { is_bot?: boolean } };
+    reply_to_message?: {
+      from?: { is_bot?: boolean };
+      text?: string;
+      caption?: string;
+      photo?: Array<{ file_id: string; file_size?: number; width?: number; height?: number }>;
+      document?: { file_id: string; file_name?: string; mime_type?: string; file_size?: number };
+    };
     new_chat_members?: Array<{ id: number; first_name: string; is_bot?: boolean }>;
     photo?: Array<{ file_id: string; file_size?: number; width?: number; height?: number }>;
     document?: { file_id: string; file_name?: string; mime_type?: string; file_size?: number };
@@ -216,10 +222,10 @@ interface TelegramUpdate {
   };
 }
 
-export function extractTelegramMediaRef(update: TelegramUpdate): TelegramMediaRef | null {
-  const msg = update.message;
-  if (!msg) return null;
-
+function extractMediaFromMessage(msg: {
+  photo?: Array<{ file_id: string; file_size?: number; width?: number; height?: number }>;
+  document?: { file_id: string; file_name?: string; mime_type?: string; file_size?: number };
+}): TelegramMediaRef | null {
   if (msg.document?.file_id) {
     const mime = (msg.document.mime_type ?? "").toLowerCase();
     const fname = msg.document.file_name ?? "";
@@ -252,6 +258,16 @@ export function extractTelegramMediaRef(update: TelegramUpdate): TelegramMediaRe
   }
 
   return null;
+}
+
+export function extractTelegramMediaRef(update: TelegramUpdate): TelegramMediaRef | null {
+  const msg = update.message;
+  if (!msg) return null;
+
+  return (
+    extractMediaFromMessage(msg) ??
+    (msg.reply_to_message ? extractMediaFromMessage(msg.reply_to_message) : null)
+  );
 }
 
 export function parseTelegramUpdate(

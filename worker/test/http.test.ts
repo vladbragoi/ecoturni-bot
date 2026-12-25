@@ -273,4 +273,31 @@ describe("Cloudflare Worker HTTP Routes", () => {
       expect(event.newChatId).toBe("-1005629433670");
     }
   });
+
+  it("extracts Telegram PDF ref from reply_to_message.document when replying with text only", () => {
+    const replyPdfRef = extractTelegramMediaRef({
+      update_id: 906,
+      message: {
+        message_id: 59,
+        date: 1766670500,
+        text: "@ecoturni_bot calendario attuale",
+        chat: { id: -100123456, type: "supergroup", title: "EcoTurni" },
+        reply_to_message: {
+          caption: "Calendario attuale",
+          document: {
+            file_id: "replied-pdf-1",
+            file_name: "4_5868216127217212586.pdf",
+            mime_type: "application/pdf",
+            file_size: 4700,
+          },
+        },
+      },
+    });
+    expect(replyPdfRef).toEqual({
+      fileId: "replied-pdf-1",
+      mimeType: "application/pdf",
+      filename: "4_5868216127217212586.pdf",
+      kind: "document",
+    });
+  });
 });
