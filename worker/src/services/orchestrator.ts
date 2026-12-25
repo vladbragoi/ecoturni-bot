@@ -15,6 +15,7 @@ import type {
   ChannelAdapter,
   ChannelWebhookEvent,
   IncomingMessageEvent,
+  MediaAttachment,
 } from "../types/channel.js";
 import type { CondoGroup } from "../types/domain.js";
 import { CensusService } from "./census.js";
@@ -34,19 +35,24 @@ const SCHEDULE_BIN_RE =
   /\b(umido|organico|plastica|carta|cartone|vetro|metalli|lattine|indifferenziat[ao]|secco|residuo|multimateriale|bidon[ei]|raccolta|calendario)\b/i;
 const WASTE_QUESTION_RE =
   /\b(dove\s+(si\s+|posso\s+)?butt|dove\s+va\b|che\s+bidone|quale\s+bidone|cos['’]?è\b)/i;
+const REGULATION_KEYWORD_RE =
+  /\b(regolamento|dizionario|guida\s+(alla\s+)?differenziata|dove\s+lo\s+butto|regole\s+(di\s+)?conferimento)\b/i;
 
 function shouldExtractScheduleDirectly(
   group: CondoGroup,
   event: IncomingMessageEvent,
   trimmed: string
 ): boolean {
-  if (event.media?.kind === "document") return true;
+  if (event.media?.kind === "document") {
+    return !REGULATION_KEYWORD_RE.test(trimmed);
+  }
   if (group.onboardingState !== "awaiting_schedule") return false;
   if (event.media?.kind === "image") {
-    return !WASTE_QUESTION_RE.test(trimmed);
+    return !WASTE_QUESTION_RE.test(trimmed) && !REGULATION_KEYWORD_RE.test(trimmed);
   }
   return (
     !WASTE_QUESTION_RE.test(trimmed) &&
+    !REGULATION_KEYWORD_RE.test(trimmed) &&
     SCHEDULE_WEEKDAY_RE.test(trimmed) &&
     SCHEDULE_BIN_RE.test(trimmed)
   );
@@ -174,6 +180,33 @@ export class BotOrchestrator {
         chatId: group.externalChatId,
         text: confirmReply,
       });
+      return;
+    }
+    const dmParts = trimmedDm.split(/\s+/);
+    const dmCmd = (dmParts[0] ?? "").toLowerCase().split("@")[0] ?? "";
+    const dmRest = dmParts.slice(1).join(" ").trim();
+    if (dmCmd === "/comune") {
+      await adapter.sendDirectMessage(
+        event.senderId,
+        await this.handleUpdateMunicipality(group, dmRest)
+      );
+      return;
+    }
+    if (dmCmd === "/regolamento") {
+      await adapter.sendDirectMessage(
+        event.senderId,
+        await this.handleUpdateWasteRegulation(group, dmRest, event.media)
+      );
+      return;
+    }
+    if (
+      (event.media?.kind === "document" || event.media?.kind === "image") &&
+      REGULATION_KEYWORD_RE.test(trimmedDm)
+    ) {
+      await adapter.sendDirectMessage(
+        event.senderId,
+        await this.handleUpdateWasteRegulation(group, trimmedDm, event.media)
+      );
       return;
     }
     if (shouldExtractScheduleDirectly(group, event, trimmedDm)) {
@@ -320,6 +353,14 @@ export class BotOrchestrator {
       return this.handleMarkDone(group, event.senderId, now);
     }
 
+    if (cmd === "/comune") {
+      return this.handleUpdateMunicipality(group, restText);
+    }
+
+    if (cmd === "/regolamento") {
+      return this.handleUpdateWasteRegulation(group, restText, event.media);
+    }
+
     if (cmd === "/aiuto" || cmd === "/help" || cmd === "/info") {
       return this.formatHelpText(group);
     }
@@ -332,6 +373,13 @@ export class BotOrchestrator {
         media: event.media,
         now,
       });
+    }
+
+    if (
+      (event.media?.kind === "document" || event.media?.kind === "image") &&
+      REGULATION_KEYWORD_RE.test(trimmed)
+    ) {
+      return this.handleUpdateWasteRegulation(group, trimmed, event.media);
     }
 
     if (group.onboardingState === "census_in_progress") {
@@ -569,6 +617,77 @@ export class BotOrchestrator {
     return "✅ Ottimo lavoro! Ho segnato il turno di oggi come *completato*. Grazie!";
   }
 
+  private async handleUpdateMunicipality(
+    group: CondoGroup,
+    rawName: string
+  ): Promise<string> {
+    const cleaned = rawName.trim();
+    if (!cleaned) {
+      return (
+        `🏛️ Comune attuale: *${group.municipality ?? "Non specificato"}*\n` +
+        `Per aggiornarlo scrivi: */comune Verona (AMIA)*`
+      );
+    }
+    const municipality = cleaned.slice(0, 120);
+    await this.repo.updateGroupOnboarding(group.id, { municipality });
+    return `✅ Comune aggiornato a *${municipality}*!`;
+  }
+
+  private async handleUpdateWasteRegulation(
+    group: CondoGroup,
+    text: string,
+    media?: MediaAttachment
+  ): Promise<string> {
+    const cleaned = text.trim();
+    if (!cleaned && !media) {
+      if (group.wasteRulesText) {
+        const preview =
+          group.wasteRulesText.length > 900
+            ? `${group.wasteRulesText.slice(0, 900)}...`
+            : group.wasteRulesText;
+        return (
+          `📘 *Regolamento rifiuti attivo (${group.municipality ?? "Non specificato"})*\n\n` +
+          `${preview}\n\n` +
+          `Per aggiornarlo invia */regolamento <testo>* oppure allega/cita un PDF o una foto con */regolamento*.`
+        );
+      }
+      return (
+        "ℹ️ Nessun regolamento rifiuti caricato.\n" +
+        "Invia */regolamento <testo>* oppure allega o rispondi a un PDF/foto della guida comunale scrivendo */regolamento*."
+      );
+    }
+
+    if (media) {
+      if (!this.llm.isConfigured) {
+        return "⚠️ Funzione AI non attiva: configura `GEMINI_API_KEY` o `OPENROUTER_API_KEY`.";
+      }
+      const parsed = await this.llm.extractWasteRegulation({
+        messageText: cleaned,
+        media,
+      });
+      const nextMunicipality = parsed.municipality ?? group.municipality;
+      await this.repo.updateGroupOnboarding(group.id, {
+        municipality: nextMunicipality,
+        wasteRulesText: parsed.wasteRulesSummary,
+      });
+      return (
+        `✅ *Regolamento rifiuti salvato!*\n` +
+        `🏛️ Comune: *${nextMunicipality ?? "Non specificato"}*\n` +
+        `📄 Lunghezza sintesi: *${parsed.wasteRulesSummary.length}* caratteri\n\n` +
+        `Ora puoi chiedere dove buttare un rifiuto con */dove <oggetto>* o citandomi (il calendario turni non è stato modificato).`
+      );
+    }
+
+    const summary = cleaned.slice(0, 6000);
+    await this.repo.updateGroupOnboarding(group.id, {
+      wasteRulesText: summary,
+    });
+    return (
+      `✅ *Regolamento rifiuti aggiornato!* (${summary.length} caratteri salvati)\n` +
+      `Ora userò queste regole per rispondere alle domande su */dove* e in chat.`
+    );
+  }
+
   private formatHelpText(group: CondoGroup): string {
     return (
       `♻️ *EcoTurni AI — Assistente Condominiale*\n` +
@@ -578,6 +697,8 @@ export class BotOrchestrator {
       `• */prossimi* — Prossimi 10 turni\n` +
       `• */calendario* — Link Web, stampa PDF e feed .ics\n` +
       `• */dove* \`<oggetto>\` — Chiedi dove buttare un rifiuto (anche con foto!)\n` +
+      `• */regolamento* \`[testo/PDF]\` — Consulta o carica il regolamento rifiuti del Comune\n` +
+      `• */comune* \`<nome>\` — Imposta il Comune del condominio\n` +
       `• */scambio* \`[nucleo]\` — Proponi uno scambio turno\n` +
       `• */fatto* — Segna il tuo turno di oggi come completato\n` +
       `• */nuclei* — Stato censimento e nuclei familiari\n` +

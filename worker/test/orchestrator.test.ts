@@ -124,6 +124,13 @@ function createMockLLM(): LLMClient {
         wasteRulesSummary: "A Milano il Tetra Pak va nella Carta.",
       };
     },
+    async extractWasteRegulation() {
+      return {
+        municipality: "Verona (AMIA)",
+        wasteRulesSummary:
+          "Tubetto dentifricio vuoto: Multi Plastica e Metalli. Bicchieri di vetro: Secco.",
+      };
+    },
     async classifyWasteItem({ wasteRulesText }) {
       return `♻️ In base alle regole locali: ${wasteRulesText ?? "Carta"}`;
     },
@@ -584,5 +591,99 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     );
     expect(adapter.groupMessages).toHaveLength(1);
     expect(adapter.groupMessages[0]?.text).toContain("regole locali");
+  });
+
+  it("supports /comune and /regolamento text updates without altering active onboarding state", async () => {
+    const adapter = new MockAdapter();
+    const { group } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100666",
+      name: "EcoTurni Regolamento",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    await repo.updateGroupOnboarding(group.id, { onboardingState: "active" });
+
+    await orchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "evt-comune",
+        chatId: "-100666",
+        isGroup: true,
+        senderId: "4001",
+        senderName: "Elena",
+        text: "/comune Verona (AMIA)",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: "2026-01-05T08:04:00.000Z",
+      },
+      adapter
+    );
+
+    await orchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "evt-reg-text",
+        chatId: "-100666",
+        isGroup: true,
+        senderId: "4001",
+        senderName: "Elena",
+        text: "/regolamento Tubetto dentifricio vuoto va nella plastica/metalli.",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: "2026-01-05T08:05:00.000Z",
+      },
+      adapter
+    );
+
+    const updated = await repo.getGroupById(group.id);
+    expect(updated?.onboardingState).toBe("active");
+    expect(updated?.municipality).toBe("Verona (AMIA)");
+    expect(updated?.wasteRulesText).toContain("Tubetto dentifricio vuoto");
+    expect(adapter.groupMessages).toHaveLength(2);
+  });
+
+  it("routes a PDF with regulation caption to extractWasteRegulation without overwriting active schedule", async () => {
+    const adapter = new MockAdapter();
+    const { group } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100555",
+      name: "EcoTurni Reg PDF",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    await repo.updateGroupOnboarding(group.id, { onboardingState: "active" });
+
+    await orchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "evt-reg-pdf",
+        chatId: "-100555",
+        isGroup: true,
+        senderId: "4002",
+        senderName: "Marco",
+        text: "Dizionario rifiuti AMIA Verona",
+        isMentioningBot: true,
+        isReplyToBot: false,
+        media: {
+          kind: "document",
+          mimeType: "application/pdf",
+          dataBase64: "JVBERi0xLjQK",
+          filename: "Dizionario_AMIA_2025_V1.pdf",
+        },
+        timestampIso: "2026-01-05T08:06:00.000Z",
+      },
+      adapter
+    );
+
+    const updated = await repo.getGroupById(group.id);
+    expect(updated?.onboardingState).toBe("active");
+    expect(updated?.municipality).toBe("Verona (AMIA)");
+    expect(updated?.wasteRulesText).toContain("Multi Plastica e Metalli");
+    expect(updated?.pendingScheduleJson).toBeNull();
+    expect(adapter.groupMessages[0]?.text).toContain("Verona (AMIA)");
   });
 });

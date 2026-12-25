@@ -178,6 +178,28 @@ export function validateUserIntent(raw: unknown): ParsedUserIntent {
   };
 }
 
+export interface ParsedWasteRegulation {
+  municipality: string | null;
+  wasteRulesSummary: string;
+}
+
+export function validateWasteRegulation(raw: unknown): ParsedWasteRegulation {
+  const obj = asRecord(raw, "WasteRegulation");
+  const municipality =
+    typeof obj.municipality === "string" && obj.municipality.trim()
+      ? obj.municipality.trim()
+      : null;
+  const summary =
+    typeof obj.wasteRulesSummary === "string" ? obj.wasteRulesSummary.trim() : "";
+  if (!summary) {
+    throw new Error("WasteRegulation.wasteRulesSummary must be a non-empty string");
+  }
+  return {
+    municipality,
+    wasteRulesSummary: summary.slice(0, 6000),
+  };
+}
+
 function validateMedia(raw: unknown): MediaAttachment | undefined {
   if (raw === undefined || raw === null) return undefined;
   const obj = asRecord(raw, "media");

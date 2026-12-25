@@ -11,11 +11,13 @@ import {
   validateCensusReply,
   validateMunicipalSchedule,
   validateUserIntent,
+  validateWasteRegulation,
   type ParsedCensusReply,
   type ParsedUserIntent,
+  type ParsedWasteRegulation,
 } from "../types/validators.js";
 
-export type { ParsedCensusReply, ParsedUserIntent };
+export type { ParsedCensusReply, ParsedUserIntent, ParsedWasteRegulation };
 export const MunicipalScheduleSchema = { parse: validateMunicipalSchedule };
 
 // --- JSON SCHEMAS FOR PROVIDER STRUCTURED OUTPUTS ---
@@ -100,6 +102,15 @@ const INTENT_JSON_SCHEMA = {
   required: ["intent"],
 };
 
+const REGULATION_JSON_SCHEMA = {
+  type: "object",
+  properties: {
+    municipality: { type: ["string", "null"] },
+    wasteRulesSummary: { type: "string" },
+  },
+  required: ["wasteRulesSummary"],
+};
+
 export interface LLMClient {
   readonly isConfigured: boolean;
   parseCensusReply(params: {
@@ -113,6 +124,10 @@ export interface LLMClient {
     currentYear: number;
     media?: MediaAttachment;
   }): Promise<ExtractedMunicipalSchedule>;
+  extractWasteRegulation(params: {
+    messageText: string;
+    media?: MediaAttachment;
+  }): Promise<ParsedWasteRegulation>;
   classifyWasteItem(params: {
     queryText: string;
     municipality: string | null;
@@ -496,6 +511,31 @@ export class FreeLLMRouter implements LLMClient {
       jsonSchema: SCHEDULE_JSON_SCHEMA,
     });
     return validateMunicipalSchedule(extractJsonObject(raw));
+  }
+
+  async extractWasteRegulation(params: {
+    messageText: string;
+    media?: MediaAttachment;
+  }): Promise<ParsedWasteRegulation> {
+    const systemInstruction =
+      "Sei un estrattore strutturato di regolamenti e dizionari della raccolta differenziata comunale in Italia. " +
+      "Estrai il nome del Comune/gestore (se presente, altrimenti null) e un riepilogo strutturato e sintetico in italiano " +
+      "(massimo circa 3500 caratteri) organizzato per frazione (Carta, Plastica/Metalli, Umido, Vetro, Secco, Raccolte speciali/Ecocentro), " +
+      "includendo esplicitamente le eccezioni locali e gli oggetti dubbi (es. tubetto dentifricio, bicchieri di carta/vetro, posate, scontrini, Tetra Pak). " +
+      "Rispondi ESCLUSIVAMENTE in JSON conforme allo schema.";
+
+    const prompt = [
+      `Testo o indicazione dell'utente: "${params.messageText || "(vedi allegato)"}"`,
+      "Se nell'allegato ci sono regole specifiche o differenze rispetto allo standard nazionale, evidenziale chiaramente nel campo wasteRulesSummary.",
+    ].join("\n");
+
+    const raw = await this.generate({
+      systemInstruction,
+      prompt,
+      media: params.media,
+      jsonSchema: REGULATION_JSON_SCHEMA,
+    });
+    return validateWasteRegulation(extractJsonObject(raw));
   }
 
   async classifyWasteItem(params: {

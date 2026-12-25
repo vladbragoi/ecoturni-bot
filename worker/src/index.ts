@@ -214,10 +214,16 @@ app.post("/webhook/telegram", async (c) => {
       }
       if (willProcess && adapter instanceof TelegramAdapter) {
         if (mediaRef.kind === "document") {
+          const isRegulationPdf =
+            /^\/regolamento\b|\b(regolamento|dizionario|guida\s+(alla\s+)?differenziata|regole\s+(di\s+)?conferimento)\b/i.test(
+              event.text
+            );
           await adapter
             .sendMessage({
               chatId: event.chatId,
-              text: "⏳ Ho ricevuto il PDF, sto estraendo il calendario comunale (può richiedere 15–30 secondi)...",
+              text: isRegulationPdf
+                ? "⏳ Ho ricevuto il PDF, sto leggendo il regolamento comunale dei rifiuti (può richiedere 15–30 secondi)..."
+                : "⏳ Ho ricevuto il PDF, sto estraendo il calendario comunale (può richiedere 15–30 secondi)...",
               replyToEventId: event.eventId,
             })
             .catch(() => {});

@@ -132,12 +132,26 @@ export class OnboardingService {
       weeksCount: weeks,
     });
 
+    const isGenericMunicipality = (val: string | null | undefined): boolean =>
+      !val || /^(non specificato|comune|sconosciuto)$/i.test(val.trim());
+    const nextMunicipality =
+      !isGenericMunicipality(extracted.municipality) ||
+      isGenericMunicipality(params.group.municipality)
+        ? extracted.municipality
+        : params.group.municipality;
+    const nextWasteRules =
+      extracted.wasteRulesSummary &&
+      (!params.group.wasteRulesText ||
+        extracted.wasteRulesSummary.length > params.group.wasteRulesText.length)
+        ? extracted.wasteRulesSummary
+        : params.group.wasteRulesText;
+
     await this.repo.replaceFutureShifts(params.group.id, startMondayIso, shifts);
     await this.repo.updateGroupOnboarding(params.group.id, {
       onboardingState: "active",
-      municipality: extracted.municipality,
+      municipality: nextMunicipality,
       pendingScheduleJson: null,
-      wasteRulesText: extracted.wasteRulesSummary || params.group.wasteRulesText,
+      wasteRulesText: nextWasteRules,
     });
 
     const base = params.publicBaseUrl.replace(/\/+$/, "");
