@@ -6,7 +6,11 @@
 import { Hono } from "hono";
 import { HttpBridgeAdapter } from "./adapters/bridge.js";
 import { timingSafeStringEqual, verifyHmacSha256 } from "./adapters/crypto.js";
-import { TelegramAdapter, parseTelegramUpdate } from "./adapters/telegram.js";
+import {
+  TelegramAdapter,
+  extractTelegramMediaRef,
+  parseTelegramUpdate,
+} from "./adapters/telegram.js";
 import { getLocalDateTime } from "./calendar/engine.js";
 import { generateIcalFeed } from "./calendar/ical.js";
 import { CondoRepository } from "./db/repository.js";
@@ -186,10 +190,23 @@ app.post("/webhook/telegram", async (c) => {
   if (!event) {
     return c.json({ ok: true, ignored: true });
   }
+  const mediaRef = extractTelegramMediaRef(body);
 
   const { orchestrator } = buildOrchestrator(c.env);
   c.executionCtx.waitUntil(
-    orchestrator.handleEvent(event, adapter).catch((err) => {
+    (async () => {
+      if (event.type === "message" && mediaRef) {
+        const willProcess =
+          !event.isGroup ||
+          event.text.trim().startsWith("/") ||
+          event.isMentioningBot ||
+          event.isReplyToBot;
+        if (willProcess && adapter instanceof TelegramAdapter) {
+          event.media = await adapter.downloadFile(mediaRef);
+        }
+      }
+      await orchestrator.handleEvent(event, adapter);
+    })().catch((err) => {
       console.error(
         JSON.stringify({
           message: "telegram_event_processing_failed",

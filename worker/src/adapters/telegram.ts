@@ -7,13 +7,33 @@ import type {
   ChannelAdapter,
   ChannelWebhookEvent,
   GroupParticipant,
+  MediaAttachment,
   OutgoingMessage,
 } from "../types/channel.js";
+
+const MAX_TELEGRAM_FILE_BYTES = 8 * 1024 * 1024;
 
 export interface TelegramWebhookInfo {
   url: string;
   pendingUpdateCount: number;
   lastErrorMessage?: string;
+}
+
+export interface TelegramMediaRef {
+  fileId: string;
+  mimeType: string;
+  filename?: string;
+  kind: "image" | "document";
+}
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  const chunkSize = 8192;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary);
 }
 
 export class TelegramAdapter implements ChannelAdapter {
@@ -108,6 +128,68 @@ export class TelegramAdapter implements ChannelAdapter {
         typeof res.description === "string" ? res.description : undefined,
     };
   }
+
+  async downloadFile(ref: TelegramMediaRef): Promise<MediaAttachment | undefined> {
+    const info = await this.callTelegram("getFile", { file_id: ref.fileId });
+    if (!info?.ok || !info.result || typeof info.result !== "object") {
+      console.error(
+        JSON.stringify({ message: "telegram_getfile_failed", fileId: ref.fileId })
+      );
+      return undefined;
+    }
+    const result = info.result as Record<string, unknown>;
+    const filePath = typeof result.file_path === "string" ? result.file_path : "";
+    const fileSize = result.file_size;
+    if (!filePath) {
+      console.error(
+        JSON.stringify({ message: "telegram_getfile_missing_path", fileId: ref.fileId })
+      );
+      return undefined;
+    }
+    if (typeof fileSize === "number" && fileSize > MAX_TELEGRAM_FILE_BYTES) {
+      console.warn(
+        JSON.stringify({
+          message: "telegram_file_too_large",
+          fileId: ref.fileId,
+          fileSize,
+        })
+      );
+      return undefined;
+    }
+
+    const resp = await fetch(
+      `https://api.telegram.org/file/bot${this.botToken}/${filePath}`
+    );
+    if (!resp.ok) {
+      console.error(
+        JSON.stringify({
+          message: "telegram_file_download_error",
+          status: resp.status,
+          fileId: ref.fileId,
+        })
+      );
+      return undefined;
+    }
+
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    if (buf.byteLength > MAX_TELEGRAM_FILE_BYTES) {
+      console.warn(
+        JSON.stringify({
+          message: "telegram_file_too_large_after_download",
+          fileId: ref.fileId,
+          bytes: buf.byteLength,
+        })
+      );
+      return undefined;
+    }
+
+    return {
+      kind: ref.kind,
+      mimeType: ref.mimeType,
+      dataBase64: uint8ArrayToBase64(buf),
+      filename: ref.filename,
+    };
+  }
 }
 
 interface TelegramUpdate {
@@ -121,6 +203,8 @@ interface TelegramUpdate {
     from?: { id: number; first_name: string; last_name?: string; username?: string; is_bot?: boolean };
     reply_to_message?: { from?: { is_bot?: boolean } };
     new_chat_members?: Array<{ id: number; first_name: string; is_bot?: boolean }>;
+    photo?: Array<{ file_id: string; file_size?: number; width?: number; height?: number }>;
+    document?: { file_id: string; file_name?: string; mime_type?: string; file_size?: number };
   };
   my_chat_member?: {
     chat: { id: number; type: string; title?: string };
@@ -129,6 +213,44 @@ interface TelegramUpdate {
     old_chat_member?: { status: string };
     new_chat_member?: { status: string; user?: { is_bot?: boolean } };
   };
+}
+
+export function extractTelegramMediaRef(update: TelegramUpdate): TelegramMediaRef | null {
+  const msg = update.message;
+  if (!msg) return null;
+
+  if (msg.document?.file_id) {
+    const mime = (msg.document.mime_type ?? "").toLowerCase();
+    const fname = msg.document.file_name ?? "";
+    if (mime === "application/pdf" || fname.toLowerCase().endsWith(".pdf")) {
+      return {
+        fileId: msg.document.file_id,
+        mimeType: "application/pdf",
+        filename: msg.document.file_name,
+        kind: "document",
+      };
+    }
+    if (mime.startsWith("image/")) {
+      return {
+        fileId: msg.document.file_id,
+        mimeType: mime,
+        filename: msg.document.file_name,
+        kind: "image",
+      };
+    }
+  }
+
+  if (msg.photo && msg.photo.length > 0) {
+    const best = msg.photo[msg.photo.length - 1]!;
+    return {
+      fileId: best.file_id,
+      mimeType: "image/jpeg",
+      filename: "photo.jpg",
+      kind: "image",
+    };
+  }
+
+  return null;
 }
 
 export function parseTelegramUpdate(
@@ -200,6 +322,12 @@ export function parseTelegramUpdate(
   );
   const isReplyToBot = Boolean(msg.reply_to_message?.from?.is_bot);
 
+  let cleanText = text;
+  if (isMentioningBot && botUsername && !text.startsWith("/")) {
+    const escaped = botUsername.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    cleanText = text.replace(new RegExp(`@${escaped}`, "gi"), "").trim();
+  }
+
   return {
     type: "message",
     channel: "telegram",
@@ -210,7 +338,7 @@ export function parseTelegramUpdate(
     senderId: String(msg.from.id),
     senderName: displayName,
     senderHandle: msg.from.username,
-    text,
+    text: cleanText,
     isMentioningBot,
     isReplyToBot,
     timestampIso: new Date(msg.date * 1000).toISOString(),

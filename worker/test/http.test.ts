@@ -3,7 +3,10 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { signHmacSha256 } from "../src/adapters/crypto.js";
-import { parseTelegramUpdate } from "../src/adapters/telegram.js";
+import {
+  extractTelegramMediaRef,
+  parseTelegramUpdate,
+} from "../src/adapters/telegram.js";
 import worker from "../src/index.js";
 
 function createTestEnv(): { env: Env; waitPromises: Promise<unknown>[] } {
@@ -186,5 +189,70 @@ describe("Cloudflare Worker HTTP Routes", () => {
       expect(event.participants).toHaveLength(1);
       expect(event.participants[0]?.displayName).toBe("Mario Rossi");
     }
+  });
+
+  it("strips @botUsername from Telegram mentions when not a slash command", () => {
+    const event = parseTelegramUpdate(
+      {
+        update_id: 902,
+        message: {
+          message_id: 55,
+          date: 1766670100,
+          text: "@ecoturni_bot partecipo da solo",
+          chat: { id: -100123456, type: "supergroup", title: "EcoTurni" },
+          from: { id: 42, first_name: "Mario" },
+        },
+      },
+      "ecoturni_bot"
+    );
+    expect(event).not.toBeNull();
+    expect(event?.type).toBe("message");
+    if (event?.type === "message") {
+      expect(event.isMentioningBot).toBe(true);
+      expect(event.text).toBe("partecipo da solo");
+    }
+  });
+
+  it("extracts Telegram PDF documents and highest-resolution photos", () => {
+    const pdfRef = extractTelegramMediaRef({
+      update_id: 903,
+      message: {
+        message_id: 56,
+        date: 1766670200,
+        caption: "Calendario attuale",
+        chat: { id: -100123456, type: "supergroup" },
+        document: {
+          file_id: "pdf-file-1",
+          file_name: "calendario.pdf",
+          mime_type: "application/pdf",
+          file_size: 4700,
+        },
+      },
+    });
+    expect(pdfRef).toEqual({
+      fileId: "pdf-file-1",
+      mimeType: "application/pdf",
+      filename: "calendario.pdf",
+      kind: "document",
+    });
+
+    const photoRef = extractTelegramMediaRef({
+      update_id: 904,
+      message: {
+        message_id: 57,
+        date: 1766670300,
+        chat: { id: -100123456, type: "supergroup" },
+        photo: [
+          { file_id: "small", width: 90, height: 90 },
+          { file_id: "large", width: 1280, height: 960 },
+        ],
+      },
+    });
+    expect(photoRef).toEqual({
+      fileId: "large",
+      mimeType: "image/jpeg",
+      filename: "photo.jpg",
+      kind: "image",
+    });
   });
 });

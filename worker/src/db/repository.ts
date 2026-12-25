@@ -98,9 +98,9 @@ export class CondoRepository {
 
     const id = crypto.randomUUID();
     const publicToken = randomToken(16);
-    await this.db
+    const res = await this.db
       .prepare(
-        `INSERT INTO groups (id, channel, external_chat_id, name, public_token, timezone, reminder_time)
+        `INSERT OR IGNORE INTO groups (id, channel, external_chat_id, name, public_token, timezone, reminder_time)
          VALUES (?, ?, ?, ?, ?, ?, ?)`
       )
       .bind(
@@ -114,11 +114,15 @@ export class CondoRepository {
       )
       .run();
 
-    const created = await this.getGroupById(id);
-    if (!created) {
+    const created = Number(res.meta?.changes ?? 0) > 0;
+    const group = await this.getGroupByExternalChat(
+      params.channel,
+      params.externalChatId
+    );
+    if (!group) {
       throw new Error("Failed to reload newly created group");
     }
-    return { group: created, created: true };
+    return { group, created };
   }
 
   async getGroupById(id: string): Promise<CondoGroup | null> {
