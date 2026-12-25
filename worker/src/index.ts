@@ -217,8 +217,9 @@ app.post("/webhook/telegram", async (c) => {
       if (event.type === "message") {
         let userMessage: string;
         if (errorMsg.includes("HTTP 402") || errorMsg.includes("prepayment credits")) {
-          userMessage =
-            "⚠️ Errore AI (Gemini HTTP 402): i crediti prepagati del progetto Google AI Studio risultano esauriti. Per usare il piano gratuito disattiva la fatturazione sul progetto AI Studio (o usa una chiave di un progetto Free Tier) oppure aggiungi OPENROUTER_API_KEY gratuito su Cloudflare.";
+          userMessage = errorMsg.includes("OpenRouter")
+            ? "⚠️ Errore AI (OpenRouter HTTP 402): crediti insufficienti o funzione a pagamento richiesta su OpenRouter."
+            : "⚠️ Errore AI (Gemini HTTP 402): i crediti prepagati del progetto Google AI Studio risultano esauriti. Per usare il piano gratuito disattiva la fatturazione sul progetto AI Studio (o usa una chiave di un progetto Free Tier) oppure aggiungi OPENROUTER_API_KEY gratuito su Cloudflare.";
         } else if (errorMsg.includes("HTTP 429")) {
           userMessage =
             "⚠️ Limite temporaneo del modello AI raggiunto (429). Riprova tra un minuto.";

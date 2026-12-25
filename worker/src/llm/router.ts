@@ -252,7 +252,7 @@ export class FreeLLMRouter implements LLMClient {
     systemInstruction: string;
     prompt: string;
     media?: MediaAttachment;
-    expectJson?: boolean;
+    jsonSchema?: Record<string, unknown>;
   }): Promise<string> {
     const userContent: Array<Record<string, unknown>> = [
       { type: "text", text: params.prompt },
@@ -264,31 +264,68 @@ export class FreeLLMRouter implements LLMClient {
           url: `data:${params.media.mimeType};base64,${params.media.dataBase64}`,
         },
       });
+    } else if (params.media && params.media.kind === "document") {
+      userContent.push({
+        type: "file",
+        file: {
+          filename: params.media.filename || "document.pdf",
+          file_data: `data:${params.media.mimeType};base64,${params.media.dataBase64}`,
+        },
+      });
     }
 
-    const payload: Record<string, unknown> = {
-      model: this.openRouterModel,
-      messages: [
-        { role: "system", content: params.systemInstruction },
-        { role: "user", content: userContent },
-      ],
-      temperature: 0.1,
+    const systemContent = params.jsonSchema
+      ? `${params.systemInstruction}\n\nRispondi ESCLUSIVAMENTE con un singolo oggetto JSON valido conforme a questo JSON Schema (nessun testo extra fuori dal JSON):\n${JSON.stringify(params.jsonSchema)}`
+      : params.systemInstruction;
+
+    const buildPayload = (useJsonMode: boolean): Record<string, unknown> => {
+      const payload: Record<string, unknown> = {
+        model: this.openRouterModel,
+        messages: [
+          { role: "system", content: systemContent },
+          { role: "user", content: userContent },
+        ],
+        temperature: 0.1,
+      };
+
+      const plugins: Array<Record<string, unknown>> = [];
+      if (params.media?.kind === "document") {
+        // Use cloudflare-ai explicitly so PDF parsing remains free instead of defaulting to paid mistral-ocr.
+        plugins.push({ id: "file-parser", pdf: { engine: "cloudflare-ai" } });
+      }
+      if (useJsonMode) {
+        plugins.push({ id: "response-healing" });
+        payload.response_format = { type: "json_object" };
+      }
+      if (plugins.length > 0) {
+        payload.plugins = plugins;
+      }
+
+      return payload;
     };
 
-    if (params.expectJson) {
-      payload.response_format = { type: "json_object" };
-    }
+    const sendRequest = (useJsonMode: boolean) =>
+      fetch("https://openrouter.ai/api/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.openRouterApiKey}`,
+          "Content-Type": "application/json",
+          "HTTP-Referer": "https://github.com/vladbragoi/ecoturni-bot",
+          "X-Title": "EcoTurni Bot",
+        },
+        body: JSON.stringify(buildPayload(useJsonMode)),
+      });
 
-    const resp = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${this.openRouterApiKey}`,
-        "Content-Type": "application/json",
-        "HTTP-Referer": "https://github.com/vladbragoi/ecoturni-bot",
-        "X-Title": "EcoTurni Bot",
-      },
-      body: JSON.stringify(payload),
-    });
+    const useJsonInitially = Boolean(params.jsonSchema);
+    let resp = await sendRequest(useJsonInitially);
+
+    if (
+      !resp.ok &&
+      useJsonInitially &&
+      (resp.status === 400 || resp.status === 404)
+    ) {
+      resp = await sendRequest(false);
+    }
 
     if (!resp.ok) {
       const errBody = await resp.text();
@@ -296,12 +333,24 @@ export class FreeLLMRouter implements LLMClient {
     }
 
     const data = (await resp.json()) as {
+      model?: string;
       choices?: Array<{ message?: { content?: string } }>;
     };
     const content = data.choices?.[0]?.message?.content;
     if (!content) {
       throw new Error("OpenRouter returned empty content");
     }
+
+    console.log(
+      JSON.stringify({
+        message: "openrouter_call_succeeded",
+        requestedModel: this.openRouterModel,
+        resolvedModel: data.model ?? null,
+        hasMedia: Boolean(params.media),
+        mediaKind: params.media?.kind ?? null,
+      })
+    );
+
     return content;
   }
 
@@ -334,7 +383,7 @@ export class FreeLLMRouter implements LLMClient {
       systemInstruction: params.systemInstruction,
       prompt: params.prompt,
       media: params.media,
-      expectJson: Boolean(params.jsonSchema),
+      jsonSchema: params.jsonSchema,
     });
   }
 
