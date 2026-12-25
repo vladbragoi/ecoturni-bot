@@ -66,8 +66,8 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     const orReq = capturedRequests[1]!;
     expect(orReq.url).toBe("https://openrouter.ai/api/v1/chat/completions");
     expect(orReq.body.model).toBe("openrouter/free");
-    expect(orReq.body.max_tokens).toBe(2048);
-    expect(orReq.body.reasoning).toEqual({ effort: "low", exclude: true });
+    expect(orReq.body.max_tokens).toBe(8192);
+    expect(orReq.body.reasoning).toBeUndefined();
     expect(orReq.body.response_format).toEqual({ type: "json_object" });
     expect(orReq.body.plugins).toEqual([
       { id: "file-parser", pdf: { engine: "cloudflare-ai" } },
@@ -150,18 +150,99 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     });
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(capturedBodies[0]?.reasoning).toEqual({ effort: "low", exclude: true });
+    expect(capturedBodies[0]?.max_tokens).toBe(8192);
+    expect(capturedBodies[0]?.reasoning).toBeUndefined();
     expect(capturedBodies[0]?.response_format).toEqual({ type: "json_object" });
     expect(capturedBodies[0]?.plugins).toEqual([
       { id: "file-parser", pdf: { engine: "cloudflare-ai" } },
       { id: "response-healing" },
     ]);
+    expect(capturedBodies[1]?.max_tokens).toBeUndefined();
     expect(capturedBodies[1]?.reasoning).toBeUndefined();
     expect(capturedBodies[1]?.response_format).toBeUndefined();
     expect(capturedBodies[1]?.plugins).toEqual([
       { id: "file-parser", pdf: { engine: "cloudflare-ai" } },
     ]);
     expect(schedule.municipality).toBe("Comune Retry");
+  });
+
+  it("retries OpenRouter when the first HTTP 200 response has empty content", async () => {
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      capturedBodies.push(body);
+
+      if (capturedBodies.length === 1) {
+        return new Response(
+          JSON.stringify({
+            model: "nvidia/nemotron-3.5-super-vl:free",
+            choices: [
+              {
+                finish_reason: "length",
+                message: {
+                  content: "",
+                  reasoning: "Hidden reasoning consumed the token budget...",
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      return new Response(
+        JSON.stringify({
+          model: "google/gemma-3-27b-it:free",
+          choices: [
+            {
+              finish_reason: "stop",
+              message: {
+                content: JSON.stringify({
+                  municipality: "Comune Recupero",
+                  rules: [
+                    { weekday: 4, binName: "Plastica", frequency: "weekly", notes: null },
+                  ],
+                  holidays: [],
+                  wasteRulesSummary: "Plastica venerdi",
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const router = new FreeLLMRouter({
+      openRouterApiKey: "test-openrouter-key",
+    });
+
+    const schedule = await router.extractMunicipalSchedule({
+      messageText: "Calendario attuale",
+      currentYear: 2026,
+      media: {
+        kind: "document",
+        mimeType: "application/pdf",
+        dataBase64: "JVBERi0xLjQK",
+        filename: "calendario.pdf",
+      },
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(capturedBodies[0]?.max_tokens).toBe(8192);
+    expect(capturedBodies[0]?.reasoning).toBeUndefined();
+    expect(capturedBodies[1]?.max_tokens).toBeUndefined();
+    expect(capturedBodies[1]?.response_format).toBeUndefined();
+    expect(capturedBodies[1]?.plugins).toEqual([
+      { id: "file-parser", pdf: { engine: "cloudflare-ai" } },
+    ]);
+    expect(schedule).toEqual({
+      municipality: "Comune Recupero",
+      rules: [{ weekday: 4, binName: "Plastica", frequency: "weekly", notes: null }],
+      holidays: [],
+      wasteRulesSummary: "Plastica venerdi",
+    });
   });
 
   it("sends image attachments as image_url without file-parser plugin", async () => {
@@ -203,8 +284,8 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     });
 
     expect(answer).toBe("Va nell'indifferenziata.");
-    expect(capturedBody.max_tokens).toBe(2048);
-    expect(capturedBody.reasoning).toEqual({ effort: "low", exclude: true });
+    expect(capturedBody.max_tokens).toBe(8192);
+    expect(capturedBody.reasoning).toBeUndefined();
     expect(capturedBody.plugins).toBeUndefined();
     expect(capturedBody.response_format).toBeUndefined();
     const messages = capturedBody.messages as Array<{ role: string; content: unknown }>;

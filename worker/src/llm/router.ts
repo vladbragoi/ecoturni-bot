@@ -176,6 +176,21 @@ function extractJsonObject(raw: string): unknown {
   }
 }
 
+function extractOpenRouterContent(content: unknown): string {
+  if (typeof content === "string") return content.trim();
+  if (Array.isArray(content)) {
+    return content
+      .map((part) =>
+        part && typeof part === "object" && "text" in part && typeof part.text === "string"
+          ? part.text
+          : ""
+      )
+      .join("")
+      .trim();
+  }
+  return "";
+}
+
 export class FreeLLMRouter implements LLMClient {
   private readonly geminiApiKey: string;
   private readonly geminiModel: string;
@@ -287,7 +302,6 @@ export class FreeLLMRouter implements LLMClient {
           { role: "user", content: userContent },
         ],
         temperature: 0.1,
-        max_tokens: 2048,
       };
 
       const plugins: Array<Record<string, unknown>> = [];
@@ -296,7 +310,7 @@ export class FreeLLMRouter implements LLMClient {
         plugins.push({ id: "file-parser", pdf: { engine: "cloudflare-ai" } });
       }
       if (useEnhancedOptions) {
-        payload.reasoning = { effort: "low", exclude: true };
+        payload.max_tokens = 8192;
         if (params.jsonSchema) {
           plugins.push({ id: "response-healing" });
           payload.response_format = { type: "json_object" };
@@ -322,37 +336,71 @@ export class FreeLLMRouter implements LLMClient {
         signal: AbortSignal.timeout(40_000),
       });
 
-    let resp = await sendRequest(true);
+    for (const useEnhancedOptions of [true, false]) {
+      const attempt = useEnhancedOptions ? 1 : 2;
+      const resp = await sendRequest(useEnhancedOptions);
 
-    if (!resp.ok && (resp.status === 400 || resp.status === 404)) {
-      resp = await sendRequest(false);
+      if (!resp.ok) {
+        const errBody = await resp.text();
+        if (
+          useEnhancedOptions &&
+          (resp.status === 400 ||
+            resp.status === 404 ||
+            resp.status === 429 ||
+            resp.status >= 500)
+        ) {
+          console.warn(
+            JSON.stringify({
+              message: "openrouter_retry_status",
+              status: resp.status,
+              body: errBody.slice(0, 150),
+            })
+          );
+          continue;
+        }
+        throw new Error(`OpenRouter HTTP ${resp.status}: ${errBody.slice(0, 200)}`);
+      }
+
+      const data = (await resp.json()) as {
+        model?: string;
+        choices?: Array<{
+          finish_reason?: string | null;
+          message?: { content?: unknown; reasoning?: unknown };
+        }>;
+      };
+      const choice = data.choices?.[0];
+      const content = extractOpenRouterContent(choice?.message?.content);
+      if (!content) {
+        console.warn(
+          JSON.stringify({
+            message: "openrouter_empty_content",
+            attempt,
+            requestedModel: this.openRouterModel,
+            resolvedModel: data.model ?? null,
+            finishReason: choice?.finish_reason ?? null,
+            hasReasoning: Boolean(choice?.message?.reasoning),
+          })
+        );
+        if (useEnhancedOptions) continue;
+        throw new Error("OpenRouter returned empty content");
+      }
+
+      console.log(
+        JSON.stringify({
+          message: "openrouter_call_succeeded",
+          attempt,
+          requestedModel: this.openRouterModel,
+          resolvedModel: data.model ?? null,
+          finishReason: choice?.finish_reason ?? null,
+          hasMedia: Boolean(params.media),
+          mediaKind: params.media?.kind ?? null,
+        })
+      );
+
+      return content;
     }
 
-    if (!resp.ok) {
-      const errBody = await resp.text();
-      throw new Error(`OpenRouter HTTP ${resp.status}: ${errBody.slice(0, 200)}`);
-    }
-
-    const data = (await resp.json()) as {
-      model?: string;
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-    const content = data.choices?.[0]?.message?.content;
-    if (!content) {
-      throw new Error("OpenRouter returned empty content");
-    }
-
-    console.log(
-      JSON.stringify({
-        message: "openrouter_call_succeeded",
-        requestedModel: this.openRouterModel,
-        resolvedModel: data.model ?? null,
-        hasMedia: Boolean(params.media),
-        mediaKind: params.media?.kind ?? null,
-      })
-    );
-
-    return content;
+    throw new Error("OpenRouter returned empty content");
   }
 
   private async generate(params: {

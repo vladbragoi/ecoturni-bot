@@ -94,9 +94,10 @@ export function validateCensusReply(raw: unknown): ParsedCensusReply {
 
 export function validateMunicipalSchedule(raw: unknown): ExtractedMunicipalSchedule {
   const obj = asRecord(raw, "MunicipalSchedule");
-  if (typeof obj.municipality !== "string" || !obj.municipality.trim()) {
-    throw new Error("MunicipalSchedule.municipality must be a non-empty string");
-  }
+  const municipality =
+    typeof obj.municipality === "string" && obj.municipality.trim()
+      ? obj.municipality.trim()
+      : "Comune";
   if (!Array.isArray(obj.rules) || obj.rules.length === 0) {
     throw new Error("MunicipalSchedule.rules must be a non-empty array");
   }
@@ -128,30 +129,31 @@ export function validateMunicipalSchedule(raw: unknown): ExtractedMunicipalSched
   });
 
   const holidaysRaw = Array.isArray(obj.holidays) ? obj.holidays : [];
-  const holidays = holidaysRaw.map((item, idx) => {
-    const h = asRecord(item, `holidays[${idx}]`);
+  const holidays: ExtractedMunicipalSchedule["holidays"] = [];
+  for (const item of holidaysRaw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const h = item as Record<string, unknown>;
     if (typeof h.originalDate !== "string" || !ISO_DATE_RE.test(h.originalDate)) {
-      throw new Error(`holidays[${idx}].originalDate must be YYYY-MM-DD`);
+      continue;
     }
-    if (
-      h.movedToDate !== null &&
-      (typeof h.movedToDate !== "string" || !ISO_DATE_RE.test(h.movedToDate))
-    ) {
-      throw new Error(`holidays[${idx}].movedToDate must be YYYY-MM-DD or null`);
-    }
-    if (typeof h.note !== "string" || !h.note.trim()) {
-      throw new Error(`holidays[${idx}].note must be non-empty string`);
-    }
-    return {
+    const movedToDate =
+      typeof h.movedToDate === "string" && ISO_DATE_RE.test(h.movedToDate)
+        ? h.movedToDate
+        : null;
+    const note =
+      typeof h.note === "string" && h.note.trim()
+        ? h.note.trim()
+        : "Eccezione festività";
+    holidays.push({
       originalDate: h.originalDate,
-      movedToDate: h.movedToDate,
+      movedToDate,
       binName: typeof h.binName === "string" ? h.binName : null,
-      note: h.note.trim(),
-    };
-  });
+      note,
+    });
+  }
 
   return {
-    municipality: obj.municipality.trim(),
+    municipality,
     rules,
     holidays,
     wasteRulesSummary:
