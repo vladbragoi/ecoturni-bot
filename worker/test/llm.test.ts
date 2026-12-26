@@ -535,4 +535,38 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     ]);
     expect(schedule.municipality).toBe("Verona");
   });
+
+  it("routes text-only summarizeWasteRegulation to fast llama-3.3-70b-instruct-fp8-fast with max_tokens 900", async () => {
+    const runMock = vi.fn(async (_model: string, _input: Record<string, unknown>) => ({
+      choices: [
+        {
+          message: {
+            content: "• *Carta*: giornali e scatole.\n• *Raccolte dedicate*: Ecocentro.",
+          },
+        },
+      ],
+    }));
+    const fetchMock = vi.fn(async () => {
+      throw new Error("OpenRouter should not be called when Workers AI fast text model succeeds");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const router = new FreeLLMRouter({
+      workersAi: { run: runMock },
+      openRouterApiKey: "test-openrouter-key",
+    });
+
+    const summary = await router.summarizeWasteRegulation({
+      municipality: "Verona (AMIA)",
+      wasteRulesText: "Regolamento AMIA Verona 2025...",
+    });
+
+    expect(summary).toContain("Carta");
+    expect(runMock).toHaveBeenCalledTimes(1);
+    const [model, input] = runMock.mock.calls[0]!;
+    expect(model).toBe("@cf/meta/llama-3.3-70b-instruct-fp8-fast");
+    expect(input.max_tokens).toBe(900);
+    expect(input.reasoning_effort).toBeUndefined();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });

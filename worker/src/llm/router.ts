@@ -156,6 +156,7 @@ export interface LLMRouterConfig {
   geminiModel?: string;
   workersAi?: WorkersAiRunner;
   workersAiModel?: string;
+  workersAiTextModel?: string;
   workersAiFallbackModel?: string;
   openRouterApiKey?: string;
   openRouterModel?: string;
@@ -237,6 +238,7 @@ export class FreeLLMRouter implements LLMClient {
   private readonly geminiModel: string;
   private readonly workersAi?: WorkersAiRunner;
   private readonly workersAiModel: string;
+  private readonly workersAiTextModel: string;
   private readonly workersAiFallbackModel: string;
   private readonly openRouterApiKey: string;
   private readonly openRouterModel: string;
@@ -248,6 +250,9 @@ export class FreeLLMRouter implements LLMClient {
     this.workersAiModel =
       (cfg.workersAiModel ?? "@cf/google/gemma-4-26b-a4b-it").trim() ||
       "@cf/google/gemma-4-26b-a4b-it";
+    this.workersAiTextModel =
+      (cfg.workersAiTextModel ?? "@cf/meta/llama-3.3-70b-instruct-fp8-fast").trim() ||
+      "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
     this.workersAiFallbackModel =
       (cfg.workersAiFallbackModel ?? "@cf/meta/llama-4-scout-17b-16e-instruct").trim() ||
       "@cf/meta/llama-4-scout-17b-16e-instruct";
@@ -299,7 +304,7 @@ export class FreeLLMRouter implements LLMClient {
         "x-goog-api-key": this.geminiApiKey,
       },
       body: JSON.stringify(requestBody),
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(8_000),
     });
 
     if (!resp.ok) {
@@ -392,11 +397,11 @@ export class FreeLLMRouter implements LLMClient {
       const timeoutMs =
         params.media?.kind === "document"
           ? useEnhancedOptions
-            ? 30_000
-            : 25_000
+            ? 25_000
+            : 20_000
           : useEnhancedOptions
-            ? 22_000
-            : 25_000;
+            ? 10_000
+            : 8_000;
 
       let resp: Response;
       try {
@@ -489,6 +494,7 @@ export class FreeLLMRouter implements LLMClient {
     prompt: string;
     media?: MediaAttachment;
     jsonSchema?: Record<string, unknown>;
+    maxTokens?: number;
   }): Promise<string> {
     const userContent: string | Array<Record<string, unknown>> =
       params.media?.kind === "image"
@@ -507,20 +513,23 @@ export class FreeLLMRouter implements LLMClient {
       ? `${params.systemInstruction}\n\nRispondi ESCLUSIVAMENTE con un singolo oggetto JSON valido conforme a questo JSON Schema (nessun testo extra fuori dal JSON):\n${JSON.stringify(params.jsonSchema)}`
       : params.systemInstruction;
 
-    const models =
-      params.media?.kind === "image"
-        ? [...new Set([this.workersAiModel, this.workersAiFallbackModel])]
-        : [...new Set([this.workersAiFallbackModel, this.workersAiModel])];
+    const isImage = params.media?.kind === "image";
+    const models = isImage
+      ? [...new Set([this.workersAiModel, this.workersAiFallbackModel])]
+      : [...new Set([this.workersAiTextModel, this.workersAiFallbackModel])];
+    const timeoutsMs = isImage ? [14_000, 9_000] : [10_000, 8_000];
     let lastError: unknown;
 
-    for (const model of models) {
+    for (let i = 0; i < models.length; i++) {
+      const model = models[i]!;
+      const timeoutMs = timeoutsMs[i] ?? 8_000;
       const input: Record<string, unknown> = {
         messages: [
           { role: "system", content: systemContent },
           { role: "user", content: userContent },
         ],
         temperature: 0.1,
-        max_tokens: 2048,
+        max_tokens: params.maxTokens ?? 2048,
       };
       if (model.includes("gemma-4")) {
         input.reasoning_effort = "low";
@@ -532,8 +541,11 @@ export class FreeLLMRouter implements LLMClient {
           this.workersAi!.run(model, input),
           new Promise<never>((_, reject) => {
             timeoutHandle = setTimeout(
-              () => reject(new Error(`Workers AI (${model}) timed out after 25s`)),
-              25_000
+              () =>
+                reject(
+                  new Error(`Workers AI (${model}) timed out after ${timeoutMs / 1000}s`)
+                ),
+              timeoutMs
             );
           }),
         ]);
@@ -583,6 +595,7 @@ export class FreeLLMRouter implements LLMClient {
     prompt: string;
     media?: MediaAttachment;
     jsonSchema?: Record<string, unknown>;
+    maxTokens?: number;
   }): Promise<string> {
     if (!this.isConfigured) {
       throw new Error(
@@ -729,8 +742,9 @@ export class FreeLLMRouter implements LLMClient {
   }): Promise<string> {
     const systemInstruction =
       "Sei EcoTurni, assistente AI per la raccolta differenziata condominiale in Italia. " +
-      "Sintetizza il regolamento comunale fornito in una scheda pratica, completa di tutte le frazioni presenti " +
-      "e delle principali eccezioni locali, in italiano (massimo 1400 caratteri totali). " +
+      "Sintetizza il regolamento comunale fornito in una scheda pratica completa in italiano (massimo 1500 caratteri totali), " +
+      "includendo TUTTE le frazioni presenti (inclusa la sezione 'Raccolte dedicate' / Ecocentro / numero verde se presente) " +
+      "e le principali eccezioni locali ('NO: ...'). " +
       "Usa esattamente una riga compatta per frazione nel formato '• *Nome frazione*: ...'. " +
       "NON usare doppi asterischi (**), NON usare titoli con #, NON usare elenchi con '* ' e NON usare underscore (_). " +
       "Non inventare regole non presenti nel testo.";
@@ -743,6 +757,7 @@ export class FreeLLMRouter implements LLMClient {
     return this.generate({
       systemInstruction,
       prompt,
+      maxTokens: 900,
     });
   }
 
