@@ -10,6 +10,8 @@ import {
   splitTelegramMessage,
 } from "../src/adapters/telegram.js";
 import worker from "../src/index.js";
+import type { CondoGroup, Household, ShiftWithHousehold } from "../src/types/domain.js";
+import { renderCalendarHtml } from "../src/web/calendarPage.js";
 
 function createTestEnv(): { env: Env; waitPromises: Promise<unknown>[] } {
   const sqlite = new DatabaseSync(":memory:");
@@ -373,3 +375,176 @@ describe("Cloudflare Worker HTTP Routes", () => {
     );
   });
 });
+
+function makeGroup(overrides: Partial<CondoGroup> = {}): CondoGroup {
+  return {
+    id: "g-1",
+    channel: "telegram",
+    externalChatId: "-1001",
+    name: "EcoTurni",
+    publicToken: "tok123",
+    municipality: "Verona (AMIA)",
+    timezone: "Europe/Rome",
+    reminderTime: "09:00",
+    onboardingState: "active",
+    pendingScheduleJson: null,
+    wasteRulesText: null,
+    wasteRulesSummary: null,
+    lastReminderDate: null,
+    ...overrides,
+  };
+}
+
+describe("Public Web Calendar Rendering", () => {
+  it("deduplicates title when group name is EcoTurni and keeps custom names prefixed", () => {
+    const defaultHtml = renderCalendarHtml({
+      group: makeGroup({ name: "EcoTurni", municipality: "Verona (AMIA)" }),
+      households: [],
+      shifts: [],
+      icsUrl: "https://example.com/c/tok123.ics",
+    });
+    expect(defaultHtml).not.toContain("EcoTurni — EcoTurni");
+    expect(defaultHtml).toContain("<h1>EcoTurni</h1>");
+    expect(defaultHtml).toContain("<title>EcoTurni — Verona (AMIA)</title>");
+    expect(defaultHtml).toContain('<meta name="color-scheme" content="light dark" />');
+
+    const customHtml = renderCalendarHtml({
+      group: makeGroup({ name: "Condominio Aurora" }),
+      households: [],
+      shifts: [],
+      icsUrl: "https://example.com/c/tok123.ics",
+    });
+    expect(customHtml).toContain("<h1>Condominio Aurora</h1>");
+    expect(customHtml).toContain("<title>EcoTurni — Condominio Aurora</title>");
+  });
+
+  it("renders next-shift highlight, Italian weekdays, monthly groups, bin classes, and household chips", () => {
+    const households: Household[] = [
+      { id: "h-1", groupId: "g-1", label: "Rossi", participates: true, rotationOrder: 1, notifyAllMembers: false },
+      { id: "h-2", groupId: "g-1", label: "Bianchi", participates: true, rotationOrder: 2, notifyAllMembers: false },
+      { id: "h-3", groupId: "g-1", label: "Escluso", participates: false, rotationOrder: 3, notifyAllMembers: false },
+    ];
+    const shifts: ShiftWithHousehold[] = [
+      {
+        id: "s-1",
+        groupId: "g-1",
+        shiftDate: "2026-12-28",
+        binName: "plastica",
+        householdId: "h-1",
+        householdLabel: "Rossi",
+        status: "scheduled",
+        note: "Esposizione serale",
+      },
+      {
+        id: "s-2",
+        groupId: "g-1",
+        shiftDate: "2026-12-29",
+        binName: "carta",
+        householdId: "h-2",
+        householdLabel: "Bianchi",
+        status: "completed",
+        note: null,
+      },
+      {
+        id: "s-3",
+        groupId: "g-1",
+        shiftDate: "2027-01-04",
+        binName: "umido",
+        householdId: "h-1",
+        householdLabel: "Rossi",
+        status: "scheduled",
+        note: null,
+      },
+    ];
+
+    const html = renderCalendarHtml({
+      group: makeGroup(),
+      households,
+      shifts,
+      icsUrl: "https://example.com/c/tok123.ics",
+    });
+
+    expect(html).toContain("Prossima esposizione");
+    expect(html).toContain('<time class="next-date" datetime="2026-12-28">Lunedì 28 Dicembre 2026</time>');
+    expect(html).toContain('<span class="wd">Lun</span> <span class="dt">28/12/2026</span>');
+    expect(html).toContain("Dicembre 2026");
+    expect(html).toContain("Gennaio 2027");
+    expect(html).toContain("2 turni");
+    expect(html).toContain("1 turno");
+    expect(html).toContain("bin-plastic");
+    expect(html).toContain("bin-paper");
+    expect(html).toContain("bin-organic");
+    expect(html).toContain("Plastica");
+    expect(html).toContain("Nuclei in rotazione (2)");
+    expect(html).not.toContain(">Escluso<");
+    expect(html).not.toContain("<script>");
+  });
+
+  it("parses structured waste rules into non-exclusive details accordions without headings in summary", () => {
+    const html = renderCalendarHtml({
+      group: makeGroup({
+        wasteRulesText: [
+          "Regolamento AMIA Verona 2025:",
+          "- CARTA E CARTONE (azzurro): giornali, riviste, Tetra Pak. NO: scontrini termici, carta forno.",
+          "- MULTI PLASTICA E METALLI (arancione): bottiglie e lattine. NO: posate in plastica.",
+          "- RACCOLTE DEDICATE AMIA VERONA: Farmaci scaduti e RAEE all'Ecocentro.",
+        ].join("\n"),
+      }),
+      households: [],
+      shifts: [],
+      icsUrl: "https://example.com/c/tok123.ics",
+    });
+
+    expect(html).toContain('<details class="rule-item">');
+    expect(html).not.toMatch(/<details[^>]+name=/);
+    expect(html).not.toMatch(/<summary>[\s\S]*?<h[1-6]/);
+    expect(html).toContain("Carta e cartone (azzurro)");
+    expect(html).toContain("Raccolte dedicate AMIA Verona");
+    expect(html).toContain("<strong>Cosa conferire:</strong>");
+    expect(html).toContain("<strong>Non conferire:</strong>");
+    expect(html).toContain("bin-paper");
+    expect(html).toContain("bin-plastic");
+  });
+
+  it("handles plain-text fallback rules, omits section when empty, and escapes malicious HTML everywhere", () => {
+    const emptyHtml = renderCalendarHtml({
+      group: makeGroup({ wasteRulesText: null, wasteRulesSummary: null }),
+      households: [],
+      shifts: [],
+      icsUrl: "https://example.com/c/tok123.ics",
+    });
+    expect(emptyHtml).not.toContain('id="rules-heading"');
+
+    const fallbackHtml = renderCalendarHtml({
+      group: makeGroup({
+        name: "Condo <b>X</b>",
+        wasteRulesText: "Regola semplice <script>alert(1)</script>",
+      }),
+      households: [
+        { id: "h-1", groupId: "g-1", label: "<img src=x>", participates: true, rotationOrder: 1, notifyAllMembers: false },
+      ],
+      shifts: [
+        {
+          id: "s-1",
+          groupId: "g-1",
+          shiftDate: "2026-12-28",
+          binName: "<svg/onload=alert(1)>",
+          householdId: "h-1",
+          householdLabel: "<img src=x>",
+          status: "scheduled",
+          note: "<script>bad()</script>",
+        },
+      ],
+      icsUrl: "https://example.com/c/tok123.ics",
+    });
+
+    expect(fallbackHtml).toContain("Consulta il regolamento");
+    expect(fallbackHtml).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(fallbackHtml).toContain("&lt;script&gt;bad()&lt;/script&gt;");
+    expect(fallbackHtml).toContain("&lt;img src=x&gt;");
+    expect(fallbackHtml).toContain("&lt;svg/onload=alert(1)&gt;");
+    expect(fallbackHtml).not.toContain("<script>");
+    expect(fallbackHtml).not.toContain("<img src=x>");
+  });
+});
+
