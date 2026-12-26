@@ -396,10 +396,13 @@ export class CondoRepository {
     label: string;
     participates: boolean;
     notifyAllMembers?: boolean;
+    rotationOrder?: number;
   }): Promise<Household> {
-    const existing = await this.listHouseholds(params.groupId);
-    const nextOrder =
-      existing.reduce((max, h) => Math.max(max, h.rotationOrder), -1) + 1;
+    let nextOrder = params.rotationOrder;
+    if (nextOrder === undefined) {
+      const existing = await this.listHouseholds(params.groupId);
+      nextOrder = existing.reduce((max, h) => Math.max(max, h.rotationOrder), -1) + 1;
+    }
     const id = crypto.randomUUID();
     await this.db
       .prepare(
@@ -457,6 +460,16 @@ export class CondoRepository {
     await this.db
       .prepare("UPDATE households SET participates = ? WHERE id = ?")
       .bind(participates ? 1 : 0, householdId)
+      .run();
+  }
+
+  async updateHouseholdRotationOrder(
+    householdId: string,
+    rotationOrder: number
+  ): Promise<void> {
+    await this.db
+      .prepare("UPDATE households SET rotation_order = ? WHERE id = ?")
+      .bind(rotationOrder, householdId)
       .run();
   }
 
@@ -595,7 +608,10 @@ export class CondoRepository {
       );
     }
 
-    await this.db.batch(stmts);
+    const BATCH_SIZE = 80;
+    for (let i = 0; i < stmts.length; i += BATCH_SIZE) {
+      await this.db.batch(stmts.slice(i, i + BATCH_SIZE));
+    }
   }
 
   async getShiftsOnDate(

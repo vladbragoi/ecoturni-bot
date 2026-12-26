@@ -285,13 +285,23 @@ export class CensusService {
         existingHouseholds.find((h) => normalizeName(h.label) === normLabel) ?? null;
     }
 
-    // 2d. Reuse member's previously deactivated solo household when re-joining
+    // 2d. Reuse member's previously deactivated solo household or unlinked external household when joining
     if (!targetHousehold && matchedCohabitants.length === 0) {
       const normDisplay = normalizeName(params.member.displayName);
       targetHousehold =
         existingHouseholds.find(
           (h) => !h.participates && normalizeName(h.label) === normDisplay
         ) ?? null;
+      if (!targetHousehold) {
+        for (const h of existingHouseholds) {
+          if (!h.participates || normalizeName(h.label) !== normDisplay) continue;
+          const contacts = await this.repo.getHouseholdContacts(h.id);
+          if (contacts.length === 0) {
+            targetHousehold = h;
+            break;
+          }
+        }
+      }
     }
 
     // 2e. Otherwise create a brand new Household

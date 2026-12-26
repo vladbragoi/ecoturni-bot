@@ -6,9 +6,13 @@
  */
 
 import type { MediaAttachment } from "../types/channel.js";
-import type { ExtractedMunicipalSchedule } from "../types/domain.js";
+import type {
+  ExtractedExistingCalendar,
+  ExtractedMunicipalSchedule,
+} from "../types/domain.js";
 import {
   validateCensusReply,
+  validateExistingCalendar,
   validateMunicipalSchedule,
   validateUserIntent,
   validateWasteRegulation,
@@ -74,6 +78,79 @@ const SCHEDULE_JSON_SCHEMA = {
   required: ["municipality", "rules", "holidays", "wasteRulesSummary"],
 };
 
+const EXISTING_CALENDAR_JSON_SCHEMA = {
+  type: "object",
+  properties: {
+    municipality: { type: ["string", "null"] },
+    households: {
+      type: "array",
+      items: { type: "string" },
+    },
+    rules: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          weekday: { type: "integer", minimum: 0, maximum: 6 },
+          binName: { type: "string" },
+          frequency: {
+            type: "string",
+            enum: ["weekly", "biweekly_even", "biweekly_odd"],
+          },
+          notes: { type: ["string", "null"] },
+        },
+        required: ["weekday", "binName", "frequency"],
+      },
+    },
+    holidays: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          originalDate: { type: "string" },
+          movedToDate: { type: ["string", "null"] },
+          binName: { type: ["string", "null"] },
+          note: { type: "string" },
+        },
+        required: ["originalDate", "movedToDate", "note"],
+      },
+    },
+    explicitShifts: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          shiftDate: { type: "string" },
+          binName: { type: "string" },
+          householdLabel: { type: "string" },
+          note: { type: ["string", "null"] },
+        },
+        required: ["shiftDate", "binName", "householdLabel"],
+      },
+    },
+    weeklyAssignments: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          weekStartDate: { type: "string" },
+          householdLabel: { type: "string" },
+          note: { type: ["string", "null"] },
+        },
+        required: ["weekStartDate", "householdLabel"],
+      },
+    },
+  },
+  required: [
+    "municipality",
+    "households",
+    "rules",
+    "holidays",
+    "explicitShifts",
+    "weeklyAssignments",
+  ],
+};
+
 const INTENT_JSON_SCHEMA = {
   type: "object",
   properties: {
@@ -100,6 +177,7 @@ const INTENT_JSON_SCHEMA = {
         "add_external_household",
         "remove_household",
         "municipal_schedule",
+        "import_calendar",
         "confirm_schedule",
         "confirm_action",
         "cancel_action",
@@ -159,6 +237,13 @@ export interface LLMClient {
     currentYear: number;
     media?: MediaAttachment;
   }): Promise<ExtractedMunicipalSchedule>;
+  extractExistingCalendar(params: {
+    messageText: string;
+    currentYear: number;
+    todayIso: string;
+    existingRulesSummary?: string[];
+    media?: MediaAttachment;
+  }): Promise<ExtractedExistingCalendar>;
   extractWasteRegulation(params: {
     messageText: string;
     media?: MediaAttachment;
@@ -748,6 +833,45 @@ export class FreeLLMRouter implements LLMClient {
     return validateMunicipalSchedule(extractJsonObject(raw));
   }
 
+  async extractExistingCalendar(params: {
+    messageText: string;
+    currentYear: number;
+    todayIso: string;
+    existingRulesSummary?: string[];
+    media?: MediaAttachment;
+  }): Promise<ExtractedExistingCalendar> {
+    const systemInstruction =
+      "Sei un estrattore strutturato di calendari condominiali ESISTENTI della raccolta rifiuti in Italia. " +
+      "Devi copiare ESATTAMENTE le assegnazioni presenti (senza ricalcolare o riordinare i nuclei). " +
+      "Estrai: " +
+      "1) municipality (se presente, altrimenti null); " +
+      "2) households: elenco ORDINATO e senza duplicati dei nomi di condomini/nuclei cosi come compaiono nel calendario; " +
+      "3) explicitShifts: se il calendario indica date esatte + bidoni/frazioni + nucleo/condomino, copiali 1:1 con shiftDate in formato YYYY-MM-DD; " +
+      "4) weeklyAssignments: se il calendario assegna intere settimane a un nucleo (es. 'Dal 05/01 al 11/01: Fam. Rossi' o 'Settimana 1: Int. 2'), inserisci weekStartDate in YYYY-MM-DD (il lunedi o data iniziale della settimana) e householdLabel; " +
+      "5) rules e holidays: solo se sul foglio compaiono anche i giorni fissi di raccolta del Comune o eccezioni/festivita, altrimenti lascia array vuoti []. " +
+      "Risolvi le date senza anno in base a todayIso/currentYear (es. se todayIso e fine dicembre 2026 e vedi '05/01', usa '2027-01-05'). " +
+      "Rispondi ESCLUSIVAMENTE in JSON conforme allo schema.";
+
+    const prompt = [
+      `Data di oggi (riferimento): ${params.todayIso} (anno corrente: ${params.currentYear})`,
+      params.existingRulesSummary && params.existingRulesSummary.length > 0
+        ? `Regole comunali gia salvate nel gruppo: ${params.existingRulesSummary.join(" | ")}`
+        : "Regole comunali gia salvate nel gruppo: (nessuna)",
+      `Testo fornito dal gruppo: "${params.messageText || "(vedi allegato)"}"`,
+      "Mappatura weekday obbligatoria per eventuali rules: 0=Lunedi, 1=Martedi, 2=Mercoledi, 3=Giovedi, 4=Venerdi, 5=Sabato, 6=Domenica.",
+      "Non inventare turni o nomi non presenti nel testo o nell'allegato.",
+    ].join("\n");
+
+    const raw = await this.generate({
+      systemInstruction,
+      prompt,
+      media: params.media,
+      jsonSchema: EXISTING_CALENDAR_JSON_SCHEMA,
+      maxTokens: 4096,
+    });
+    return validateExistingCalendar(extractJsonObject(raw));
+  }
+
   async extractWasteRegulation(params: {
     messageText: string;
     media?: MediaAttachment;
@@ -840,6 +964,7 @@ export class FreeLLMRouter implements LLMClient {
       "Se l'utente chiede di essere rimosso, tolto, escluso dal calendario/turni o di aggiungersi/partecipare/cambiare il PROPRIO nucleo, usa SEMPRE census_update (anche se onboardingState='active'; NON rifiutare mai queste richieste in chat). " +
       "Se chiede di aggiungere manualmente al calendario un ALTRO condomino o nucleo (anche non presente nel gruppo), usa SEMPRE add_external_household con il nome in targetHouseholdHint. " +
       "Se chiede di rimuovere/togliere dal calendario un ALTRO nucleo/condomino, usa SEMPRE remove_household con il nome in targetHouseholdHint. " +
+      "Se l'utente invia o chiede di importare/copiare un calendario condominiale esistente con nomi di condomini/nuclei e turni o settimane gia assegnate (da testo, foto o PDF), usa SEMPRE import_calendar (distinto da municipal_schedule, che riguarda solo i giorni/bidoni del Comune senza assegnazioni ai condomini). " +
       "Usa help SOLO se l'utente chiede esplicitamente cosa sai fare o l'elenco dei comandi. " +
       "Per saluti, ringraziamenti o domande su come funziona EcoTurni, durata del calendario attuale, aggiornamenti automatici, generazione turni o promemoria (es. orario promemoria, comune configurato), " +
       "usa chat e scrivi una conversationalReply precisa, chiara e basata ESCLUSIVAMENTE sui dati in 'Contesto gruppo' e 'Funzionamento reale di EcoTurni': non dire mai 'non ho informazioni' se il dato e nel contesto e non inventare sincronizzazioni automatiche con il Comune.";
@@ -870,6 +995,7 @@ export class FreeLLMRouter implements LLMClient {
           `- Aggiornamenti: scambi turno, aggiunte/rimozioni di partecipanti o riconfigurazioni confermate aggiornano subito il database, la pagina web (cache 1 min) e il feed .ics (cache 5 min; Google/Apple Calendar ricaricano l'abbonamento .ics periodicamente). EcoTurni NON scarica da solo cambi di calendario dal Comune: se il Comune cambia giorni/volantino, basta inviare il nuovo PDF/foto o testo in chat e confermare.`,
           `- Promemoria: controllati ogni 15 minuti; nei giorni con raccolta prevista, a partire dall'orario promemoria configurato (${params.context.reminderTime}, fuso ${params.context.timezone}), EcoTurni invia un promemoria nel gruppo taggando i referenti del nucleo di turno (una volta al giorno).`,
           `- Condomini esterni al gruppo: possono partecipare alla rotazione aggiungendoli manualmente (in linguaggio naturale o con /nuclei aggiungi <nome> e /nuclei rimuovi <nome>, sempre previa conferma); compaiono nel calendario web/PDF e nel feed .ics, e nei promemoria sono indicati come esterni al gruppo.`,
+          `- Importazione calendario esistente: e possibile copiare esattamente un calendario condominiale gia pronto (date/bidoni o settimane assegnate ai nuclei) tramite /importa o linguaggio naturale (da testo, foto o PDF), anche senza membri presenti nel gruppo, sempre previa conferma.`,
         ].filter(Boolean)
       : [];
 
@@ -901,7 +1027,8 @@ export class FreeLLMRouter implements LLMClient {
       "- census_update: chiede per SE STESSO di essere rimosso/tolto/escluso dal calendario o dai turni, non partecipare piu, dichiararsi esentato, partecipare ai turni, aggiungersi al calendario o cambiare il proprio nucleo/coinquilini (valido in QUALSIASI stato, anche se onboardingState='active'; NON usare chat per queste richieste)",
       "- add_external_household: chiede di aggiungere manualmente al calendario/rotazione un ALTRO condomino o nucleo familiare (anche non presente nel gruppo, es. 'aggiungi Famiglia Rossi al calendario', 'inserisci il Sig. Bianchi (Int. 3) nei turni'); estrai il nome/etichetta esatta in targetHouseholdHint",
       "- remove_household: chiede di rimuovere/togliere dal calendario o dai turni un ALTRO nucleo/condomino (es. 'rimuovi Famiglia Rossi dal calendario', 'togli Sig. Bianchi dai turni'); estrai il nome/etichetta in targetHouseholdHint",
-      "- municipal_schedule: invia o aggiorna giorni/bidoni/volantino del calendario comunale",
+      "- municipal_schedule: invia o aggiorna giorni/bidoni/volantino del calendario comunale (senza nomi di condomini)",
+      "- import_calendar: importa/copia un calendario condominiale esistente con nomi di condomini/nuclei e turni/settimane gia assegnati (da testo, foto o PDF)",
       "- confirm_schedule: alias di confirm_action per confermare il calendario comunale proposto",
       "- help: SOLO se chiede esplicitamente cosa sa fare il bot o la lista comandi",
       "- chat: saluti, ringraziamenti o domande generiche sul gruppo/orari/comune/funzionamento di EcoTurni (fornisci conversationalReply precisa, chiara e basata sui dati reali forniti)",

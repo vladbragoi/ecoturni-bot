@@ -791,4 +791,123 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     expect(promptText).toContain("remove_household");
     expect(promptText).toContain("/nuclei aggiungi <nome>");
   });
+
+  it("extracts and validates existing calendars with deduplicated ordered households and maxTokens 4096", async () => {
+    const runMock = vi.fn(async (_model: string, input: Record<string, unknown>) => {
+      if (String(input.messages ? JSON.stringify(input.messages) : "").includes("EXISTING_CALENDAR") || true) {
+        return {
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  municipality: "Verona",
+                  households: ["Famiglia Rossi", "famiglia rossi", "Int. 2"],
+                  rules: [],
+                  holidays: [],
+                  explicitShifts: [
+                    {
+                      shiftDate: "2027-01-05",
+                      binName: "Umido",
+                      householdLabel: "Int. 2",
+                      note: null,
+                    },
+                    {
+                      shiftDate: "2027-01-08",
+                      binName: "Plastica",
+                      householdLabel: "Sig. Bianchi",
+                      note: "Nota turno",
+                    },
+                    {
+                      shiftDate: "bad-date",
+                      binName: "Carta",
+                      householdLabel: "Ignorato",
+                    },
+                  ],
+                  weeklyAssignments: [
+                    {
+                      weekStartDate: "2027-01-11",
+                      householdLabel: "Famiglia Rossi",
+                      note: null,
+                    },
+                  ],
+                }),
+              },
+            },
+          ],
+        };
+      }
+      return { choices: [] };
+    });
+
+    const router = new FreeLLMRouter({ workersAi: { run: runMock } });
+    const extracted = await router.extractExistingCalendar({
+      messageText: "05/01 Umido Int. 2\n08/01 Plastica Sig. Bianchi\nDal 11/01 Famiglia Rossi",
+      currentYear: 2026,
+      todayIso: "2026-12-26",
+      existingRulesSummary: ["Lunedì: Umido (ogni settimana)"],
+    });
+
+    expect(runMock).toHaveBeenCalledTimes(1);
+    const callInput = runMock.mock.calls[0]![1];
+    expect(callInput.max_tokens).toBe(4096);
+    const systemText = String(
+      (callInput.messages as Array<{ content: string }>)[0]?.content ?? ""
+    );
+    expect(systemText).toContain("explicitShifts");
+    expect(systemText).toContain("weeklyAssignments");
+
+    // Deduplicates case-insensitively preserving order, and appends labels discovered in shifts
+    expect(extracted.municipality).toBe("Verona");
+    expect(extracted.households).toEqual(["Famiglia Rossi", "Int. 2", "Sig. Bianchi"]);
+    expect(extracted.explicitShifts).toHaveLength(2);
+    expect(extracted.weeklyAssignments).toEqual([
+      { weekStartDate: "2027-01-11", householdLabel: "Famiglia Rossi", note: null },
+    ]);
+
+    // Also verify parseUserIntent prompt documents import_calendar
+    runMock.mockResolvedValueOnce({
+      choices: [
+        {
+          message: {
+            content: JSON.stringify({
+              intent: "import_calendar",
+              targetHouseholdHint: null,
+              wasteItemQuery: null,
+              binFilter: null,
+              targetDateIso: null,
+              municipalityName: null,
+              regulationText: null,
+              conversationalReply: null,
+            }),
+          },
+        },
+      ],
+    });
+    const intent = await router.parseUserIntent({
+      messageText: "Importa il nostro calendario attuale",
+      hasMedia: false,
+      hasPendingSwapForUser: false,
+      context: {
+        todayLabel: "Sabato 26/12/2026",
+        todayIso: "2026-12-26",
+        groupName: "EcoTurni",
+        municipality: "Verona",
+        reminderTime: "09:00",
+        timezone: "Europe/Rome",
+        onboardingState: "awaiting_schedule",
+        senderName: "Marco",
+        senderHouseholdLabel: null,
+        activeHouseholds: [],
+        upcomingShiftsSummary: [],
+        hasWasteRules: false,
+        pendingActionSummary: null,
+      },
+    });
+    expect(intent.intent).toBe("import_calendar");
+    const intentPrompt = String(
+      (runMock.mock.calls[1]![1].messages as Array<{ content: string }>)[1]?.content ?? ""
+    );
+    expect(intentPrompt).toContain("import_calendar");
+    expect(intentPrompt).toContain("/importa");
+  });
 });

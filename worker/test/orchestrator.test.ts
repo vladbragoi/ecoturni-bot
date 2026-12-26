@@ -124,6 +124,42 @@ function createMockLLM(): LLMClient {
         wasteRulesSummary: "A Milano il Tetra Pak va nella Carta.",
       };
     },
+    async extractExistingCalendar({ messageText }) {
+      if (messageText.toLowerCase().includes("settiman")) {
+        return {
+          municipality: "Verona",
+          households: ["Famiglia Verde", "Anna Verdi"],
+          rules: [],
+          holidays: [],
+          explicitShifts: [],
+          weeklyAssignments: [
+            { weekStartDate: "2026-12-28", householdLabel: "Famiglia Verde", note: null },
+            { weekStartDate: "2027-01-04", householdLabel: "Anna Verdi", note: null },
+          ],
+        };
+      }
+      return {
+        municipality: "Verona",
+        households: ["Sig. Bianchi", "Famiglia Rossi"],
+        rules: [],
+        holidays: [],
+        explicitShifts: [
+          {
+            shiftDate: "2026-12-28",
+            binName: "Umido",
+            householdLabel: "Famiglia Rossi",
+            note: "Copia esatta",
+          },
+          {
+            shiftDate: "2026-12-30",
+            binName: "Plastica",
+            householdLabel: "Sig. Bianchi",
+            note: null,
+          },
+        ],
+        weeklyAssignments: [],
+      };
+    },
     async extractWasteRegulation() {
       return {
         municipality: "Verona (AMIA)",
@@ -162,6 +198,9 @@ function createMockLLM(): LLMClient {
         /\b(annulla|lascia stare|non modificare)\b/i.test(lower)
       ) {
         return { ...base, intent: "cancel_action" };
+      }
+      if (lower.includes("importa") || lower.includes("copia questo calendario")) {
+        return { ...base, intent: "import_calendar" };
       }
       if (lower.includes("scambi")) {
         return { ...base, intent: "request_swap" };
@@ -1995,5 +2034,205 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(householdsAfterReadd.find((h) => h.id === hhRossi.id)?.participates).toBe(
       true
     );
+  });
+
+  it("imports an existing per-date calendar verbatim with zero participating members after confirmation", async () => {
+    const adapter = new MockAdapter();
+    const { group } = await repo.findOrCreateGroup({
+      channel: "whatsapp",
+      externalChatId: "import-zero@g.us",
+      name: "Condominio Import Zero",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+
+    const now = new Date("2026-12-28T07:00:00Z"); // Monday morning in Europe/Rome
+    const send = (id: string, text: string, mention = false) =>
+      orchestrator.handleEvent(
+        {
+          type: "message",
+          channel: "whatsapp",
+          eventId: id,
+          chatId: group.externalChatId,
+          chatName: group.name,
+          isGroup: true,
+          senderId: "admin-1",
+          senderName: "Admin Test",
+          text,
+          isMentioningBot: mention,
+          isReplyToBot: false,
+          timestampIso: now.toISOString(),
+        },
+        adapter,
+        now
+      );
+
+    // 1. /importa preview -> /annulla leaves DB untouched
+    await send(
+      "imp-1",
+      "/importa\n28/12 Umido - Famiglia Rossi\n30/12 Plastica - Sig. Bianchi",
+      false
+    );
+    const previewMsg = adapter.groupMessages.at(-1)?.text ?? "";
+    expect(previewMsg).toContain("Conferma importazione calendario esistente");
+    expect(previewMsg).toContain("_(nuovo, esterno al gruppo)_");
+    expect(previewMsg).toContain("28/12/2026");
+
+    await send("imp-cancel", "/annulla", false);
+    expect(adapter.groupMessages.at(-1)?.text).toContain("annullata");
+    expect(await repo.listHouseholds(group.id)).toHaveLength(0);
+    expect(await repo.listUpcomingShifts(group.id, "2026-12-28", 10)).toHaveLength(0);
+
+    // 2. /importa -> /confermo creates external households in exact order & exact shifts
+    await send(
+      "imp-2",
+      "/importa\n28/12 Umido - Famiglia Rossi\n30/12 Plastica - Sig. Bianchi",
+      false
+    );
+    await send("imp-ok", "/confermo", false);
+
+    const updatedGroup = (await repo.getGroupById(group.id))!;
+    expect(updatedGroup.onboardingState).toBe("active");
+    expect(updatedGroup.municipality).toBe("Verona");
+
+    const households = await repo.listHouseholds(group.id);
+    expect(households.map((h) => [h.label, h.rotationOrder, h.participates])).toEqual([
+      ["Sig. Bianchi", 0, true],
+      ["Famiglia Rossi", 1, true],
+    ]);
+
+    const shifts = await repo.listUpcomingShifts(group.id, "2026-12-28", 10);
+    expect(shifts).toHaveLength(2);
+    expect(shifts[0]).toMatchObject({
+      shiftDate: "2026-12-28",
+      binName: "Umido",
+      householdLabel: "Famiglia Rossi",
+      note: "Copia esatta",
+    });
+    expect(shifts[1]).toMatchObject({
+      shiftDate: "2026-12-30",
+      binName: "Plastica",
+      householdLabel: "Sig. Bianchi",
+    });
+
+    await send("imp-today", "/oggi", false);
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Famiglia Rossi");
+    await send("imp-next", "/prossimi", false);
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Sig. Bianchi");
+    await send("imp-nuclei", "/nuclei", false);
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Sig. Bianchi* _(esterno al gruppo)_");
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Famiglia Rossi* _(esterno al gruppo)_");
+  });
+
+  it("imports weekly calendar in natural language, reuses rules, deactivates absent households, links future resident, and auto-extends cleanly", async () => {
+    const adapter = new MockAdapter();
+    const { group } = await repo.findOrCreateGroup({
+      channel: "whatsapp",
+      externalChatId: "import-weekly@g.us",
+      name: "Condominio Settimanale",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+
+    const oldHh = await repo.createHousehold({
+      groupId: group.id,
+      label: "Vecchio Nucleo",
+      participates: true,
+    });
+    await repo.replaceMunicipalSchedule(
+      group.id,
+      [
+        { weekday: 0, binName: "Plastica", frequency: "weekly" },
+        { weekday: 3, binName: "Umido", frequency: "weekly" },
+      ],
+      []
+    );
+    await repo.updateGroupOnboarding(group.id, { onboardingState: "active" });
+
+    const now = new Date("2026-12-28T07:00:00Z");
+    const sendAs = (
+      id: string,
+      senderId: string,
+      senderName: string,
+      text: string,
+      mention = false
+    ) =>
+      orchestrator.handleEvent(
+        {
+          type: "message",
+          channel: "whatsapp",
+          eventId: id,
+          chatId: group.externalChatId,
+          chatName: group.name,
+          isGroup: true,
+          senderId,
+          senderName,
+          text,
+          isMentioningBot: mention,
+          isReplyToBot: false,
+          timestampIso: now.toISOString(),
+        },
+        adapter,
+        now
+      );
+
+    // 1. Natural-language weekly import
+    await sendAs(
+      "wk-1",
+      "u-admin",
+      "Admin",
+      "Importa questo calendario settimanale:\nDal 28/12: Famiglia Verde\nDal 04/01: Anna Verdi",
+      true
+    );
+    const preview = adapter.groupMessages.at(-1)?.text ?? "";
+    expect(preview).toContain("Regole comunali esistenti riutilizzate: *2*");
+    expect(preview).toContain("Vecchio Nucleo");
+
+    await sendAs("wk-ok", "u-admin", "Admin", "confermo", true);
+
+    const households = await repo.listHouseholds(group.id);
+    expect(households.find((h) => h.id === oldHh.id)?.participates).toBe(false);
+    const active = households.filter((h) => h.participates);
+    expect(active.map((h) => [h.label, h.rotationOrder])).toEqual([
+      ["Famiglia Verde", 0],
+      ["Anna Verdi", 1],
+    ]);
+
+    const initialShifts = await repo.listUpcomingShifts(group.id, "2026-12-28", 10);
+    expect(initialShifts.map((s) => [s.shiftDate, s.binName, s.householdLabel])).toEqual([
+      ["2026-12-28", "Plastica", "Famiglia Verde"],
+      ["2026-12-31", "Umido", "Famiglia Verde"],
+      ["2027-01-04", "Plastica", "Anna Verdi"],
+      ["2027-01-07", "Umido", "Anna Verdi"],
+    ]);
+
+    // 2. Auto-extend appends after 2027-01-07 continuing with Famiglia Verde (next after Anna Verdi)
+    const tick = await orchestrator.runScheduledTick(
+      () => adapter,
+      new Date("2026-12-28T12:00:00Z")
+    );
+    expect(tick.extendedGroups).toBe(1);
+    const allShifts = await repo.listUpcomingShifts(group.id, "2026-12-28", 20);
+    expect(allShifts.slice(0, 4).map((s) => [s.shiftDate, s.householdLabel])).toEqual([
+      ["2026-12-28", "Famiglia Verde"],
+      ["2026-12-31", "Famiglia Verde"],
+      ["2027-01-04", "Anna Verdi"],
+      ["2027-01-07", "Anna Verdi"],
+    ]);
+    expect(allShifts[4]).toMatchObject({
+      shiftDate: "2027-01-11",
+      binName: "Plastica",
+      householdLabel: "Famiglia Verde",
+    });
+
+    // 3. Anna Verdi joins the group later and links seamlessly to her imported external household (no duplicate)
+    await sendAs("wk-join", "u-anna", "Anna Verdi", "partecipo", true);
+    await sendAs("wk-join-ok", "u-anna", "Anna Verdi", "confermo", true);
+
+    const householdsAfterJoin = await repo.listHouseholds(group.id);
+    expect(householdsAfterJoin.filter((h) => h.participates)).toHaveLength(2);
+    const annaHh = householdsAfterJoin.find((h) => h.label === "Anna Verdi")!;
+    const annaContacts = await repo.getHouseholdContacts(annaHh.id);
+    expect(annaContacts.map((c) => c.externalUserId)).toEqual(["u-anna"]);
   });
 });

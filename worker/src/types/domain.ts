@@ -57,6 +57,12 @@ export type PendingAction =
       householdId: string | null;
       requestedBy: string;
       createdAtIso: string;
+    }
+  | {
+      type: "import_calendar";
+      calendar: ExtractedExistingCalendar;
+      requestedBy: string;
+      createdAtIso: string;
     };
 
 export interface CondoGroup {
@@ -160,4 +166,32 @@ export interface ExtractedMunicipalSchedule {
     note: string;
   }>;
   wasteRulesSummary: string;
+}
+
+export interface ExtractedExistingCalendar {
+  municipality: string | null;
+  households: string[];
+  rules: Array<{
+    weekday: number;
+    binName: string;
+    frequency: CollectionFrequency;
+    notes?: string | null;
+  }>;
+  holidays: Array<{
+    originalDate: string;
+    movedToDate: string | null;
+    binName?: string | null;
+    note: string;
+  }>;
+  explicitShifts: Array<{
+    shiftDate: string;
+    binName: string;
+    householdLabel: string;
+    note?: string | null;
+  }>;
+  weeklyAssignments: Array<{
+    weekStartDate: string;
+    householdLabel: string;
+    note?: string | null;
+  }>;
 }

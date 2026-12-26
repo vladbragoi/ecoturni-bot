@@ -4,7 +4,11 @@
  */
 
 import type { ChannelWebhookEvent, MediaAttachment } from "../types/channel.js";
-import type { CollectionFrequency, ExtractedMunicipalSchedule } from "../types/domain.js";
+import type {
+  CollectionFrequency,
+  ExtractedExistingCalendar,
+  ExtractedMunicipalSchedule,
+} from "../types/domain.js";
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -35,6 +39,7 @@ const VALID_INTENTS = new Set([
   "add_external_household",
   "remove_household",
   "municipal_schedule",
+  "import_calendar",
   "confirm_schedule",
   "confirm_action",
   "cancel_action",
@@ -64,6 +69,7 @@ export type ValidIntent =
   | "add_external_household"
   | "remove_household"
   | "municipal_schedule"
+  | "import_calendar"
   | "confirm_schedule"
   | "confirm_action"
   | "cancel_action"
@@ -235,6 +241,151 @@ export function validateWasteRegulation(raw: unknown): ParsedWasteRegulation {
   return {
     municipality,
     wasteRulesSummary: summary.slice(0, 6000),
+  };
+}
+
+function normalizeLabelKey(label: string): string {
+  return label
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function validateExistingCalendar(raw: unknown): ExtractedExistingCalendar {
+  const obj = asRecord(raw, "ExistingCalendar");
+  const municipalityRaw = asNullableTrimmedString(obj.municipality);
+  const municipality = municipalityRaw ? municipalityRaw.slice(0, 120) : null;
+
+  const rules: ExtractedExistingCalendar["rules"] = [];
+  if (Array.isArray(obj.rules)) {
+    for (const item of obj.rules.slice(0, 30)) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const r = item as Record<string, unknown>;
+      if (
+        typeof r.weekday !== "number" ||
+        !Number.isInteger(r.weekday) ||
+        r.weekday < 0 ||
+        r.weekday > 6
+      ) {
+        continue;
+      }
+      const binName = asNullableTrimmedString(r.binName);
+      if (!binName) continue;
+      const frequency = (
+        typeof r.frequency === "string" &&
+        VALID_FREQUENCIES.has(r.frequency as CollectionFrequency)
+          ? r.frequency
+          : "weekly"
+      ) as CollectionFrequency;
+      rules.push({
+        weekday: r.weekday,
+        binName,
+        frequency,
+        notes: asNullableTrimmedString(r.notes),
+      });
+    }
+  }
+
+  const holidays: ExtractedExistingCalendar["holidays"] = [];
+  if (Array.isArray(obj.holidays)) {
+    for (const item of obj.holidays.slice(0, 60)) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const h = item as Record<string, unknown>;
+      if (typeof h.originalDate !== "string" || !ISO_DATE_RE.test(h.originalDate)) {
+        continue;
+      }
+      const movedToDate =
+        typeof h.movedToDate === "string" && ISO_DATE_RE.test(h.movedToDate)
+          ? h.movedToDate
+          : null;
+      const note = asNullableTrimmedString(h.note) ?? "Eccezione festività";
+      holidays.push({
+        originalDate: h.originalDate,
+        movedToDate,
+        binName: asNullableTrimmedString(h.binName),
+        note,
+      });
+    }
+  }
+
+  const explicitShifts: ExtractedExistingCalendar["explicitShifts"] = [];
+  if (Array.isArray(obj.explicitShifts)) {
+    for (const item of obj.explicitShifts.slice(0, 400)) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const s = item as Record<string, unknown>;
+      if (typeof s.shiftDate !== "string" || !ISO_DATE_RE.test(s.shiftDate)) {
+        continue;
+      }
+      const binName = asNullableTrimmedString(s.binName);
+      const householdLabelRaw = asNullableTrimmedString(s.householdLabel);
+      if (!binName || !householdLabelRaw) continue;
+      explicitShifts.push({
+        shiftDate: s.shiftDate,
+        binName,
+        householdLabel: householdLabelRaw.replace(/\s+/g, " ").slice(0, 80),
+        note: asNullableTrimmedString(s.note),
+      });
+    }
+  }
+
+  const weeklyAssignments: ExtractedExistingCalendar["weeklyAssignments"] = [];
+  if (Array.isArray(obj.weeklyAssignments)) {
+    for (const item of obj.weeklyAssignments.slice(0, 104)) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const w = item as Record<string, unknown>;
+      if (typeof w.weekStartDate !== "string" || !ISO_DATE_RE.test(w.weekStartDate)) {
+        continue;
+      }
+      const householdLabelRaw = asNullableTrimmedString(w.householdLabel);
+      if (!householdLabelRaw) continue;
+      weeklyAssignments.push({
+        weekStartDate: w.weekStartDate,
+        householdLabel: householdLabelRaw.replace(/\s+/g, " ").slice(0, 80),
+        note: asNullableTrimmedString(w.note),
+      });
+    }
+  }
+
+  const seenHouseholds = new Set<string>();
+  const households: string[] = [];
+  const pushHousehold = (label: unknown) => {
+    if (households.length >= 100) return;
+    const cleaned = asNullableTrimmedString(label)?.replace(/\s+/g, " ").slice(0, 80);
+    if (!cleaned) return;
+    const key = normalizeLabelKey(cleaned);
+    if (!key || seenHouseholds.has(key)) return;
+    seenHouseholds.add(key);
+    households.push(cleaned);
+  };
+
+  if (Array.isArray(obj.households)) {
+    for (const h of obj.households) pushHousehold(h);
+  }
+  for (const w of weeklyAssignments) pushHousehold(w.householdLabel);
+  for (const s of explicitShifts) pushHousehold(s.householdLabel);
+
+  if (households.length === 0) {
+    throw new Error("ExistingCalendar.households must contain at least one household");
+  }
+  if (
+    explicitShifts.length === 0 &&
+    weeklyAssignments.length === 0 &&
+    rules.length === 0
+  ) {
+    throw new Error(
+      "ExistingCalendar must contain explicitShifts, weeklyAssignments, or rules"
+    );
+  }
+
+  return {
+    municipality,
+    households,
+    rules,
+    holidays,
+    explicitShifts,
+    weeklyAssignments,
   };
 }
 

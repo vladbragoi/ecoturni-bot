@@ -6,6 +6,7 @@
 import {
   ITALIAN_WEEKDAYS,
   addDays,
+  expandWeeklyAssignmentsToShifts,
   formatIsoDate,
   formatItalianDate,
   generateDeterministicShifts,
@@ -23,7 +24,15 @@ import type {
   IncomingMessageEvent,
   MediaAttachment,
 } from "../types/channel.js";
-import type { CondoGroup, GroupMember, PendingAction } from "../types/domain.js";
+import type {
+  CondoGroup,
+  ExtractedExistingCalendar,
+  GroupMember,
+  Household,
+  PendingAction,
+  Shift,
+} from "../types/domain.js";
+import { validateExistingCalendar } from "../types/validators.js";
 import { CensusService } from "./census.js";
 import { OnboardingService } from "./onboarding.js";
 import { SwapService } from "./swaps.js";
@@ -39,6 +48,8 @@ const WASTE_QUESTION_RE =
   /\b(dove\s+(si\s+|posso\s+|lo\s+|la\s+|li\s+|le\s+)?(butt|gett|mett)|dove\s+va\b|che\s+bidone|quale\s+bidone|come\s+(si\s+)?(smalt|differenzi)|cos['’]?è\b)/i;
 const REGULATION_KEYWORD_RE =
   /\b(regolamento|dizionario|guida\s+(alla\s+)?differenziata|dove\s+lo\s+butto|regole\s+(di\s+)?conferimento)\b/i;
+const IMPORT_CALENDAR_RE =
+  /\b(importa|copia\s+(uguale|esatt\w*|quest\w*)?|turnazione\s+attuale|calendario\s+(esistente|condominiale|turni))\b/i;
 
 const UNMENTIONED_CONFIRM_CANCEL_RE =
   /^(confermo|si confermo|sì confermo|ok confermo|procedi|annulla|no annulla|annullo)$/i;
@@ -172,6 +183,20 @@ function parsePendingAction(raw: string | null): PendingAction | null {
         createdAtIso: parsed.createdAtIso,
       };
     }
+    if (
+      parsed.type === "import_calendar" &&
+      parsed.calendar &&
+      typeof parsed.calendar === "object" &&
+      typeof parsed.requestedBy === "string" &&
+      typeof parsed.createdAtIso === "string"
+    ) {
+      return {
+        type: "import_calendar",
+        calendar: validateExistingCalendar(parsed.calendar),
+        requestedBy: parsed.requestedBy,
+        createdAtIso: parsed.createdAtIso,
+      };
+    }
     return null;
   } catch {
     return null;
@@ -208,6 +233,9 @@ function describePendingAction(group: CondoGroup): string | null {
       return action.action === "add"
         ? `aggiunta del nucleo esterno "${action.label}" al calendario`
         : `rimozione del nucleo "${action.label}" dal calendario`;
+    }
+    if (action.type === "import_calendar") {
+      return `importazione calendario esistente (${action.calendar.households.length} nuclei, ${action.calendar.explicitShifts.length} turni esatti, ${action.calendar.weeklyAssignments.length} settimane)`;
     }
   }
   if (group.pendingScheduleJson) {
@@ -535,6 +563,16 @@ export class BotOrchestrator {
       );
     }
 
+    if (cmd === "/importa" || cmd === "/importa_calendario") {
+      return this.handleImportExistingCalendar(
+        group,
+        combineWithReplyContext(restText, event.replyToText),
+        event.senderName,
+        now,
+        event.media
+      );
+    }
+
     if (cmd === "/confermo") {
       return this.handleConfirmPending(group, adapter, now, isDm);
     }
@@ -635,6 +673,15 @@ export class BotOrchestrator {
           event.media
         );
       }
+      if (IMPORT_CALENDAR_RE.test(combinedText)) {
+        return this.handleImportExistingCalendar(
+          group,
+          combinedText,
+          event.senderName,
+          now,
+          event.media
+        );
+      }
       return this.onboarding.extractAndStageMunicipalSchedule({
         group,
         text: combinedText,
@@ -657,6 +704,15 @@ export class BotOrchestrator {
           wasteRulesText: group.wasteRulesText,
           media: event.media,
         });
+      }
+      if (IMPORT_CALENDAR_RE.test(trimmed)) {
+        return this.handleImportExistingCalendar(
+          group,
+          combinedText,
+          event.senderName,
+          now,
+          event.media
+        );
       }
       if (
         group.onboardingState === "awaiting_schedule" &&
@@ -882,6 +938,14 @@ export class BotOrchestrator {
           media: event.media,
           now,
         });
+      case "import_calendar":
+        return this.handleImportExistingCalendar(
+          group,
+          combinedText,
+          event.senderName,
+          now,
+          event.media
+        );
       case "confirm_action":
       case "confirm_schedule":
         return this.handleConfirmPending(group, adapter, now, isDm);
@@ -1463,6 +1527,174 @@ export class BotOrchestrator {
         }
         return reply;
       }
+
+      if (pendingAction.type === "import_calendar") {
+        const calendar = pendingAction.calendar;
+        const { isoDate: todayIso } = getLocalDateTime(now, group.timezone);
+
+        await this.repo.updateGroupOnboarding(group.id, {
+          pendingActionJson: null,
+          pendingScheduleJson: null,
+        });
+
+        const existingHouseholds = await this.repo.listHouseholds(group.id);
+        const existingByNorm = new Map(
+          existingHouseholds.map((h) => [normalizeHouseholdName(h.label), h])
+        );
+
+        const resolvedByNorm = new Map<string, Household>();
+        const importedHouseholds: Household[] = [];
+        for (let idx = 0; idx < calendar.households.length; idx++) {
+          const label = calendar.households[idx]!;
+          const norm = normalizeHouseholdName(label);
+          const existing = existingByNorm.get(norm);
+          if (existing) {
+            if (!existing.participates) {
+              await this.repo.setHouseholdParticipates(existing.id, true);
+            }
+            if (existing.rotationOrder !== idx) {
+              await this.repo.updateHouseholdRotationOrder(existing.id, idx);
+            }
+            const updated: Household = {
+              ...existing,
+              participates: true,
+              rotationOrder: idx,
+            };
+            resolvedByNorm.set(norm, updated);
+            importedHouseholds.push(updated);
+          } else {
+            const created = await this.repo.createHousehold({
+              groupId: group.id,
+              label,
+              participates: true,
+              rotationOrder: idx,
+            });
+            resolvedByNorm.set(norm, created);
+            importedHouseholds.push(created);
+          }
+        }
+
+        // Deactivate (never delete) previously active households absent from the imported calendar
+        for (const h of existingHouseholds) {
+          if (h.participates && !resolvedByNorm.has(normalizeHouseholdName(h.label))) {
+            await this.repo.setHouseholdParticipates(h.id, false);
+          }
+        }
+
+        if (calendar.rules.length > 0) {
+          await this.repo.replaceMunicipalSchedule(
+            group.id,
+            calendar.rules,
+            calendar.holidays
+          );
+        }
+        const [activeRules, activeHolidays] = await Promise.all([
+          this.repo.listCollectionRules(group.id),
+          this.repo.listHolidayOverrides(group.id),
+        ]);
+
+        const mappedWeekly = calendar.weeklyAssignments
+          .map((w) => {
+            const hh = resolvedByNorm.get(normalizeHouseholdName(w.householdLabel));
+            if (!hh) return null;
+            return {
+              weekStartDate: w.weekStartDate,
+              householdId: hh.id,
+              note: w.note ?? null,
+            };
+          })
+          .filter((x): x is NonNullable<typeof x> => x !== null);
+
+        const weeklyShifts = expandWeeklyAssignmentsToShifts({
+          groupId: group.id,
+          weeklyAssignments: mappedWeekly,
+          rules: activeRules,
+          holidays: activeHolidays,
+        });
+
+        const merged = new Map<string, Omit<Shift, "id">>();
+        for (const s of weeklyShifts) {
+          merged.set(`${s.shiftDate}::${normalizeBinToken(s.binName)}`, s);
+        }
+        for (const es of calendar.explicitShifts) {
+          const hh = resolvedByNorm.get(normalizeHouseholdName(es.householdLabel));
+          if (!hh) continue;
+          const shift: Omit<Shift, "id"> = {
+            groupId: group.id,
+            shiftDate: es.shiftDate,
+            binName: es.binName,
+            householdId: hh.id,
+            status: "scheduled",
+            note: es.note ?? null,
+          };
+          merged.set(`${shift.shiftDate}::${normalizeBinToken(shift.binName)}`, shift);
+        }
+
+        let finalShifts = Array.from(merged.values()).sort(
+          (a, b) =>
+            a.shiftDate.localeCompare(b.shiftDate) || a.binName.localeCompare(b.binName)
+        );
+
+        if (
+          finalShifts.length === 0 &&
+          activeRules.length > 0 &&
+          importedHouseholds.length > 0
+        ) {
+          const startMondayIso = getNextMonday(todayIso, true);
+          const weeksCount = Math.max(16, importedHouseholds.length * 2);
+          finalShifts = generateDeterministicShifts({
+            groupId: group.id,
+            households: importedHouseholds,
+            rules: activeRules,
+            holidays: activeHolidays,
+            startMondayIso,
+            weeksCount,
+          });
+        }
+
+        const replaceFromDate =
+          finalShifts.length > 0 && finalShifts[0]!.shiftDate < todayIso
+            ? finalShifts[0]!.shiftDate
+            : todayIso;
+        await this.repo.replaceFutureShifts(group.id, replaceFromDate, finalShifts);
+
+        const isGenericMunicipality = (val: string | null | undefined): boolean =>
+          !val || /^(non specificato|comune|sconosciuto)$/i.test(val.trim());
+        const nextMunicipality = !isGenericMunicipality(calendar.municipality)
+          ? calendar.municipality
+          : group.municipality;
+
+        await this.repo.updateGroupOnboarding(group.id, {
+          onboardingState: "active",
+          pendingActionJson: null,
+          pendingScheduleJson: null,
+          ...(nextMunicipality !== group.municipality
+            ? { municipality: nextMunicipality }
+            : {}),
+        });
+
+        const base = this.cfg.publicBaseUrl.replace(/\/+$/, "");
+        const webUrl = `${base}/c/${group.publicToken}`;
+        const icsUrl = `${base}/c/${group.publicToken}.ics`;
+        const rangeInfo =
+          finalShifts.length > 0
+            ? `dal *${formatItalianDate(finalShifts[0]!.shiftDate)}* al *${formatItalianDate(finalShifts[finalShifts.length - 1]!.shiftDate)}*`
+            : "nessun turno";
+
+        const reply =
+          `🎉 *Calendario esistente importato per ${group.name}!*\n\n` +
+          (nextMunicipality ? `🏛️ Comune: *${nextMunicipality}*\n` : "") +
+          `🏠 Nuclei attivi in ordine (*${importedHouseholds.length}*): ${importedHouseholds.map((h) => h.label).join(", ")}\n` +
+          `📅 Turni salvati: *${finalShifts.length}* (${rangeInfo})\n\n` +
+          `🌐 *Calendario Web / Stampa PDF:* ${webUrl}\n` +
+          `📲 *Abbonamento Google/Apple Calendar (.ics):* ${icsUrl}\n\n` +
+          `_Se un condomino esterno entra nel gruppo in futuro, gli basterà scrivere "partecipo come <Nome>" per collegarsi al suo nucleo senza duplicare turni._`;
+
+        if (isDm) {
+          await adapter.sendMessage({ chatId: group.externalChatId, text: reply });
+        }
+        return reply;
+      }
     }
 
     if (group.pendingScheduleJson) {
@@ -1597,6 +1829,151 @@ export class BotOrchestrator {
     );
   }
 
+  private async handleImportExistingCalendar(
+    group: CondoGroup,
+    text: string,
+    senderName: string,
+    now: Date,
+    media?: MediaAttachment
+  ): Promise<string> {
+    const trimmed = text.trim();
+    if (!trimmed && !media) {
+      return (
+        `📥 *Importa il tuo calendario attuale*\n\n` +
+        `Inviami una *foto*, un *PDF* oppure incolla il testo del calendario già esistente dopo \`/importa\` (o in linguaggio naturale). Creerò automaticamente come nuclei esterni anche i condomini non presenti nel gruppo e copierò le assegnazioni *così come sono*, sempre previa conferma.\n\n` +
+        `*Esempio per date:*\n` +
+        `\`/importa\n05/01 Umido - Famiglia Rossi\n08/01 Plastica - Sig. Bianchi\`\n\n` +
+        `*Esempio settimanale:*\n` +
+        `\`/importa\nDal 05/01 al 11/01: Famiglia Rossi\nDal 12/01 al 18/01: Sig. Bianchi\``
+      );
+    }
+
+    if (!this.llm.isConfigured) {
+      return "⚠️ Per importare automaticamente un calendario esistente da testo, foto o PDF serve configurare `GEMINI_API_KEY` (gratuita), Workers AI o `OPENROUTER_API_KEY`.";
+    }
+
+    const { isoDate: todayIso } = getLocalDateTime(now, group.timezone);
+    const existingRules = await this.repo.listCollectionRules(group.id);
+    const existingRulesSummary = existingRules.map(formatCollectionRuleCompact);
+
+    let extracted: ExtractedExistingCalendar;
+    try {
+      extracted = await this.llm.extractExistingCalendar({
+        messageText: trimmed,
+        currentYear: Number(todayIso.slice(0, 4)),
+        todayIso,
+        existingRulesSummary,
+        media,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(
+        JSON.stringify({
+          message: "import_existing_calendar_failed",
+          groupId: group.id,
+          error: msg,
+        })
+      );
+      return (
+        "⚠️ Non sono riuscito a leggere in modo affidabile il calendario inviato.\n" +
+        "Assicurati che contenga almeno i *nomi dei nuclei/condomini* e le *date o settimane* (foto nitida, PDF leggibile o elenco testuale) e riprova!"
+      );
+    }
+
+    const existingHouseholds = await this.repo.listHouseholds(group.id);
+    const existingByNorm = new Map(
+      existingHouseholds.map((h) => [normalizeHouseholdName(h.label), h])
+    );
+    const importedNorms = new Set(extracted.households.map(normalizeHouseholdName));
+
+    const householdLines = extracted.households.map((label, idx) => {
+      const match = existingByNorm.get(normalizeHouseholdName(label));
+      const badge = match
+        ? match.participates
+          ? ""
+          : " _(riattivato)_"
+        : " _(nuovo, esterno al gruppo)_";
+      return `${idx + 1}. *${label}*${badge}`;
+    });
+
+    const removedActive = existingHouseholds.filter(
+      (h) => h.participates && !importedNorms.has(normalizeHouseholdName(h.label))
+    );
+    const removedNote =
+      removedActive.length > 0
+        ? `\n\nℹ️ Verranno disattivati dalla rotazione (storico intatto): ${removedActive.map((h) => `*${h.label}*`).join(", ")}`
+        : "";
+
+    const previewItems: string[] = [];
+    for (const s of extracted.explicitShifts) {
+      if (previewItems.length >= 6) break;
+      previewItems.push(
+        `• ${formatItalianDate(s.shiftDate)} — *${s.binName}*: ${s.householdLabel}`
+      );
+    }
+    for (const w of extracted.weeklyAssignments) {
+      if (previewItems.length >= 6) break;
+      previewItems.push(
+        `• Settimana del ${formatItalianDate(getMondayOfWeek(w.weekStartDate))}: *${w.householdLabel}*`
+      );
+    }
+
+    const allDates = [
+      ...extracted.explicitShifts.map((s) => s.shiftDate),
+      ...extracted.weeklyAssignments.map((w) => getMondayOfWeek(w.weekStartDate)),
+    ].sort();
+    const rangeLine =
+      allDates.length > 0
+        ? `dal *${formatItalianDate(allDates[0]!)}* al *${formatItalianDate(allDates[allDates.length - 1]!)}*`
+        : "da definire";
+
+    const rulesNote =
+      extracted.rules.length > 0
+        ? `Regole comunali trovate: *${extracted.rules.length}* (verranno aggiornate)`
+        : existingRules.length > 0
+          ? `Regole comunali esistenti riutilizzate: *${existingRules.length}*`
+          : `Nessuna regola comunale salvata: le assegnazioni settimanali saranno salvate come *"Turno settimanale"*`;
+
+    const pending: PendingAction = {
+      type: "import_calendar",
+      calendar: extracted,
+      requestedBy: senderName,
+      createdAtIso: now.toISOString(),
+    };
+    await this.repo.updateGroupOnboarding(group.id, {
+      pendingActionJson: JSON.stringify(pending),
+    });
+
+    const shiftSummaryParts: string[] = [];
+    if (extracted.explicitShifts.length > 0) {
+      shiftSummaryParts.push(`*${extracted.explicitShifts.length}* turni esatti`);
+    }
+    if (extracted.weeklyAssignments.length > 0) {
+      shiftSummaryParts.push(`*${extracted.weeklyAssignments.length}* settimane`);
+    }
+    const shiftSummaryText =
+      shiftSummaryParts.length > 0 ? shiftSummaryParts.join(" + ") : "0 assegnazioni esplicite (userò le regole in ordine)";
+
+    const previewBlock =
+      previewItems.length > 0
+        ? `\n\n📋 *Anteprima prime assegnazioni:*\n${previewItems.join("\n")}`
+        : "";
+
+    return (
+      `⚠️ *Conferma importazione calendario esistente*` +
+      (extracted.municipality ? ` (${extracted.municipality})` : "") +
+      `\n\n` +
+      `🏠 *Nuclei nell'ordine di rotazione (${extracted.households.length}):*\n` +
+      householdLines.join("\n") +
+      removedNote +
+      `\n\n📅 *Assegnazioni:* ${shiftSummaryText} (${rangeLine})\n` +
+      `🗂️ ${rulesNote}` +
+      previewBlock +
+      `\n\n_Confermando il calendario attuale verrà sostituito con questa copia esatta (senza eliminare lo storico)._\n` +
+      `✅ Rispondi *"confermo"* (o */confermo*) per applicare, oppure *"annulla"* (o */annulla*) per annullare.`
+    );
+  }
+
   private async handleCancelPending(group: CondoGroup): Promise<string> {
     const pendingAction = parsePendingAction(group.pendingActionJson);
     if (pendingAction) {
@@ -1614,6 +1991,9 @@ export class BotOrchestrator {
       }
       if (pendingAction.type === "manage_household") {
         return `❌ Modifica al nucleo *${pendingAction.label}* annullata. Il calendario non è stato modificato.`;
+      }
+      if (pendingAction.type === "import_calendar") {
+        return "❌ Importazione del calendario esistente annullata. Il calendario e i nuclei attuali non sono stati modificati.";
       }
       return "❌ Riavvio del censimento annullato. Configurazione e turni non sono stati modificati.";
     }
@@ -1862,9 +2242,10 @@ export class BotOrchestrator {
       `• _"Imposta il comune a Verona (AMIA)"_\n` +
       `• _"Toglimi dal calendario"_ / _"Voglio partecipare ai turni"_\n` +
       `• _"Aggiungi Famiglia Rossi (Int. 3) al calendario"_ / _"Rimuovi Famiglia Rossi dal calendario"_\n` +
+      `• _"Importa questo calendario: ..."_ (anche da foto/PDF, copia turni e nuclei così come sono)\n` +
       `• _"Quanti nuclei siamo in rotazione?"_\n\n` +
       `*Comandi rapidi deterministici:*\n` +
-      `/oggi · /prossimi · /calendario · /dove · /regolamento · /comune · /scambio · /fatto · /nuclei (aggiungi/rimuovi) · /inizia · /confermo · /annulla`
+      `/oggi · /prossimi · /calendario · /dove · /regolamento · /comune · /scambio · /fatto · /nuclei (aggiungi/rimuovi) · /importa · /inizia · /confermo · /annulla`
     );
   }
 

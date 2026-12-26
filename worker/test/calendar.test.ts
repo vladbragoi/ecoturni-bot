@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  expandWeeklyAssignmentsToShifts,
   generateDeterministicShifts,
   getIsoWeekNumber,
   parseIsoDate,
@@ -166,5 +167,59 @@ describe("Deterministic Calendar Engine", () => {
     expect(ics).toContain("DTSTART;VALUE=DATE:20260105");
     expect(ics).not.toContain("20260108");
     expect(ics).toContain("END:VCALENDAR");
+  });
+
+  it("expands weekly assignments using rules, biweekly parity, holidays, and empty-rule fallback", () => {
+    const holidays: HolidayOverride[] = [
+      {
+        id: "hol-1",
+        groupId: "g-1",
+        originalDate: "2026-01-05",
+        movedToDate: "2026-01-06",
+        binName: "Plastica",
+        note: "Epifania",
+      },
+    ];
+
+    // Week 2 (even, Mon 2026-01-05) assigned to hh-2, Week 3 (odd, Wed 2026-01-14 normalized to Mon 2026-01-12) to hh-1
+    // Duplicate entry for Week 2 should keep the first household (hh-2)
+    const expanded = expandWeeklyAssignmentsToShifts({
+      groupId: "g-1",
+      weeklyAssignments: [
+        { weekStartDate: "2026-01-05", householdId: "hh-2" },
+        { weekStartDate: "2026-01-07", householdId: "hh-1" },
+        { weekStartDate: "2026-01-14", householdId: "hh-1", note: "Nota manuale" },
+      ],
+      rules,
+      holidays,
+    });
+
+    expect(expanded).toHaveLength(5);
+    expect(
+      expanded.find((s) => s.shiftDate === "2026-01-06" && s.binName === "Plastica")
+    ).toMatchObject({ householdId: "hh-2", note: "Epifania" });
+    expect(
+      expanded.find((s) => s.shiftDate === "2026-01-09" && s.binName === "Vetro")
+    ).toMatchObject({ householdId: "hh-2" });
+    expect(
+      expanded.find((s) => s.shiftDate === "2026-01-12" && s.binName === "Plastica")
+    ).toMatchObject({ householdId: "hh-1", note: "Nota manuale" });
+
+    // Empty rules fallback -> 1 "Turno settimanale" on each Monday
+    const fallback = expandWeeklyAssignmentsToShifts({
+      groupId: "g-1",
+      weeklyAssignments: [{ weekStartDate: "2026-01-08", householdId: "hh-1" }],
+      rules: [],
+    });
+    expect(fallback).toEqual([
+      {
+        groupId: "g-1",
+        shiftDate: "2026-01-05",
+        binName: "Turno settimanale",
+        householdId: "hh-1",
+        status: "scheduled",
+        note: null,
+      },
+    ]);
   });
 });

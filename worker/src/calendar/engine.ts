@@ -122,6 +122,75 @@ export interface GenerateShiftsOptions {
   startHouseholdIndex?: number;
 }
 
+function generateShiftsForWeek(opts: {
+  groupId: string;
+  weekMonday: Date;
+  householdId: string;
+  rules: CollectionRule[];
+  holidays: HolidayOverride[];
+  defaultNote?: string | null;
+}): Omit<Shift, "id">[] {
+  const isoWeek = getIsoWeekNumber(opts.weekMonday);
+  const generated: Omit<Shift, "id">[] = [];
+
+  for (const rule of opts.rules) {
+    if (rule.frequency === "biweekly_even" && isoWeek % 2 !== 0) {
+      continue;
+    }
+    if (rule.frequency === "biweekly_odd" && isoWeek % 2 === 0) {
+      continue;
+    }
+
+    const baseDate = addDays(opts.weekMonday, rule.weekday);
+    const baseDateIso = formatIsoDate(baseDate);
+
+    // Check matching holiday override (bin-specific first, then whole-day override)
+    const holiday =
+      opts.holidays.find(
+        (h) =>
+          h.originalDate === baseDateIso &&
+          h.binName !== null &&
+          h.binName.toLowerCase() === rule.binName.toLowerCase()
+      ) ??
+      opts.holidays.find((h) => h.originalDate === baseDateIso && h.binName === null);
+
+    if (holiday) {
+      if (holiday.movedToDate === null) {
+        // Municipal collection cancelled on this holiday
+        generated.push({
+          groupId: opts.groupId,
+          shiftDate: baseDateIso,
+          binName: rule.binName,
+          householdId: opts.householdId,
+          status: "skipped",
+          note: holiday.note ?? opts.defaultNote ?? null,
+        });
+        continue;
+      }
+      generated.push({
+        groupId: opts.groupId,
+        shiftDate: holiday.movedToDate,
+        binName: rule.binName,
+        householdId: opts.householdId,
+        status: "scheduled",
+        note: holiday.note ?? opts.defaultNote ?? null,
+      });
+      continue;
+    }
+
+    generated.push({
+      groupId: opts.groupId,
+      shiftDate: baseDateIso,
+      binName: rule.binName,
+      householdId: opts.householdId,
+      status: "scheduled",
+      note: rule.notes ?? opts.defaultNote ?? null,
+    });
+  }
+
+  return generated;
+}
+
 /**
  * Deterministically generate N weeks of shifts across active participating households.
  *
@@ -153,63 +222,73 @@ export function generateDeterministicShifts(
 
   for (let weekIdx = 0; weekIdx < opts.weeksCount; weekIdx++) {
     const weekMonday = addDays(startMonday, weekIdx * 7);
-    const isoWeek = getIsoWeekNumber(weekMonday);
     const household = activeHouseholds[(startIdx + weekIdx) % activeHouseholds.length]!;
+    generated.push(
+      ...generateShiftsForWeek({
+        groupId: opts.groupId,
+        weekMonday,
+        householdId: household.id,
+        rules: sortedRules,
+        holidays,
+      })
+    );
+  }
 
-    for (const rule of sortedRules) {
-      if (rule.frequency === "biweekly_even" && isoWeek % 2 !== 0) {
-        continue;
-      }
-      if (rule.frequency === "biweekly_odd" && isoWeek % 2 === 0) {
-        continue;
-      }
+  return generated.sort(
+    (a, b) => a.shiftDate.localeCompare(b.shiftDate) || a.binName.localeCompare(b.binName)
+  );
+}
 
-      const baseDate = addDays(weekMonday, rule.weekday);
-      const baseDateIso = formatIsoDate(baseDate);
+/**
+ * Deterministically expand explicit weekly household assignments into concrete shifts
+ * using municipal collection rules (or a single "Turno settimanale" entry per Monday if none exist).
+ */
+export function expandWeeklyAssignmentsToShifts(opts: {
+  groupId: string;
+  weeklyAssignments: Array<{
+    weekStartDate: string;
+    householdId: string;
+    note?: string | null;
+  }>;
+  rules: CollectionRule[];
+  holidays?: HolidayOverride[];
+}): Omit<Shift, "id">[] {
+  if (opts.weeklyAssignments.length === 0) return [];
 
-      // Check matching holiday override (bin-specific first, then whole-day override)
-      const holiday =
-        holidays.find(
-          (h) =>
-            h.originalDate === baseDateIso &&
-            h.binName !== null &&
-            h.binName.toLowerCase() === rule.binName.toLowerCase()
-        ) ??
-        holidays.find((h) => h.originalDate === baseDateIso && h.binName === null);
+  const sortedRules = [...opts.rules].sort(
+    (a, b) => a.weekday - b.weekday || a.binName.localeCompare(b.binName)
+  );
+  const holidays = opts.holidays ?? [];
+  const seenMondays = new Set<string>();
+  const generated: Omit<Shift, "id">[] = [];
 
-      if (holiday) {
-        if (holiday.movedToDate === null) {
-          // Municipal collection cancelled on this holiday
-          generated.push({
-            groupId: opts.groupId,
-            shiftDate: baseDateIso,
-            binName: rule.binName,
-            householdId: household.id,
-            status: "skipped",
-            note: holiday.note,
-          });
-          continue;
-        }
-        generated.push({
-          groupId: opts.groupId,
-          shiftDate: holiday.movedToDate,
-          binName: rule.binName,
-          householdId: household.id,
-          status: "scheduled",
-          note: holiday.note,
-        });
-        continue;
-      }
+  for (const w of opts.weeklyAssignments) {
+    const mondayIso = getMondayOfWeek(w.weekStartDate);
+    if (seenMondays.has(mondayIso)) continue;
+    seenMondays.add(mondayIso);
 
+    if (sortedRules.length === 0) {
       generated.push({
         groupId: opts.groupId,
-        shiftDate: baseDateIso,
-        binName: rule.binName,
-        householdId: household.id,
+        shiftDate: mondayIso,
+        binName: "Turno settimanale",
+        householdId: w.householdId,
         status: "scheduled",
-        note: rule.notes ?? null,
+        note: w.note ?? null,
       });
+      continue;
     }
+
+    generated.push(
+      ...generateShiftsForWeek({
+        groupId: opts.groupId,
+        weekMonday: parseIsoDate(mondayIso),
+        householdId: w.householdId,
+        rules: sortedRules,
+        holidays,
+        defaultNote: w.note ?? null,
+      })
+    );
   }
 
   return generated.sort(
