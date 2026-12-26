@@ -32,6 +32,8 @@ const VALID_INTENTS = new Set([
   "census_status",
   "start_census",
   "census_update",
+  "add_external_household",
+  "remove_household",
   "municipal_schedule",
   "confirm_schedule",
   "confirm_action",
@@ -59,6 +61,8 @@ export type ValidIntent =
   | "census_status"
   | "start_census"
   | "census_update"
+  | "add_external_household"
+  | "remove_household"
   | "municipal_schedule"
   | "confirm_schedule"
   | "confirm_action"

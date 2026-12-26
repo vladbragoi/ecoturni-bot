@@ -718,4 +718,77 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     expect(firstMessages[1]?.content).toContain("rimosso/tolto/escluso dal calendario");
     expect(firstMessages[1]?.content).toContain("onboardingState='active'");
   });
+
+  it("supports add_external_household and remove_household intents with external household instructions", async () => {
+    const payloads = [
+      {
+        intent: "add_external_household",
+        targetHouseholdHint: "Famiglia Rossi (Int. 3)",
+      },
+      {
+        intent: "remove_household",
+        targetHouseholdHint: "Famiglia Rossi",
+      },
+    ];
+    let idx = 0;
+    const runMock = vi.fn(async (_model: string, _input: Record<string, unknown>) => ({
+      choices: [
+        {
+          message: {
+            content: JSON.stringify({
+              ...payloads[idx++],
+              wasteItemQuery: null,
+              binFilter: null,
+              targetDateIso: null,
+              municipalityName: null,
+              regulationText: null,
+              conversationalReply: null,
+            }),
+          },
+        },
+      ],
+    }));
+
+    const router = new FreeLLMRouter({ workersAi: { run: runMock } });
+    const ctx = {
+      todayLabel: "Sabato 26/12/2026",
+      todayIso: "2026-12-26",
+      groupName: "EcoTurni",
+      municipality: "Verona (AMIA)",
+      reminderTime: "09:00",
+      timezone: "Europe/Rome",
+      onboardingState: "active",
+      senderName: "Marco",
+      senderHouseholdLabel: "Marco",
+      activeHouseholds: ["Marco"],
+      upcomingShiftsSummary: [],
+      hasWasteRules: true,
+      pendingActionSummary: null,
+    };
+
+    const addRes = await router.parseUserIntent({
+      messageText: "aggiungi Famiglia Rossi (Int. 3) al calendario",
+      hasMedia: false,
+      hasPendingSwapForUser: false,
+      context: ctx,
+    });
+    const remRes = await router.parseUserIntent({
+      messageText: "rimuovi Famiglia Rossi dal calendario",
+      hasMedia: false,
+      hasPendingSwapForUser: false,
+      context: ctx,
+    });
+
+    expect(addRes.intent).toBe("add_external_household");
+    expect(addRes.targetHouseholdHint).toBe("Famiglia Rossi (Int. 3)");
+    expect(remRes.intent).toBe("remove_household");
+    expect(remRes.targetHouseholdHint).toBe("Famiglia Rossi");
+
+    const promptText = (
+      runMock.mock.calls[0]![1].messages as Array<{ content: string }>
+    )[1]?.content;
+    expect(promptText).toContain("add_external_household");
+    expect(promptText).toContain("remove_household");
+    expect(promptText).toContain("/nuclei aggiungi <nome>");
+  });
 });

@@ -49,6 +49,14 @@ export type PendingAction =
       mentionedUserIds: string[];
       requestedBy: string;
       createdAtIso: string;
+    }
+  | {
+      type: "manage_household";
+      action: "add" | "remove";
+      label: string;
+      householdId: string | null;
+      requestedBy: string;
+      createdAtIso: string;
     };
 
 export interface CondoGroup {

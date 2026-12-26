@@ -155,10 +155,36 @@ function parsePendingAction(raw: string | null): PendingAction | null {
         };
       }
     }
+    if (
+      parsed.type === "manage_household" &&
+      (parsed.action === "add" || parsed.action === "remove") &&
+      typeof parsed.label === "string" &&
+      parsed.label.trim() &&
+      typeof parsed.requestedBy === "string" &&
+      typeof parsed.createdAtIso === "string"
+    ) {
+      return {
+        type: "manage_household",
+        action: parsed.action,
+        label: parsed.label.trim(),
+        householdId: typeof parsed.householdId === "string" ? parsed.householdId : null,
+        requestedBy: parsed.requestedBy,
+        createdAtIso: parsed.createdAtIso,
+      };
+    }
     return null;
   } catch {
     return null;
   }
+}
+
+function normalizeHouseholdName(name: string): string {
+  return name
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function describePendingAction(group: CondoGroup): string | null {
@@ -177,6 +203,11 @@ function describePendingAction(group: CondoGroup): string | null {
       return action.parsed.participates
         ? `aggiunta/aggiornamento partecipazione di ${action.displayName} al calendario`
         : `rimozione di ${action.displayName} dal calendario/turni`;
+    }
+    if (action.type === "manage_household") {
+      return action.action === "add"
+        ? `aggiunta del nucleo esterno "${action.label}" al calendario`
+        : `rimozione del nucleo "${action.label}" dal calendario`;
     }
   }
   if (group.pendingScheduleJson) {
@@ -443,7 +474,65 @@ export class BotOrchestrator {
     }
 
     if (cmd === "/censimento" || cmd === "/nuclei") {
+      const addMatch = restText.match(/^(?:aggiungi|add)\s+([\s\S]+)$/i);
+      if (addMatch) {
+        return this.handleManageExternalHousehold(
+          group,
+          "add",
+          addMatch[1]!,
+          event.senderName,
+          now
+        );
+      }
+      if (/^(?:aggiungi|add)$/i.test(restText)) {
+        return this.handleManageExternalHousehold(
+          group,
+          "add",
+          "",
+          event.senderName,
+          now
+        );
+      }
+      const removeMatch = restText.match(/^(?:rimuovi|togli|elimina|remove)\s+([\s\S]+)$/i);
+      if (removeMatch) {
+        return this.handleManageExternalHousehold(
+          group,
+          "remove",
+          removeMatch[1]!,
+          event.senderName,
+          now
+        );
+      }
+      if (/^(?:rimuovi|togli|elimina|remove)$/i.test(restText)) {
+        return this.handleManageExternalHousehold(
+          group,
+          "remove",
+          "",
+          event.senderName,
+          now
+        );
+      }
       return this.formatCensusStatus(group);
+    }
+
+    if (cmd === "/aggiungi_nucleo" || cmd === "/aggiungi") {
+      return this.handleManageExternalHousehold(
+        group,
+        "add",
+        restText,
+        event.senderName,
+        now
+      );
+    }
+
+    if (cmd === "/rimuovi_nucleo") {
+      return this.handleManageExternalHousehold(
+        group,
+        "remove",
+        restText,
+        event.senderName,
+        now
+      );
     }
 
     if (cmd === "/confermo") {
@@ -770,6 +859,22 @@ export class BotOrchestrator {
       case "census_update":
         if (!member) return "⚠️ Non trovato nel censimento.";
         return this.handleCensusUpdateRequest(group, member, event, adapter, now, isDm);
+      case "add_external_household":
+        return this.handleManageExternalHousehold(
+          group,
+          "add",
+          intent.targetHouseholdHint ?? "",
+          event.senderName,
+          now
+        );
+      case "remove_household":
+        return this.handleManageExternalHousehold(
+          group,
+          "remove",
+          intent.targetHouseholdHint ?? "",
+          event.senderName,
+          now
+        );
       case "municipal_schedule":
         return this.onboarding.extractAndStageMunicipalSchedule({
           group,
@@ -938,16 +1043,35 @@ export class BotOrchestrator {
   }
 
   private async formatCensusStatus(group: CondoGroup): Promise<string> {
-    const summary = await this.census.getCensusSummary(group.id);
+    const [summary, members] = await Promise.all([
+      this.census.getCensusSummary(group.id),
+      this.repo.listMembers(group.id),
+    ]);
+    const linkedHouseholdIds = new Set(
+      members
+        .filter(
+          (m) =>
+            Boolean(m.householdId) &&
+            m.participates !== false &&
+            m.censusStatus !== "exempt"
+        )
+        .map((m) => m.householdId!)
+    );
     const householdList =
       summary.activeHouseholds.length > 0
-        ? summary.activeHouseholds.map((h, i) => `${i + 1}. 🏠 *${h.label}*`).join("\n")
+        ? summary.activeHouseholds
+            .map((h, i) => {
+              const tag = linkedHouseholdIds.has(h.id) ? "" : " _(esterno al gruppo)_";
+              return `${i + 1}. 🏠 *${h.label}*${tag}`;
+            })
+            .join("\n")
         : "_Nessun nucleo confermato ancora._";
 
     return (
       `📋 *Stato Censimento — ${group.name}*\n` +
       `• Confermati: *${summary.confirmed}* | Esentati: *${summary.exempt}* | In attesa: *${summary.pending}*\n\n` +
-      `*Nuclei in rotazione (${summary.activeHouseholds.length}):*\n${householdList}`
+      `*Nuclei in rotazione (${summary.activeHouseholds.length}):*\n${householdList}\n\n` +
+      `_Per aggiungere o rimuovere condomini non nel gruppo: \`/nuclei aggiungi <nome>\` · \`/nuclei rimuovi <nome>\`_`
     );
   }
 
@@ -1276,6 +1400,69 @@ export class BotOrchestrator {
         }
         return reply;
       }
+
+      if (pendingAction.type === "manage_household") {
+        await this.repo.updateGroupOnboarding(group.id, {
+          pendingActionJson: null,
+        });
+
+        let headerReply: string;
+        if (pendingAction.action === "add") {
+          if (pendingAction.householdId) {
+            await this.repo.setHouseholdParticipates(pendingAction.householdId, true);
+            headerReply =
+              `✅ Nucleo *${pendingAction.label}* riattivato nella rotazione!\n` +
+              `_(Se è esterno al gruppo non riceverà tag nei promemoria, ma comparirà in calendario web/PDF e .ics.)_`;
+          } else {
+            await this.repo.createHousehold({
+              groupId: group.id,
+              label: pendingAction.label,
+              participates: true,
+            });
+            headerReply =
+              `✅ Nucleo esterno *${pendingAction.label}* aggiunto alla rotazione!\n` +
+              `_(Non collegato a un account nel gruppo: niente tag nei promemoria, visibile su calendario web/PDF e .ics.)_`;
+          }
+        } else {
+          if (!pendingAction.householdId) {
+            return "⚠️ Nucleo non trovato.";
+          }
+          const linkedContacts = await this.repo.getHouseholdContacts(
+            pendingAction.householdId
+          );
+          for (const contact of linkedContacts) {
+            await this.repo.assignMemberToHousehold({
+              memberId: contact.id,
+              householdId: null,
+              participates: false,
+              isPrimaryContact: false,
+              censusStatus: "exempt",
+            });
+          }
+          await this.repo.setHouseholdParticipates(pendingAction.householdId, false);
+          headerReply = `✅ Nucleo *${pendingAction.label}* rimosso dalla rotazione (lo storico turni resta invariato).`;
+        }
+
+        let calendarNote = "";
+        if (group.onboardingState === "active") {
+          const regen = await this.regenerateActiveCalendarShifts(group, now);
+          if (regen.activeHouseholdsCount === 0) {
+            calendarNote =
+              `\n\n⚠️ Al momento non ci sono più nuclei attivi in rotazione: i turni futuri sono stati rimossi finché qualcuno non parteciperà di nuovo.`;
+          } else if (regen.shiftsGenerated > 0) {
+            const base = this.cfg.publicBaseUrl.replace(/\/+$/, "");
+            calendarNote =
+              `\n\n📅 Calendario ricalcolato dal *${formatItalianDate(regen.fromDateIso)}* su *${regen.activeHouseholdsCount}* nuclei attivi (*${regen.shiftsGenerated}* turni futuri).\n` +
+              `🌐 ${base}/c/${group.publicToken}`;
+          }
+        }
+
+        const reply = headerReply + calendarNote;
+        if (isDm) {
+          await adapter.sendMessage({ chatId: group.externalChatId, text: reply });
+        }
+        return reply;
+      }
     }
 
     if (group.pendingScheduleJson) {
@@ -1296,6 +1483,120 @@ export class BotOrchestrator {
     return "ℹ️ Non c'è nessuna modifica in attesa di conferma.";
   }
 
+  private async handleManageExternalHousehold(
+    group: CondoGroup,
+    action: "add" | "remove",
+    rawLabel: string,
+    senderName: string,
+    now: Date
+  ): Promise<string> {
+    const cleaned = rawLabel
+      .replace(/^["'“”«»]+|["'“”«»]+$/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 80);
+
+    if (!cleaned) {
+      return action === "add"
+        ? "ℹ️ Indica il nome del nucleo o condomino da aggiungere.\nEsempio: */nuclei aggiungi Famiglia Rossi (Int. 3)*"
+        : "ℹ️ Indica il nome del nucleo da rimuovere.\nEsempio: */nuclei rimuovi Famiglia Rossi*";
+    }
+
+    const households = await this.repo.listHouseholds(group.id);
+    const norm = normalizeHouseholdName(cleaned);
+
+    if (action === "add") {
+      const existing = households.find(
+        (h) => normalizeHouseholdName(h.label) === norm
+      );
+      if (existing && existing.participates) {
+        return `ℹ️ Il nucleo *${existing.label}* è già attivo nella rotazione.`;
+      }
+
+      const pending: PendingAction = {
+        type: "manage_household",
+        action: "add",
+        label: existing ? existing.label : cleaned,
+        householdId: existing ? existing.id : null,
+        requestedBy: senderName,
+        createdAtIso: now.toISOString(),
+      };
+      await this.repo.updateGroupOnboarding(group.id, {
+        pendingActionJson: JSON.stringify(pending),
+      });
+
+      const reactivateNote = existing
+        ? "\n_Verrà riattivato il nucleo già presente nello storico (senza duplicati)._"
+        : "\n_Nucleo esterno non collegato a un account nel gruppo: non riceverà tag nei promemoria, ma sarà visibile nel calendario web/PDF e nel feed .ics._";
+      const regenNote =
+        group.onboardingState === "active"
+          ? "\n_Confermando i turni futuri verranno ricalcolati automaticamente._"
+          : "";
+      return (
+        `⚠️ *Conferma aggiunta nucleo esterno*\n\n` +
+        `• Nucleo: *${pending.label}*${reactivateNote}${regenNote}\n\n` +
+        `✅ Rispondi *"confermo"* (o */confermo*) per applicare, oppure *"annulla"* (o */annulla*) per annullare.`
+      );
+    }
+
+    // Remove flow
+    const active = households.filter((h) => h.participates);
+    const exactMatch = active.find(
+      (h) => normalizeHouseholdName(h.label) === norm
+    );
+    const matches = exactMatch
+      ? [exactMatch]
+      : active.filter((h) => normalizeHouseholdName(h.label).includes(norm));
+
+    if (matches.length === 0) {
+      const activeList =
+        active.length > 0
+          ? `\n\nNuclei attivi: ${active.map((h) => `*${h.label}*`).join(", ")}`
+          : "";
+      return `ℹ️ Non ho trovato nessun nucleo attivo corrispondente a *${cleaned}*.${activeList}`;
+    }
+
+    if (matches.length > 1) {
+      return (
+        `❓ Ho trovato più nuclei compatibili con *${cleaned}*: ` +
+        `${matches.map((h) => `*${h.label}*`).join(", ")}.\n` +
+        `Riprova indicando il nome esatto (es. */nuclei rimuovi ${matches[0]!.label}*).`
+      );
+    }
+
+    const target = matches[0]!;
+    const contacts = await this.repo.getHouseholdContacts(target.id);
+    const activeContacts = contacts.filter(
+      (m) => m.participates !== false && m.censusStatus !== "exempt"
+    );
+
+    const pending: PendingAction = {
+      type: "manage_household",
+      action: "remove",
+      label: target.label,
+      householdId: target.id,
+      requestedBy: senderName,
+      createdAtIso: now.toISOString(),
+    };
+    await this.repo.updateGroupOnboarding(group.id, {
+      pendingActionJson: JSON.stringify(pending),
+    });
+
+    const memberNote =
+      activeContacts.length > 0
+        ? `\n• Membri del gruppo collegati che saranno esentati: *${activeContacts.map((m) => m.displayName).join(", ")}*`
+        : "\n• Tipo: nucleo esterno al gruppo";
+    const regenNote =
+      group.onboardingState === "active"
+        ? "\n_Confermando i turni futuri verranno ricalcolati automaticamente (lo storico resta invariato)._"
+        : "";
+    return (
+      `⚠️ *Conferma rimozione nucleo dal calendario*\n\n` +
+      `• Nucleo: *${target.label}*${memberNote}${regenNote}\n\n` +
+      `✅ Rispondi *"confermo"* (o */confermo*) per procedere, oppure *"annulla"* (o */annulla*) per annullare.`
+    );
+  }
+
   private async handleCancelPending(group: CondoGroup): Promise<string> {
     const pendingAction = parsePendingAction(group.pendingActionJson);
     if (pendingAction) {
@@ -1310,6 +1611,9 @@ export class BotOrchestrator {
       }
       if (pendingAction.type === "census_update") {
         return "❌ Modifica alla partecipazione annullata. Il calendario e i nuclei non sono stati modificati.";
+      }
+      if (pendingAction.type === "manage_household") {
+        return `❌ Modifica al nucleo *${pendingAction.label}* annullata. Il calendario non è stato modificato.`;
       }
       return "❌ Riavvio del censimento annullato. Configurazione e turni non sono stati modificati.";
     }
@@ -1557,9 +1861,10 @@ export class BotOrchestrator {
       `• _"Fammi vedere il regolamento"_ / _"mostrami il regolamento completo"_\n` +
       `• _"Imposta il comune a Verona (AMIA)"_\n` +
       `• _"Toglimi dal calendario"_ / _"Voglio partecipare ai turni"_\n` +
+      `• _"Aggiungi Famiglia Rossi (Int. 3) al calendario"_ / _"Rimuovi Famiglia Rossi dal calendario"_\n` +
       `• _"Quanti nuclei siamo in rotazione?"_\n\n` +
       `*Comandi rapidi deterministici:*\n` +
-      `/oggi · /prossimi · /calendario · /dove · /regolamento · /comune · /scambio · /fatto · /nuclei · /inizia · /confermo · /annulla`
+      `/oggi · /prossimi · /calendario · /dove · /regolamento · /comune · /scambio · /fatto · /nuclei (aggiungi/rimuovi) · /inizia · /confermo · /annulla`
     );
   }
 
@@ -1607,8 +1912,9 @@ export class BotOrchestrator {
             for (const c of notifyTargets.length > 0 ? notifyTargets : contacts.slice(0, 1)) {
               mentionIds.add(c.externalUserId);
             }
+            const externalTag = contacts.length === 0 ? " _(esterno al gruppo)_" : "";
             const note = s.note ? ` _(${s.note})_` : "";
-            lines.push(`• 🗑️ *${s.binName}* — 🏠 *${s.householdLabel}*${note}`);
+            lines.push(`• 🗑️ *${s.binName}* — 🏠 *${s.householdLabel}*${externalTag}${note}`);
           }
 
           lines.push("\n_Rispondi con `/fatto` (o citami dicendo \"fatto\") quando hai esposto!_");

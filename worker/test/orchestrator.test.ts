@@ -197,6 +197,26 @@ function createMockLLM(): LLMClient {
       if (lower.includes("prossimo turno")) {
         return { ...base, intent: "next_shift" };
       }
+      const addExtMatch = messageText.match(
+        /(?:aggiungi|inserisci)\s+(.+?)\s+al calendario/i
+      );
+      if (addExtMatch && !lower.includes("aggiungimi")) {
+        return {
+          ...base,
+          intent: "add_external_household",
+          targetHouseholdHint: addExtMatch[1]!.trim(),
+        };
+      }
+      const remExtMatch = messageText.match(
+        /(?:rimuovi|togli)\s+(.+?)\s+(?:dal calendario|dai turni)/i
+      );
+      if (remExtMatch && !lower.includes("toglimi")) {
+        return {
+          ...base,
+          intent: "remove_household",
+          targetHouseholdHint: remExtMatch[1]!.trim(),
+        };
+      }
       if (
         lower.includes("rimosso dal calendario") ||
         lower.includes("toglimi dai turni") ||
@@ -1822,5 +1842,158 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     const tick2 = await orchestrator.runScheduledTick(() => adapter, fixedNow);
     expect(tick2.extendedGroups).toBe(0);
     expect(adapter.groupMessages).toHaveLength(1); // no duplicate notice
+  });
+
+  it("supports adding, displaying, reminding, blocking swaps, removing, and re-adding external households with confirmation", async () => {
+    const orchestrator = new BotOrchestrator(repo, createMockLLM(), {
+      defaultTimezone: "Europe/Rome",
+      defaultReminderTime: "09:00",
+      publicBaseUrl: "https://ecoturni.example.com",
+      censusDmsPerTick: 3,
+    });
+    const adapter = new MockAdapter();
+    const fixedNow = new Date("2026-12-28T10:00:00Z"); // Monday 11:00 Rome
+
+    const { group } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100998",
+      name: "EcoTurni Esterni",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    await repo.upsertParticipants(group.id, [
+      { externalUserId: "u-marco", displayName: "Marco" },
+    ]);
+    const marco = await repo.getMemberByExternalUser(group.id, "u-marco");
+    const hhMarco = await repo.createHousehold({
+      groupId: group.id,
+      label: "Marco",
+      participates: true,
+    });
+    await repo.assignMemberToHousehold({
+      memberId: marco!.id,
+      householdId: hhMarco.id,
+      participates: true,
+      isPrimaryContact: true,
+      censusStatus: "confirmed",
+    });
+    await repo.replaceMunicipalSchedule(
+      group.id,
+      [{ weekday: 0, binName: "Plastica", frequency: "weekly" }],
+      []
+    );
+    await repo.replaceFutureShifts(group.id, "2026-12-28", [
+      {
+        groupId: group.id,
+        shiftDate: "2026-12-28",
+        binName: "Plastica",
+        householdId: hhMarco.id,
+        status: "completed",
+        note: null,
+      },
+    ]);
+    await repo.updateGroupOnboarding(group.id, {
+      onboardingState: "active",
+      municipality: "Verona (AMIA)",
+    });
+
+    const send = (id: string, text: string, isMentioningBot = true) =>
+      orchestrator.handleEvent(
+        {
+          type: "message",
+          channel: "telegram",
+          eventId: id,
+          chatId: "-100998",
+          chatName: "EcoTurni Esterni",
+          isGroup: true,
+          senderId: "u-marco",
+          senderName: "Marco",
+          text,
+          isMentioningBot,
+          isReplyToBot: false,
+          timestampIso: fixedNow.toISOString(),
+        },
+        adapter,
+        fixedNow
+      );
+
+    // 1. /nuclei aggiungi stages confirmation; /annulla leaves state untouched
+    await send("ext-add-1", "/nuclei aggiungi Famiglia Rossi (Int. 3)", false);
+    expect((await repo.getGroupById(group.id))?.pendingActionJson).toContain(
+      "manage_household"
+    );
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Conferma aggiunta nucleo esterno");
+    await send("ext-cancel", "/annulla", false);
+    expect(await repo.listHouseholds(group.id)).toHaveLength(1);
+
+    // 2. Re-add and confirm -> creates household with 0 members, preserves today's completed shift, regenerates future shifts
+    await send("ext-add-2", "/nuclei aggiungi Famiglia Rossi (Int. 3)", false);
+    await send("ext-ok", "/confermo", false);
+
+    const householdsAfterAdd = await repo.listHouseholds(group.id);
+    expect(householdsAfterAdd).toHaveLength(2);
+    const hhRossi = householdsAfterAdd.find(
+      (h) => h.label === "Famiglia Rossi (Int. 3)"
+    )!;
+    expect(hhRossi.participates).toBe(true);
+    expect(await repo.getHouseholdContacts(hhRossi.id)).toHaveLength(0);
+
+    const todayCompleted = await repo.getShiftsOnDate(group.id, "2026-12-28");
+    expect(todayCompleted[0]?.status).toBe("completed");
+    expect(todayCompleted[0]?.householdId).toBe(hhMarco.id);
+
+    const futureShifts = await repo.listUpcomingShifts(group.id, "2026-12-29", 10);
+    expect(futureShifts.some((s) => s.householdId === hhRossi.id)).toBe(true);
+
+    // 3. /nuclei marks external household clearly
+    await send("ext-list", "/nuclei", false);
+    expect(adapter.groupMessages.at(-1)?.text).toContain(
+      "Famiglia Rossi (Int. 3)* _(esterno al gruppo)_"
+    );
+
+    // 4. Cron reminder on a day assigned to Famiglia Rossi includes _(esterno al gruppo)_ and zero mentions
+    const rossiShift = futureShifts.find((s) => s.householdId === hhRossi.id)!;
+    const reminderDate = new Date(`${rossiShift.shiftDate}T10:00:00Z`);
+    const tick = await orchestrator.runScheduledTick(() => adapter, reminderDate);
+    expect(tick.remindersSent).toBe(1);
+    const reminderMsg = adapter.groupMessages.at(-1)!;
+    expect(reminderMsg.text).toContain("Famiglia Rossi (Int. 3)* _(esterno al gruppo)_");
+    expect(reminderMsg.mentionUserIds).toEqual([]);
+
+    // 5. Swap targeting external household (and fallback swap when only external exists) is blocked cleanly
+    await send("ext-swap-1", "/scambio Famiglia Rossi", false);
+    expect(adapter.groupMessages.at(-1)?.text).toContain(
+      "è un nucleo esterno non presente nel gruppo"
+    );
+    await send("ext-swap-2", "/scambio", false);
+    expect(adapter.groupMessages.at(-1)?.text).toContain(
+      "sono esterni al gruppo"
+    );
+
+    // 6. Natural-language removal -> confirmation -> deactivates household row (no delete) & regenerates shifts
+    await send("ext-rem-1", "rimuovi Famiglia Rossi dal calendario", true);
+    expect(adapter.groupMessages.at(-1)?.text).toContain(
+      "Conferma rimozione nucleo dal calendario"
+    );
+    await send("ext-rem-ok", "confermo", true);
+
+    const householdsAfterRem = await repo.listHouseholds(group.id);
+    expect(householdsAfterRem).toHaveLength(2);
+    expect(householdsAfterRem.find((h) => h.id === hhRossi.id)?.participates).toBe(
+      false
+    );
+    const shiftsAfterRem = await repo.listUpcomingShifts(group.id, "2026-12-29", 10);
+    expect(shiftsAfterRem.every((s) => s.householdId === hhMarco.id)).toBe(true);
+
+    // 7. Re-adding reactivates the exact existing row without duplicating
+    await send("ext-readd-1", "aggiungi Famiglia Rossi (Int. 3) al calendario", true);
+    expect(adapter.groupMessages.at(-1)?.text).toContain("riattivato");
+    await send("ext-readd-ok", "/confermo", false);
+
+    const householdsAfterReadd = await repo.listHouseholds(group.id);
+    expect(householdsAfterReadd).toHaveLength(2);
+    expect(householdsAfterReadd.find((h) => h.id === hhRossi.id)?.participates).toBe(
+      true
+    );
   });
 });

@@ -42,7 +42,19 @@ export class SwapService {
     const reqWeekStart = getMondayOfWeek(reqNext.shiftDate);
     const hint = (params.targetHouseholdHint ?? "").trim().toLowerCase();
 
-    // Find candidate shift of another household (matching hint if provided, else next distinct household)
+    const allMembers = await this.repo.listMembers(params.group.id);
+    const inGroupHouseholdIds = new Set(
+      allMembers
+        .filter(
+          (m) =>
+            Boolean(m.householdId) &&
+            m.participates !== false &&
+            m.censusStatus !== "exempt"
+        )
+        .map((m) => m.householdId!)
+    );
+
+    // Find candidate shift of another household (matching hint if provided, else next distinct in-group household)
     let targetShift = hint
       ? upcoming.find(
           (s) =>
@@ -52,16 +64,30 @@ export class SwapService {
         )
       : undefined;
 
+    if (targetShift && !inGroupHouseholdIds.has(targetShift.householdId)) {
+      return `ℹ️ *${targetShift.householdLabel}* è un nucleo esterno non presente nel gruppo e non può confermare uno scambio qui in chat.`;
+    }
+
     if (!targetShift) {
       targetShift = upcoming.find(
         (s) =>
           s.householdId !== params.requester.householdId &&
           s.status === "scheduled" &&
+          inGroupHouseholdIds.has(s.householdId) &&
           getMondayOfWeek(s.shiftDate) !== reqWeekStart
       );
     }
 
     if (!targetShift) {
+      const hasExternalCandidate = upcoming.some(
+        (s) =>
+          s.householdId !== params.requester.householdId &&
+          s.status === "scheduled" &&
+          !inGroupHouseholdIds.has(s.householdId)
+      );
+      if (hasExternalCandidate) {
+        return "ℹ️ Gli altri nuclei attivi in calendario sono esterni al gruppo e non possono confermare uno scambio qui in chat.";
+      }
       return "ℹ️ Non ho trovato un altro nucleo con un turno disponibile per lo scambio.";
     }
 

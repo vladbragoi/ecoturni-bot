@@ -97,6 +97,8 @@ const INTENT_JSON_SCHEMA = {
         "census_status",
         "start_census",
         "census_update",
+        "add_external_household",
+        "remove_household",
         "municipal_schedule",
         "confirm_schedule",
         "confirm_action",
@@ -835,7 +837,9 @@ export class FreeLLMRouter implements LLMClient {
       "Sei EcoTurni, assistente condominiale naturale. " +
       "Classifica l'intento del messaggio scegliendo l'azione corretta in JSON. " +
       "Non inventare mai date o turni: per turni usa sempre gli intenti dedicati (today_shift, next_shift, my_next_shift, upcoming_shifts). " +
-      "Se l'utente chiede di essere rimosso, tolto, escluso dal calendario/turni o di aggiungersi/partecipare/cambiare nucleo, usa SEMPRE census_update (anche se onboardingState='active'; NON rifiutare mai queste richieste in chat). " +
+      "Se l'utente chiede di essere rimosso, tolto, escluso dal calendario/turni o di aggiungersi/partecipare/cambiare il PROPRIO nucleo, usa SEMPRE census_update (anche se onboardingState='active'; NON rifiutare mai queste richieste in chat). " +
+      "Se chiede di aggiungere manualmente al calendario un ALTRO condomino o nucleo (anche non presente nel gruppo), usa SEMPRE add_external_household con il nome in targetHouseholdHint. " +
+      "Se chiede di rimuovere/togliere dal calendario un ALTRO nucleo/condomino, usa SEMPRE remove_household con il nome in targetHouseholdHint. " +
       "Usa help SOLO se l'utente chiede esplicitamente cosa sai fare o l'elenco dei comandi. " +
       "Per saluti, ringraziamenti o domande su come funziona EcoTurni, durata del calendario attuale, aggiornamenti automatici, generazione turni o promemoria (es. orario promemoria, comune configurato), " +
       "usa chat e scrivi una conversationalReply precisa, chiara e basata ESCLUSIVAMENTE sui dati in 'Contesto gruppo' e 'Funzionamento reale di EcoTurni': non dire mai 'non ho informazioni' se il dato e nel contesto e non inventare sincronizzazioni automatiche con il Comune.";
@@ -865,6 +869,7 @@ export class FreeLLMRouter implements LLMClient {
           `- Durata e rinnovo automatico: alla configurazione iniziale genera almeno 16 settimane (o 2 settimane per nucleo). Un controllo automatico gira ogni 15 minuti e, quando restano meno di 21 giorni di turni programmati, estende automaticamente il calendario aggiungendo almeno 12 nuove settimane (continuando dal nucleo successivo in rotazione) e invia un avviso nel gruppo con i link aggiornati.`,
           `- Aggiornamenti: scambi turno, aggiunte/rimozioni di partecipanti o riconfigurazioni confermate aggiornano subito il database, la pagina web (cache 1 min) e il feed .ics (cache 5 min; Google/Apple Calendar ricaricano l'abbonamento .ics periodicamente). EcoTurni NON scarica da solo cambi di calendario dal Comune: se il Comune cambia giorni/volantino, basta inviare il nuovo PDF/foto o testo in chat e confermare.`,
           `- Promemoria: controllati ogni 15 minuti; nei giorni con raccolta prevista, a partire dall'orario promemoria configurato (${params.context.reminderTime}, fuso ${params.context.timezone}), EcoTurni invia un promemoria nel gruppo taggando i referenti del nucleo di turno (una volta al giorno).`,
+          `- Condomini esterni al gruppo: possono partecipare alla rotazione aggiungendoli manualmente (in linguaggio naturale o con /nuclei aggiungi <nome> e /nuclei rimuovi <nome>, sempre previa conferma); compaiono nel calendario web/PDF e nel feed .ics, e nei promemoria sono indicati come esterni al gruppo.`,
         ].filter(Boolean)
       : [];
 
@@ -893,7 +898,9 @@ export class FreeLLMRouter implements LLMClient {
       "- update_municipality: chiede di impostare o cambiare il comune del condominio (estrai il nome in municipalityName)",
       "- census_status: chiede chi partecipa, l'elenco dei nuclei o lo stato del censimento",
       "- start_census: chiede di avviare o riprendere il censimento del gruppo",
-      "- census_update: chiede di essere rimosso/tolto/escluso dal calendario o dai turni, non partecipare piu, dichiararsi esentato, partecipare ai turni, aggiungersi al calendario o cambiare nucleo/coinquilini (valido in QUALSIASI stato, anche se onboardingState='active'; NON usare chat per queste richieste)",
+      "- census_update: chiede per SE STESSO di essere rimosso/tolto/escluso dal calendario o dai turni, non partecipare piu, dichiararsi esentato, partecipare ai turni, aggiungersi al calendario o cambiare il proprio nucleo/coinquilini (valido in QUALSIASI stato, anche se onboardingState='active'; NON usare chat per queste richieste)",
+      "- add_external_household: chiede di aggiungere manualmente al calendario/rotazione un ALTRO condomino o nucleo familiare (anche non presente nel gruppo, es. 'aggiungi Famiglia Rossi al calendario', 'inserisci il Sig. Bianchi (Int. 3) nei turni'); estrai il nome/etichetta esatta in targetHouseholdHint",
+      "- remove_household: chiede di rimuovere/togliere dal calendario o dai turni un ALTRO nucleo/condomino (es. 'rimuovi Famiglia Rossi dal calendario', 'togli Sig. Bianchi dai turni'); estrai il nome/etichetta in targetHouseholdHint",
       "- municipal_schedule: invia o aggiorna giorni/bidoni/volantino del calendario comunale",
       "- confirm_schedule: alias di confirm_action per confermare il calendario comunale proposto",
       "- help: SOLO se chiede esplicitamente cosa sa fare il bot o la lista comandi",
