@@ -401,14 +401,29 @@ export function parseTelegramUpdate(
     mentionTag && text.toLowerCase().includes(mentionTag)
   );
   const isReplyToBot = Boolean(msg.reply_to_message?.from?.is_bot);
+  const rawReplyText = (
+    msg.reply_to_message?.text ??
+    msg.reply_to_message?.caption ??
+    ""
+  ).trim();
 
   let cleanText = text;
   if (isMentioningBot && botUsername) {
     const escaped = botUsername.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const startsWithMention = new RegExp(`^\\s*@${escaped}\\b`, "i").test(text);
     cleanText = text
       .replace(new RegExp(`@${escaped}\\b`, "gi"), "")
       .replace(/[ \t]{2,}/g, " ")
       .trim();
+    if (startsWithMention) {
+      cleanText = cleanText.replace(/^[,;:\-]+\s*/, "").trim();
+    }
+  }
+
+  let replyToText: string | undefined = rawReplyText || undefined;
+  if (!cleanText && rawReplyText && !isReplyToBot) {
+    cleanText = rawReplyText;
+    replyToText = undefined;
   }
 
   return {
@@ -424,6 +439,7 @@ export function parseTelegramUpdate(
     text: cleanText,
     isMentioningBot,
     isReplyToBot,
+    replyToText,
     timestampIso: new Date(msg.date * 1000).toISOString(),
   };
 }

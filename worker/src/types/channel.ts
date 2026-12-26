@@ -33,6 +33,7 @@ export interface IncomingMessageEvent {
   text: string;
   isMentioningBot: boolean;
   isReplyToBot: boolean;
+  replyToText?: string;
   mentionedUserIds?: string[];
   media?: MediaAttachment;
   timestampIso: string;

@@ -374,6 +374,81 @@ describe("Cloudflare Worker HTTP Routes", () => {
       ].join("\n")
     );
   });
+
+  it("promotes quoted human message text when replying with bare @botUsername", () => {
+    const event = parseTelegramUpdate(
+      {
+        update_id: 909,
+        message: {
+          message_id: 62,
+          date: 1766670700,
+          text: "@ecoturni_bot",
+          chat: { id: -100123456, type: "supergroup", title: "EcoTurni" },
+          from: { id: 42, first_name: "Mario" },
+          reply_to_message: {
+            from: { is_bot: false },
+            text: "A chi tocca il prossimo turno?",
+          },
+        },
+      },
+      "ecoturni_bot"
+    );
+    expect(event?.type).toBe("message");
+    if (event?.type === "message") {
+      expect(event.isMentioningBot).toBe(true);
+      expect(event.text).toBe("A chi tocca il prossimo turno?");
+      expect(event.replyToText).toBeUndefined();
+    }
+  });
+
+  it("preserves replyToText when replying to a human or bot message with additional text, and trims leading punctuation", () => {
+    const withQuestion = parseTelegramUpdate(
+      {
+        update_id: 910,
+        message: {
+          message_id: 63,
+          date: 1766670710,
+          text: "@ecoturni_bot, dove lo butto?",
+          chat: { id: -100123456, type: "supergroup", title: "EcoTurni" },
+          from: { id: 42, first_name: "Mario" },
+          reply_to_message: {
+            from: { is_bot: false },
+            text: "Cartone pizza sporco",
+          },
+        },
+      },
+      "ecoturni_bot"
+    );
+    expect(withQuestion?.type).toBe("message");
+    if (withQuestion?.type === "message") {
+      expect(withQuestion.text).toBe("dove lo butto?");
+      expect(withQuestion.replyToText).toBe("Cartone pizza sporco");
+    }
+
+    const replyToBotBare = parseTelegramUpdate(
+      {
+        update_id: 911,
+        message: {
+          message_id: 64,
+          date: 1766670720,
+          text: "@ecoturni_bot",
+          chat: { id: -100123456, type: "supergroup", title: "EcoTurni" },
+          from: { id: 42, first_name: "Mario" },
+          reply_to_message: {
+            from: { is_bot: true },
+            text: "Ecco il riepilogo turni",
+          },
+        },
+      },
+      "ecoturni_bot"
+    );
+    expect(replyToBotBare?.type).toBe("message");
+    if (replyToBotBare?.type === "message") {
+      expect(replyToBotBare.isReplyToBot).toBe(true);
+      expect(replyToBotBare.text).toBe("");
+      expect(replyToBotBare.replyToText).toBe("Ecco il riepilogo turni");
+    }
+  });
 });
 
 function makeGroup(overrides: Partial<CondoGroup> = {}): CondoGroup {

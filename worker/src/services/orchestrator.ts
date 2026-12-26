@@ -4,13 +4,16 @@
  */
 
 import {
+  ITALIAN_WEEKDAYS,
   formatItalianDate,
   generateDeterministicShifts,
+  getIsoWeekday,
   getLocalDateTime,
   getNextMonday,
+  parseIsoDate,
 } from "../calendar/engine.js";
 import type { CondoRepository } from "../db/repository.js";
-import type { LLMClient } from "../llm/router.js";
+import type { LLMClient, UserIntentContext } from "../llm/router.js";
 import type {
   ChannelAdapter,
   ChannelWebhookEvent,
@@ -29,37 +32,54 @@ export interface OrchestratorConfig {
   censusDmsPerTick: number;
 }
 
-const SCHEDULE_WEEKDAY_RE =
-  /\b(luned[iì]|marted[iì]|mercoled[iì]|gioved[iì]|venerd[iì]|sabat[oi]|domenic[ae])\b/i;
-const SCHEDULE_BIN_RE =
-  /\b(umido|organico|plastica|carta|cartone|vetro|metalli|lattine|indifferenziat[ao]|secco|residuo|multimateriale|bidon[ei]|raccolta|calendario)\b/i;
 const WASTE_QUESTION_RE =
   /\b(dove\s+(si\s+|posso\s+|lo\s+|la\s+|li\s+|le\s+)?(butt|gett|mett)|dove\s+va\b|che\s+bidone|quale\s+bidone|come\s+(si\s+)?(smalt|differenzi)|cos['’]?è\b)/i;
 const REGULATION_KEYWORD_RE =
   /\b(regolamento|dizionario|guida\s+(alla\s+)?differenziata|dove\s+lo\s+butto|regole\s+(di\s+)?conferimento)\b/i;
-const REGULATION_FULL_REQUEST_RE =
-  /\b(tutto\s+il|complet[oa]|integrale|estes[oa]|per\s+intero|leggi\s+tutto)\b.*\b(regolamento|regole|differenziata|dizionario)\b|\b(regolamento|regole|differenziata|dizionario)\b.*\b(tutto|complet[oa]|integrale|estes[oa]|per\s+intero)\b/i;
-const REGULATION_SUMMARY_REQUEST_RE =
-  /\b(riassum\w*|sintes[ii]|sintetic\w*|breve|in\s+breve|schema|leggi|mostra|elenca|scrivi|dammi|ved(?:ere|iamo)|qual\s*[eè])\b.*\b(regolamento|regole\s+(?:dei\s+|di\s+)?(?:rifiuti|conferimento|differenziata)|dizionario)\b|\b(regolamento|regole\s+(?:dei\s+|di\s+)?(?:rifiuti|conferimento|differenziata)|dizionario)\b.*\b(riassum\w*|sintes[ii]|sintetic\w*|breve|in\s+breve|schema)\b|^(?:il\s+)?regolamento\s*\??$/i;
 
-function shouldExtractScheduleDirectly(
-  group: CondoGroup,
-  event: IncomingMessageEvent,
-  trimmed: string
-): boolean {
-  if (event.media?.kind === "document") {
-    return !REGULATION_KEYWORD_RE.test(trimmed);
+function formatItalianDateWithWeekday(isoDate: string): string {
+  const wd = ITALIAN_WEEKDAYS[getIsoWeekday(parseIsoDate(isoDate))] ?? "";
+  return `${wd} ${formatItalianDate(isoDate)}`.trim();
+}
+
+function normalizeBinToken(value: string): string {
+  return value
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+}
+
+function matchesBinFilter(binName: string, filter: string): boolean {
+  const hay = normalizeBinToken(binName);
+  const needle = normalizeBinToken(filter);
+  if (!needle) return true;
+  if (hay.includes(needle) || needle.includes(hay)) return true;
+
+  const synonymGroups = [
+    ["umido", "organico", "biodegrad"],
+    ["secco", "indifferenziat", "residuo", "rsu"],
+    ["plastica", "multi", "metall", "lattin", "imballagg"],
+    ["carta", "cartone", "tetrapak", "brick"],
+    ["vetro", "campana"],
+    ["verde", "sfalci", "potatur", "giardin"],
+  ];
+
+  for (const group of synonymGroups) {
+    if (group.some((k) => needle.includes(k)) && group.some((k) => hay.includes(k))) {
+      return true;
+    }
   }
-  if (group.onboardingState !== "awaiting_schedule") return false;
-  if (event.media?.kind === "image") {
-    return !WASTE_QUESTION_RE.test(trimmed) && !REGULATION_KEYWORD_RE.test(trimmed);
+  return false;
+}
+
+function combineWithReplyContext(text: string, replyToText?: string): string {
+  const trimmed = text.trim();
+  const reply = replyToText?.trim() ?? "";
+  if (reply && trimmed) {
+    return `${trimmed}\n(Riferito a: "${reply}")`;
   }
-  return (
-    !WASTE_QUESTION_RE.test(trimmed) &&
-    !REGULATION_KEYWORD_RE.test(trimmed) &&
-    SCHEDULE_WEEKDAY_RE.test(trimmed) &&
-    SCHEDULE_BIN_RE.test(trimmed)
-  );
+  return trimmed || reply;
 }
 
 export class BotOrchestrator {
@@ -119,7 +139,7 @@ export class BotOrchestrator {
   }
 
   /**
-   * Private 1-on-1 DM handler (census replies, swap confirmations, personal queries).
+   * Private 1-on-1 DM handler (slash commands, census replies, natural language queries).
    */
   private async handleDirectMessage(
     event: IncomingMessageEvent,
@@ -140,12 +160,17 @@ export class BotOrchestrator {
     // Prioritize membership awaiting census confirmation
     const target = memberships[0]!;
     const { member, group } = target;
+    const trimmedDm = event.text.trim();
 
-    if (
-      member.censusStatus === "pending" ||
-      member.censusStatus === "dm_sent" ||
-      group.onboardingState === "census_in_progress"
-    ) {
+    if (trimmedDm.startsWith("/")) {
+      const slashReply = await this.tryExecuteSlashCommand(group, event, adapter, now, true);
+      if (slashReply) {
+        await adapter.sendDirectMessage(event.senderId, slashReply);
+      }
+      return;
+    }
+
+    if (member.censusStatus === "pending" || member.censusStatus === "dm_sent") {
       const { replyText, censusCompleted } = await this.census.handleCensusReply({
         group,
         member,
@@ -168,65 +193,7 @@ export class BotOrchestrator {
       return;
     }
 
-    // Handle schedule confirmation or municipal calendar upload sent directly in DM
-    const trimmedDm = event.text.trim();
-    if (
-      group.onboardingState === "awaiting_schedule_confirm" &&
-      /^(?:\/confermo|confermo|si confermo|ok confermo)$/i.test(trimmedDm)
-    ) {
-      const confirmReply = await this.onboarding.confirmAndGenerateCalendar({
-        group,
-        publicBaseUrl: this.cfg.publicBaseUrl,
-        now,
-      });
-      await adapter.sendDirectMessage(event.senderId, confirmReply);
-      await adapter.sendMessage({
-        chatId: group.externalChatId,
-        text: confirmReply,
-      });
-      return;
-    }
-    const dmFirstWs = trimmedDm.search(/\s/);
-    const dmCmdToken = dmFirstWs === -1 ? trimmedDm : trimmedDm.slice(0, dmFirstWs);
-    const dmCmd = dmCmdToken.toLowerCase().split("@")[0] ?? "";
-    const dmRest = dmFirstWs === -1 ? "" : trimmedDm.slice(dmFirstWs).trim();
-    if (dmCmd === "/comune") {
-      await adapter.sendDirectMessage(
-        event.senderId,
-        await this.handleUpdateMunicipality(group, dmRest)
-      );
-      return;
-    }
-    if (dmCmd === "/regolamento") {
-      await adapter.sendDirectMessage(
-        event.senderId,
-        await this.handleUpdateWasteRegulation(group, dmRest, event.media)
-      );
-      return;
-    }
-    if (
-      (event.media?.kind === "document" || event.media?.kind === "image") &&
-      REGULATION_KEYWORD_RE.test(trimmedDm)
-    ) {
-      await adapter.sendDirectMessage(
-        event.senderId,
-        await this.handleUpdateWasteRegulation(group, trimmedDm, event.media)
-      );
-      return;
-    }
-    if (shouldExtractScheduleDirectly(group, event, trimmedDm)) {
-      const preview = await this.onboarding.extractAndStageMunicipalSchedule({
-        group,
-        text: trimmedDm,
-        media: event.media,
-        now,
-      });
-      await adapter.sendDirectMessage(event.senderId, preview);
-      return;
-    }
-
-    // Active member messaging in DM: handle swaps, personal shifts, or waste queries
-    const reply = await this.dispatchActiveIntent(group, event, now);
+    const reply = await this.dispatchNaturalLanguage(group, event, adapter, now, true);
     if (reply) {
       await adapter.sendDirectMessage(event.senderId, reply);
     }
@@ -280,7 +247,10 @@ export class BotOrchestrator {
       },
     ]);
 
-    const reply = await this.routeGroupCommandOrAi(group, event, adapter, now);
+    const reply = isCommand
+      ? await this.tryExecuteSlashCommand(group, event, adapter, now, false)
+      : await this.dispatchNaturalLanguage(group, event, adapter, now, false);
+
     if (reply) {
       await adapter.sendMessage({
         chatId: group.externalChatId,
@@ -290,11 +260,16 @@ export class BotOrchestrator {
     }
   }
 
-  private async routeGroupCommandOrAi(
+  /**
+   * Strictly deterministic dispatcher for explicit `/` slash commands only.
+   * Never invokes `parseUserIntent`.
+   */
+  private async tryExecuteSlashCommand(
     group: CondoGroup,
     event: IncomingMessageEvent,
     adapter: ChannelAdapter,
-    now: Date
+    now: Date,
+    isDm: boolean
   ): Promise<string | null> {
     const trimmed = event.text.trim();
     const firstWs = trimmed.search(/\s/);
@@ -302,7 +277,6 @@ export class BotOrchestrator {
     const cmd = cmdToken.toLowerCase().split("@")[0] ?? "";
     const restText = firstWs === -1 ? "" : trimmed.slice(firstWs).trim();
 
-    // --- EXPLICIT DETERMINISTIC COMMANDS ---
     if (cmd === "/inizia" || cmd === "/start") {
       await this.census.startGroupCensus({ group, adapter });
       return null;
@@ -312,12 +286,19 @@ export class BotOrchestrator {
       return this.formatCensusStatus(group);
     }
 
-    if (cmd === "/confermo" || /^(confermo|si confermo|ok confermo)$/i.test(trimmed)) {
-      return this.onboarding.confirmAndGenerateCalendar({
+    if (cmd === "/confermo") {
+      const confirmReply = await this.onboarding.confirmAndGenerateCalendar({
         group,
         publicBaseUrl: this.cfg.publicBaseUrl,
         now,
       });
+      if (isDm && group.onboardingState === "awaiting_schedule_confirm") {
+        await adapter.sendMessage({
+          chatId: group.externalChatId,
+          text: confirmReply,
+        });
+      }
+      return confirmReply;
     }
 
     if (cmd === "/oggi") {
@@ -336,8 +317,9 @@ export class BotOrchestrator {
       if (!this.llm.isConfigured) {
         return "⚠️ Funzione AI `/dove` non attiva: configura `GEMINI_API_KEY` o `OPENROUTER_API_KEY`.";
       }
+      const queryText = combineWithReplyContext(restText, event.replyToText);
       return this.llm.classifyWasteItem({
-        queryText: restText,
+        queryText,
         municipality: group.municipality,
         wasteRulesText: group.wasteRulesText,
         media: event.media,
@@ -371,120 +353,182 @@ export class BotOrchestrator {
       return this.formatHelpText(group);
     }
 
-    // --- CONTEXTUAL ONBOARDING & AI NATURAL LANGUAGE ---
-    if (shouldExtractScheduleDirectly(group, event, trimmed)) {
+    return "❓ Comando non riconosciuto. Scrivimi pure in linguaggio naturale oppure usa */aiuto* per i comandi rapidi.";
+  }
+
+  /**
+   * Unified natural-language dispatcher for all non-slash messages (group or DM).
+   * Routes every action through the LLM intent classifier grounded in real D1 context,
+   * keeping direct multimodal fast-paths for PDFs and waste photos.
+   */
+  private async dispatchNaturalLanguage(
+    group: CondoGroup,
+    event: IncomingMessageEvent,
+    adapter: ChannelAdapter,
+    now: Date,
+    isDm: boolean
+  ): Promise<string | null> {
+    const trimmed = event.text.trim();
+    const combinedText = combineWithReplyContext(trimmed, event.replyToText);
+
+    // Bare mention with no text, no quoted text, and no attachment
+    if (!trimmed && !event.replyToText && !event.media) {
+      return "👋 Dimmi pure! Chiedimi a parole tue a chi tocca il prossimo turno, come scambiare un turno, dove buttare un rifiuto o il regolamento del Comune. Se preferisci i comandi rapidi scrivi */aiuto*.";
+    }
+
+    // Direct multimodal fast-paths (avoid wasting a separate text intent classification call)
+    if (event.media?.kind === "document") {
+      if (REGULATION_KEYWORD_RE.test(combinedText)) {
+        return this.handleUpdateWasteRegulation(group, combinedText, event.media);
+      }
       return this.onboarding.extractAndStageMunicipalSchedule({
         group,
-        text: trimmed,
+        text: combinedText,
         media: event.media,
         now,
       });
     }
 
-    if (
-      (event.media?.kind === "document" || event.media?.kind === "image") &&
-      REGULATION_KEYWORD_RE.test(trimmed)
-    ) {
-      return this.handleUpdateWasteRegulation(group, trimmed, event.media);
-    }
-
-    if (group.onboardingState === "census_in_progress") {
-      // Check if someone is already uploading the municipal calendar during census
+    if (event.media?.kind === "image") {
       if (
-        event.media?.kind === "image" &&
-        /calendario|raccolta|comune|volantino|bidon/i.test(trimmed)
+        WASTE_QUESTION_RE.test(trimmed) ||
+        (!trimmed && group.onboardingState !== "awaiting_schedule")
+      ) {
+        if (!this.llm.isConfigured) {
+          return "⚠️ Funzione AI per le foto non attiva: configura `GEMINI_API_KEY` o `OPENROUTER_API_KEY`.";
+        }
+        return this.llm.classifyWasteItem({
+          queryText: combinedText,
+          municipality: group.municipality,
+          wasteRulesText: group.wasteRulesText,
+          media: event.media,
+        });
+      }
+      if (
+        group.onboardingState === "awaiting_schedule" &&
+        !REGULATION_KEYWORD_RE.test(trimmed)
       ) {
         return this.onboarding.extractAndStageMunicipalSchedule({
           group,
-          text: trimmed,
+          text: combinedText,
           media: event.media,
           now,
         });
       }
+      if (REGULATION_KEYWORD_RE.test(trimmed)) {
+        return this.handleUpdateWasteRegulation(group, combinedText, event.media);
+      }
+    }
 
-      const member = await this.repo.getMemberByExternalUser(group.id, event.senderId);
-      if (member) {
-        const { replyText } = await this.census.handleCensusReply({
+    const member = await this.repo.getMemberByExternalUser(group.id, event.senderId);
+
+    if (!this.llm.isConfigured) {
+      if (member?.householdId) {
+        const pendingSwap = await this.repo.findPendingSwapForTarget(
+          group.id,
+          member.householdId
+        );
+        if (pendingSwap) {
+          if (/^(accetto|ok accetto|va bene|si|sì|confermo scambio)$/i.test(trimmed)) {
+            return this.swaps.resolveSwap({ group, responder: member, accept: true });
+          }
+          if (/^(rifiuto|no|non posso|rifiuto scambio)$/i.test(trimmed)) {
+            return this.swaps.resolveSwap({ group, responder: member, accept: false });
+          }
+        }
+      }
+      if (
+        group.onboardingState === "awaiting_schedule_confirm" &&
+        /^(confermo|si confermo|ok confermo)$/i.test(trimmed)
+      ) {
+        const confirmReply = await this.onboarding.confirmAndGenerateCalendar({
+          group,
+          publicBaseUrl: this.cfg.publicBaseUrl,
+          now,
+        });
+        if (isDm) {
+          await adapter.sendMessage({
+            chatId: group.externalChatId,
+            text: confirmReply,
+          });
+        }
+        return confirmReply;
+      }
+      if (group.onboardingState === "census_in_progress" && member) {
+        const { replyText, censusCompleted } = await this.census.handleCensusReply({
           group,
           member,
           text: trimmed,
           mentionedUserIds: event.mentionedUserIds,
           media: event.media,
         });
+        if (isDm && censusCompleted) {
+          const summary = await this.census.getCensusSummary(group.id);
+          await adapter.sendMessage({
+            chatId: group.externalChatId,
+            text:
+              `🎉 *Censimento completato per ${group.name}!*\n` +
+              `🏠 Nuclei attivi (${summary.activeHouseholds.length}): ${summary.activeHouseholds.map((h) => h.label).join(", ")}\n\n` +
+              `📅 Ora invia qui la *foto o il PDF del calendario comunale* (o scrivi giorni e bidoni) citandomi!`,
+          });
+        }
         return replyText;
       }
-    }
-
-    return this.dispatchActiveIntent(group, event, now);
-  }
-
-  private async dispatchActiveIntent(
-    group: CondoGroup,
-    event: IncomingMessageEvent,
-    now: Date
-  ): Promise<string> {
-    const trimmed = event.text.trim();
-    const member = await this.repo.getMemberByExternalUser(group.id, event.senderId);
-
-    // Deterministic fast-paths for swap acceptance/rejection
-    if (member?.householdId) {
-      const pendingSwap = await this.repo.findPendingSwapForTarget(
-        group.id,
-        member.householdId
-      );
-      if (pendingSwap) {
-        if (/^(accetto|ok accetto|va bene|si|sì|confermo scambio)$/i.test(trimmed)) {
-          return this.swaps.resolveSwap({ group, responder: member, accept: true });
-        }
-        if (/^(rifiuto|no|non posso|rifiuto scambio)$/i.test(trimmed)) {
-          return this.swaps.resolveSwap({ group, responder: member, accept: false });
-        }
-      }
-    }
-
-    if (!event.media) {
-      if (REGULATION_FULL_REQUEST_RE.test(trimmed)) {
-        return this.formatFullWasteRegulation(group);
-      }
-      if (REGULATION_SUMMARY_REQUEST_RE.test(trimmed)) {
-        return this.handleSummarizeWasteRegulation(group);
-      }
-    }
-
-    if (!this.llm.isConfigured) {
       return this.formatHelpText(group);
     }
 
-    const isDirectImageWasteQuery =
-      event.media?.kind === "image" &&
-      (!trimmed || /^(?:e\s+)?(?:quest[oaie]|dove)\s*\??$/i.test(trimmed));
-    if (WASTE_QUESTION_RE.test(trimmed) || isDirectImageWasteQuery) {
-      return this.llm.classifyWasteItem({
-        queryText: trimmed,
-        municipality: group.municipality,
-        wasteRulesText: group.wasteRulesText,
-        media: event.media,
-      });
-    }
+    // Build compact real D1 context for accurate intent classification and grounded chat replies
+    const { isoDate: todayIso } = getLocalDateTime(now, group.timezone);
+    const [households, upcomingShifts, hasPendingSwap] = await Promise.all([
+      this.repo.listHouseholds(group.id),
+      this.repo.listUpcomingShifts(group.id, todayIso, 8),
+      member?.householdId
+        ? this.repo
+            .findPendingSwapForTarget(group.id, member.householdId)
+            .then(Boolean)
+        : Promise.resolve(false),
+    ]);
 
-    const hasPendingSwap = member?.householdId
-      ? Boolean(await this.repo.findPendingSwapForTarget(group.id, member.householdId))
-      : false;
+    const activeHouseholds = households.filter((h) => h.participates);
+    const senderHousehold = member?.householdId
+      ? (households.find((h) => h.id === member.householdId) ?? null)
+      : null;
+
+    const context: UserIntentContext = {
+      todayLabel: formatItalianDateWithWeekday(todayIso),
+      todayIso,
+      groupName: group.name,
+      municipality: group.municipality,
+      reminderTime: group.reminderTime,
+      timezone: group.timezone,
+      onboardingState: group.onboardingState,
+      senderName: event.senderName,
+      senderHouseholdLabel: senderHousehold?.label ?? null,
+      activeHouseholds: activeHouseholds.map((h) => h.label),
+      upcomingShiftsSummary: upcomingShifts.map(
+        (s) => `${formatItalianDateWithWeekday(s.shiftDate)}: ${s.binName} (${s.householdLabel})`
+      ),
+      hasWasteRules: Boolean(group.wasteRulesText),
+    };
 
     const intent = await this.llm.parseUserIntent({
       messageText: trimmed,
+      replyToText: event.replyToText,
       hasMedia: Boolean(event.media),
       mediaKind: event.media?.kind,
       hasPendingSwapForUser: hasPendingSwap,
+      context,
     });
 
     switch (intent.intent) {
       case "today_shift":
         return this.formatTodayShifts(group, now);
+      case "next_shift":
+        return this.formatNextShift(group, now, intent.binFilter, intent.targetDateIso);
       case "my_next_shift":
         return this.formatPersonalNextShift(group, event.senderId, now);
       case "upcoming_shifts":
-        return this.formatUpcomingShifts(group, now);
+        return this.formatUpcomingShifts(group, now, intent.binFilter);
       case "show_calendar_link":
         return this.formatCalendarLinks(group);
       case "mark_done":
@@ -503,37 +547,85 @@ export class BotOrchestrator {
       case "reject_swap":
         if (!member) return "ℹ️ Nessuno scambio in attesa.";
         return this.swaps.resolveSwap({ group, responder: member, accept: false });
-      case "waste_question":
+      case "waste_question": {
+        const queryText = combineWithReplyContext(
+          intent.wasteItemQuery ?? trimmed,
+          event.replyToText
+        );
         return this.llm.classifyWasteItem({
-          queryText: intent.wasteItemQuery ?? trimmed,
+          queryText,
           municipality: group.municipality,
           wasteRulesText: group.wasteRulesText,
           media: event.media,
         });
+      }
+      case "regulation_summary":
+        return this.handleSummarizeWasteRegulation(group);
+      case "regulation_full":
+        return this.formatFullWasteRegulation(group);
+      case "update_regulation":
+        return this.handleUpdateWasteRegulation(
+          group,
+          intent.regulationText ?? combinedText,
+          event.media
+        );
+      case "update_municipality":
+        return this.handleUpdateMunicipality(group, intent.municipalityName ?? "");
+      case "census_status":
+        return this.formatCensusStatus(group);
+      case "start_census":
+        await this.census.startGroupCensus({ group, adapter });
+        return null;
+      case "census_update": {
+        if (!member) return "⚠️ Non trovato nel censimento.";
+        const { replyText, censusCompleted } = await this.census.handleCensusReply({
+          group,
+          member,
+          text: trimmed,
+          mentionedUserIds: event.mentionedUserIds,
+          media: event.media,
+        });
+        if (isDm && censusCompleted) {
+          const summary = await this.census.getCensusSummary(group.id);
+          await adapter.sendMessage({
+            chatId: group.externalChatId,
+            text:
+              `🎉 *Censimento completato per ${group.name}!*\n` +
+              `🏠 Nuclei attivi (${summary.activeHouseholds.length}): ${summary.activeHouseholds.map((h) => h.label).join(", ")}\n\n` +
+              `📅 Ora invia qui la *foto o il PDF del calendario comunale* (o scrivi giorni e bidoni) citandomi!`,
+          });
+        }
+        return replyText;
+      }
       case "municipal_schedule":
         return this.onboarding.extractAndStageMunicipalSchedule({
           group,
-          text: trimmed,
+          text: combinedText,
           media: event.media,
           now,
         });
-      case "census_update":
-        if (!member) return "⚠️ Non trovato nel censimento.";
-        return (
-          await this.census.handleCensusReply({
-            group,
-            member,
-            text: trimmed,
-            mentionedUserIds: event.mentionedUserIds,
-            media: event.media,
-          })
-        ).replyText;
+      case "confirm_schedule": {
+        const confirmReply = await this.onboarding.confirmAndGenerateCalendar({
+          group,
+          publicBaseUrl: this.cfg.publicBaseUrl,
+          now,
+        });
+        if (isDm && group.onboardingState === "awaiting_schedule_confirm") {
+          await adapter.sendMessage({
+            chatId: group.externalChatId,
+            text: confirmReply,
+          });
+        }
+        return confirmReply;
+      }
       case "help":
         return this.formatHelpText(group);
+      case "chat":
+      case "unknown":
       default:
         return (
-          intent.conversationalReply ??
-          "👋 Ciao! Citami per chiedere i turni, scambiare una settimana, o mandami una foto per sapere dove buttare un rifiuto. Scrivi */aiuto* per tutti i comandi."
+          intent.conversationalReply?.trim() ||
+          "👋 Dimmi pure! Chiedimi a parole tue a chi tocca il prossimo turno, uno scambio o dove buttare un rifiuto."
         );
     }
   }
@@ -544,10 +636,19 @@ export class BotOrchestrator {
     const { isoDate } = getLocalDateTime(now, group.timezone);
     const shifts = await this.repo.getShiftsOnDate(group.id, isoDate);
     if (shifts.length === 0) {
-      return `ℹ️ Nessuna esposizione prevista per oggi (${formatItalianDate(isoDate)}).`;
+      const upcoming = await this.repo.listUpcomingShifts(group.id, isoDate, 10);
+      const next = upcoming.find((s) => s.shiftDate > isoDate && s.status !== "skipped");
+      if (!next) {
+        return `ℹ️ Nessuna esposizione prevista per oggi (${formatItalianDateWithWeekday(isoDate)}).`;
+      }
+      return (
+        `ℹ️ Nessuna esposizione prevista per oggi (${formatItalianDateWithWeekday(isoDate)}).\n\n` +
+        `📅 *Prossimo turno:* ${formatItalianDateWithWeekday(next.shiftDate)} — *${next.binName}* (🏠 ${next.householdLabel})` +
+        (next.note ? ` _(${next.note})_` : "")
+      );
     }
 
-    const lines = [`📅 *Turni di oggi (${formatItalianDate(isoDate)}):*`];
+    const lines = [`📅 *Turni di oggi (${formatItalianDateWithWeekday(isoDate)}):*`];
     for (const s of shifts) {
       const badge =
         s.status === "completed" ? "✅ " : s.status === "skipped" ? "🚫 " : "🗑️ ";
@@ -555,6 +656,60 @@ export class BotOrchestrator {
       lines.push(`• ${badge}*${s.binName}* — 🏠 ${s.householdLabel}${note}`);
     }
     return lines.join("\n");
+  }
+
+  private async formatNextShift(
+    group: CondoGroup,
+    now: Date,
+    binFilter?: string | null,
+    targetDateIso?: string | null
+  ): Promise<string> {
+    const { isoDate: todayIso } = getLocalDateTime(now, group.timezone);
+
+    if (targetDateIso) {
+      const onDate = await this.repo.getShiftsOnDate(group.id, targetDateIso);
+      const filtered = binFilter
+        ? onDate.filter((s) => matchesBinFilter(s.binName, binFilter))
+        : onDate;
+      if (filtered.length === 0) {
+        return binFilter
+          ? `ℹ️ Nessuna raccolta di *${binFilter}* prevista per ${formatItalianDateWithWeekday(targetDateIso)}.`
+          : `ℹ️ Nessuna esposizione prevista per ${formatItalianDateWithWeekday(targetDateIso)}.`;
+      }
+      const lines = [`📅 *Turni di ${formatItalianDateWithWeekday(targetDateIso)}:*`];
+      for (const s of filtered) {
+        const badge =
+          s.status === "completed" ? "✅ " : s.status === "skipped" ? "🚫 " : "🗑️ ";
+        const note = s.note ? ` _(${s.note})_` : "";
+        lines.push(`• ${badge}*${s.binName}* — 🏠 ${s.householdLabel}${note}`);
+      }
+      return lines.join("\n");
+    }
+
+    const upcoming = await this.repo.listUpcomingShifts(group.id, todayIso, 60);
+    if (upcoming.length === 0) {
+      return "ℹ️ Calendario non ancora generato. Invia la foto/PDF del calendario comunale citandomi!";
+    }
+
+    const candidates = upcoming.filter((s) => s.status !== "skipped");
+    const matching = binFilter
+      ? candidates.filter((s) => matchesBinFilter(s.binName, binFilter))
+      : candidates;
+
+    const next = matching.find((s) => s.status === "scheduled") ?? matching[0];
+    if (!next) {
+      return binFilter
+        ? `ℹ️ Non ho trovato prossimi turni per *${binFilter}* nel calendario attuale.`
+        : "ℹ️ Non ci sono prossimi turni programmati.";
+    }
+
+    return (
+      `📅 *Prossimo turno${binFilter ? ` (${next.binName})` : ""}:*\n` +
+      `• Data: *${formatItalianDateWithWeekday(next.shiftDate)}*\n` +
+      `• Bidone: *${next.binName}*\n` +
+      `• Nucleo: 🏠 *${next.householdLabel}*` +
+      (next.note ? `\n• Nota: _${next.note}_` : "")
+    );
   }
 
   private async formatPersonalNextShift(
@@ -577,23 +732,42 @@ export class BotOrchestrator {
     }
     return (
       `📅 *Prossimo turno per ${next.householdLabel}:*\n` +
-      `• Data: *${formatItalianDate(next.shiftDate)}*\n` +
+      `• Data: *${formatItalianDateWithWeekday(next.shiftDate)}*\n` +
       `• Bidone: *${next.binName}*` +
       (next.note ? `\n• Nota: _${next.note}_` : "")
     );
   }
 
-  private async formatUpcomingShifts(group: CondoGroup, now: Date): Promise<string> {
+  private async formatUpcomingShifts(
+    group: CondoGroup,
+    now: Date,
+    binFilter?: string | null
+  ): Promise<string> {
     const { isoDate } = getLocalDateTime(now, group.timezone);
-    const shifts = await this.repo.listUpcomingShifts(group.id, isoDate, 10);
-    if (shifts.length === 0) {
+    const allUpcoming = await this.repo.listUpcomingShifts(
+      group.id,
+      isoDate,
+      binFilter ? 40 : 10
+    );
+    const shifts = binFilter
+      ? allUpcoming.filter((s) => matchesBinFilter(s.binName, binFilter)).slice(0, 10)
+      : allUpcoming;
+
+    if (allUpcoming.length === 0) {
       return "ℹ️ Calendario non ancora generato. Invia la foto/PDF del calendario comunale citandomi!";
     }
-    const lines = ["📆 *Prossimi turni:*"];
+    if (shifts.length === 0) {
+      return `ℹ️ Non ho trovato prossimi turni per *${binFilter}*.`;
+    }
+
+    const lines = [
+      binFilter ? `📆 *Prossimi turni (${binFilter}):*` : "📆 *Prossimi turni:*",
+    ];
     for (const s of shifts) {
       const icon = s.status === "completed" ? "✅" : s.status === "skipped" ? "🚫" : "•";
+      const wdShort = (ITALIAN_WEEKDAYS[getIsoWeekday(parseIsoDate(s.shiftDate))] ?? "").slice(0, 3);
       lines.push(
-        `${icon} ${formatItalianDate(s.shiftDate).slice(0, 5)} — *${s.binName}*: ${s.householdLabel}`
+        `${icon} ${wdShort} ${formatItalianDate(s.shiftDate).slice(0, 5)} — *${s.binName}*: ${s.householdLabel}`
       );
     }
     return lines.join("\n");
@@ -807,17 +981,17 @@ export class BotOrchestrator {
     return (
       `♻️ *EcoTurni AI — Assistente Condominiale*\n` +
       (group.municipality ? `🏛️ Comune configurato: *${group.municipality}*\n\n` : "\n") +
-      `Puoi scrivermi in *linguaggio naturale* (anche vocali o foto!) citandomi, oppure usare:\n` +
-      `• */oggi* — Chi espone oggi\n` +
-      `• */prossimi* — Prossimi 10 turni\n` +
-      `• */calendario* — Link Web, stampa PDF e feed .ics\n` +
-      `• */dove* \`<oggetto>\` — Chiedi dove buttare un rifiuto (anche con foto!)\n` +
-      `• */regolamento* \`[completo|aggiorna <testo>|PDF]\` — Mostra la sintesi (o il testo completo) del regolamento rifiuti\n` +
-      `• */comune* \`<nome>\` — Imposta il Comune del condominio\n` +
-      `• */scambio* \`[nucleo]\` — Proponi uno scambio turno\n` +
-      `• */fatto* — Segna il tuo turno di oggi come completato\n` +
-      `• */nuclei* — Stato censimento e nuclei familiari\n` +
-      `• */inizia* — Avvia/riprende il censimento automatico`
+      `Scrivimi o rispondimi in *linguaggio naturale* citandomi (anche con foto o PDF), ad esempio:\n` +
+      `• _"A chi tocca il prossimo turno?"_\n` +
+      `• _"Quando passa la carta?"_ o _"Quando tocca a me?"_\n` +
+      `• _"Vorrei scambiare il mio turno con Mario"_\n` +
+      `• _"Ho già portato fuori il bidone"_\n` +
+      `• _"Dove butto il cartone della pizza sporco?"_\n` +
+      `• _"Fammi vedere il regolamento"_ / _"mostrami il regolamento completo"_\n` +
+      `• _"Imposta il comune a Verona (AMIA)"_\n` +
+      `• _"Quanti nuclei siamo in rotazione?"_\n\n` +
+      `*Comandi rapidi deterministici:*\n` +
+      `/oggi · /prossimi · /calendario · /dove · /regolamento · /comune · /scambio · /fatto · /nuclei · /inizia`
     );
   }
 

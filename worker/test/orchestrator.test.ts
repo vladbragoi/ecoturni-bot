@@ -137,30 +137,64 @@ function createMockLLM(): LLMClient {
     async classifyWasteItem({ wasteRulesText }) {
       return `♻️ In base alle regole locali: ${wasteRulesText ?? "Carta"}`;
     },
-    async parseUserIntent({ messageText }) {
+    async parseUserIntent({ messageText, hasPendingSwapForUser, context }) {
       const lower = messageText.toLowerCase();
-      if (lower.includes("scambi")) {
-        return {
-          intent: "request_swap",
-          targetHouseholdHint: null,
-          wasteItemQuery: null,
-          conversationalReply: null,
-        };
-      }
-      if (lower.includes("tetrapak") || lower.includes("dove")) {
-        return {
-          intent: "waste_question",
-          targetHouseholdHint: null,
-          wasteItemQuery: messageText,
-          conversationalReply: null,
-        };
-      }
-      return {
-        intent: "today_shift",
+      const base = {
         targetHouseholdHint: null,
         wasteItemQuery: null,
+        binFilter: null,
+        targetDateIso: null,
+        municipalityName: null,
+        regulationText: null,
         conversationalReply: null,
       };
+      if (hasPendingSwapForUser && /^(accetto|ok accetto|va bene|si|sì)$/.test(lower.trim())) {
+        return { ...base, intent: "accept_swap" };
+      }
+      if (lower.includes("scambi")) {
+        return { ...base, intent: "request_swap" };
+      }
+      if (lower.includes("tetrapak") || lower.includes("dove")) {
+        return { ...base, intent: "waste_question", wasteItemQuery: messageText };
+      }
+      if (lower.includes("tutto il regolamento") || lower.includes("regolamento completo")) {
+        return { ...base, intent: "regulation_full" };
+      }
+      if (lower.includes("mostra il regolamento") || lower.includes("riassumi il regolamento")) {
+        return { ...base, intent: "regulation_summary" };
+      }
+      if (lower.includes("imposta il comune")) {
+        return { ...base, intent: "update_municipality", municipalityName: "Verona (AMIA)" };
+      }
+      if (lower.includes("quanti nuclei") || lower.includes("stato censimento")) {
+        return { ...base, intent: "census_status" };
+      }
+      if (lower.includes("avvia il censimento")) {
+        return { ...base, intent: "start_census" };
+      }
+      if (lower.includes("quando passa la carta")) {
+        return { ...base, intent: "next_shift", binFilter: "carta" };
+      }
+      if (lower.includes("prossimo turno")) {
+        return { ...base, intent: "next_shift" };
+      }
+      if (lower.includes("partecipo") || context?.onboardingState === "census_in_progress") {
+        return { ...base, intent: "census_update" };
+      }
+      if (lower.includes("comune di milano") && lower.includes("plastica")) {
+        return { ...base, intent: "municipal_schedule" };
+      }
+      if (lower.includes("confermo") && context?.onboardingState === "awaiting_schedule_confirm") {
+        return { ...base, intent: "confirm_schedule" };
+      }
+      if (lower.includes("ciao")) {
+        return {
+          ...base,
+          intent: "chat",
+          conversationalReply: `Ciao! Sono attivo per ${context?.groupName ?? "il condominio"}.`,
+        };
+      }
+      return { ...base, intent: "today_shift" };
     },
   };
 }
@@ -769,6 +803,10 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
           intent: "help",
           targetHouseholdHint: null,
           wasteItemQuery: null,
+          binFilter: null,
+          targetDateIso: null,
+          municipalityName: null,
+          regulationText: null,
           conversationalReply: null,
         };
       },
@@ -884,7 +922,7 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
       );
     }
 
-    expect(parseIntentCalls).toBe(0);
+    expect(parseIntentCalls).toBe(1);
     expect(summarizeCalls).toBe(0);
     expect(adapter.groupMessages).toHaveLength(3);
     for (const msg of adapter.groupMessages) {
@@ -1019,5 +1057,156 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     const afterUpdate = await repo.getGroupById(group.id);
     expect(afterUpdate?.wasteRulesText).toBe(updatedRules);
     expect(afterUpdate?.wasteRulesSummary).toBeNull();
+  });
+
+  it("routes all natural-language actions via parseUserIntent with real context while executing slash commands deterministically in group and DM", async () => {
+    const adapter = new MockAdapter();
+    let parseIntentCalls = 0;
+    let lastContext: Parameters<LLMClient["parseUserIntent"]>[0]["context"];
+    const baseLlm = createMockLLM();
+    const spyLlm: LLMClient = {
+      ...baseLlm,
+      async parseUserIntent(params) {
+        parseIntentCalls += 1;
+        lastContext = params.context;
+        return baseLlm.parseUserIntent(params);
+      },
+    };
+    const spyOrchestrator = new BotOrchestrator(repo, spyLlm, {
+      defaultTimezone: "Europe/Rome",
+      defaultReminderTime: "09:00",
+      publicBaseUrl: "https://ecoturni.example.com",
+      censusDmsPerTick: 2,
+    });
+
+    const fixedNow = new Date("2026-12-26T12:00:00Z"); // Saturday
+    const { group } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100993",
+      name: "EcoTurni NLU",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    await repo.updateGroupOnboarding(group.id, { onboardingState: "active" });
+    await repo.upsertParticipants(group.id, [
+      { externalUserId: "7001", displayName: "Marco" },
+    ]);
+    const member = await repo.getMemberByExternalUser(group.id, "7001");
+    const hh = await repo.createHousehold({
+      groupId: group.id,
+      label: "Famiglia Rossi",
+      participates: true,
+    });
+    await repo.assignMemberToHousehold({
+      memberId: member!.id,
+      householdId: hh.id,
+      participates: true,
+      isPrimaryContact: true,
+      censusStatus: "confirmed",
+    });
+    await repo.replaceFutureShifts(group.id, "2026-12-28", [
+      {
+        groupId: group.id,
+        shiftDate: "2026-12-28",
+        binName: "plastica",
+        householdId: hh.id,
+        status: "scheduled",
+        note: null,
+      },
+      {
+        groupId: group.id,
+        shiftDate: "2026-12-29",
+        binName: "carta",
+        householdId: hh.id,
+        status: "scheduled",
+        note: null,
+      },
+    ]);
+
+    const sendGroup = (id: string, text: string, isMentioningBot = false) =>
+      spyOrchestrator.handleEvent(
+        {
+          type: "message",
+          channel: "telegram",
+          eventId: id,
+          chatId: "-100993",
+          chatName: "EcoTurni NLU",
+          isGroup: true,
+          senderId: "7001",
+          senderName: "Marco",
+          text,
+          isMentioningBot,
+          isReplyToBot: false,
+          timestampIso: fixedNow.toISOString(),
+        },
+        adapter,
+        fixedNow
+      );
+
+    // 1. Slash commands in group MUST execute deterministically with zero parseUserIntent calls
+    for (const cmd of ["/oggi", "/prossimi", "/calendario", "/nuclei"]) {
+      await sendGroup(`cmd-${cmd}`, cmd);
+    }
+    // 2. Slash commands in DM MUST also execute deterministically with zero parseUserIntent calls
+    await spyOrchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "dm-oggi",
+        chatId: "7001",
+        isGroup: false,
+        senderId: "7001",
+        senderName: "Marco",
+        text: "/oggi",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: fixedNow.toISOString(),
+      },
+      adapter,
+      fixedNow
+    );
+    expect(parseIntentCalls).toBe(0);
+    expect(adapter.groupMessages[0]?.text).toContain("Lunedì 28/12/2026");
+    expect(adapter.directMessages[0]?.text).toContain("Lunedì 28/12/2026");
+
+    // 3. Natural language: next shift
+    await sendGroup("nl-next", "A chi tocca il prossimo turno?", true);
+    expect(parseIntentCalls).toBe(1);
+    expect(lastContext?.activeHouseholds).toEqual(["Famiglia Rossi"]);
+    expect(lastContext?.upcomingShiftsSummary[0]).toContain("Lunedì 28/12/2026: plastica (Famiglia Rossi)");
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Lunedì 28/12/2026");
+    expect(adapter.groupMessages.at(-1)?.text).toContain("plastica");
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Famiglia Rossi");
+
+    // 4. Natural language: next shift filtered by bin
+    await sendGroup("nl-carta", "Quando passa la carta?", true);
+    expect(parseIntentCalls).toBe(2);
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Martedì 29/12/2026");
+    expect(adapter.groupMessages.at(-1)?.text).toContain("carta");
+
+    // 5. Natural language: update municipality
+    await sendGroup("nl-comune", "Imposta il comune a Verona (AMIA)", true);
+    expect((await repo.getGroupById(group.id))?.municipality).toBe("Verona (AMIA)");
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Verona (AMIA)");
+
+    // 6. Natural language: census status
+    await sendGroup("nl-nuclei", "Quanti nuclei siamo?", true);
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Famiglia Rossi");
+
+    // 7. Natural language: casual chat (must NOT spam /aiuto menu)
+    await sendGroup("nl-chat", "Ciao!", true);
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Ciao! Sono attivo per EcoTurni NLU.");
+    expect(adapter.groupMessages.at(-1)?.text).not.toContain("/inizia");
+
+    // 8. Bare empty mention (must respond warmly without /aiuto wall)
+    const callsBeforeBare = parseIntentCalls;
+    await sendGroup("nl-bare", "", true);
+    expect(parseIntentCalls).toBe(callsBeforeBare);
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Dimmi pure");
+    expect(adapter.groupMessages.at(-1)?.text).not.toContain("/prossimi");
+
+    // 9. Natural language: start census
+    await sendGroup("nl-census", "Avvia il censimento", true);
+    expect((await repo.getGroupById(group.id))?.onboardingState).toBe("census_in_progress");
   });
 });

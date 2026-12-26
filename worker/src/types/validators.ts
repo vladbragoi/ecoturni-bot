@@ -16,33 +16,51 @@ const VALID_FREQUENCIES = new Set<CollectionFrequency>([
 
 const VALID_INTENTS = new Set([
   "today_shift",
+  "next_shift",
   "my_next_shift",
   "upcoming_shifts",
+  "show_calendar_link",
+  "mark_done",
   "request_swap",
   "accept_swap",
   "reject_swap",
-  "mark_done",
   "waste_question",
+  "regulation_summary",
+  "regulation_full",
+  "update_regulation",
+  "update_municipality",
+  "census_status",
+  "start_census",
   "census_update",
   "municipal_schedule",
-  "show_calendar_link",
+  "confirm_schedule",
   "help",
+  "chat",
   "unknown",
 ] as const);
 
 export type ValidIntent =
   | "today_shift"
+  | "next_shift"
   | "my_next_shift"
   | "upcoming_shifts"
+  | "show_calendar_link"
+  | "mark_done"
   | "request_swap"
   | "accept_swap"
   | "reject_swap"
-  | "mark_done"
   | "waste_question"
+  | "regulation_summary"
+  | "regulation_full"
+  | "update_regulation"
+  | "update_municipality"
+  | "census_status"
+  | "start_census"
   | "census_update"
   | "municipal_schedule"
-  | "show_calendar_link"
+  | "confirm_schedule"
   | "help"
+  | "chat"
   | "unknown";
 
 export interface ParsedCensusReply {
@@ -59,6 +77,10 @@ export interface ParsedUserIntent {
   intent: ValidIntent;
   targetHouseholdHint: string | null;
   wasteItemQuery: string | null;
+  binFilter: string | null;
+  targetDateIso: string | null;
+  municipalityName: string | null;
+  regulationText: string | null;
   conversationalReply: string | null;
 }
 
@@ -161,20 +183,28 @@ export function validateMunicipalSchedule(raw: unknown): ExtractedMunicipalSched
   };
 }
 
+function asNullableTrimmedString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
 export function validateUserIntent(raw: unknown): ParsedUserIntent {
   const obj = asRecord(raw, "UserIntent");
   const intent =
     typeof obj.intent === "string" && VALID_INTENTS.has(obj.intent as ValidIntent)
       ? (obj.intent as ValidIntent)
       : "unknown";
+  const rawDate = asNullableTrimmedString(obj.targetDateIso);
   return {
     intent,
-    targetHouseholdHint:
-      typeof obj.targetHouseholdHint === "string" ? obj.targetHouseholdHint : null,
-    wasteItemQuery:
-      typeof obj.wasteItemQuery === "string" ? obj.wasteItemQuery : null,
-    conversationalReply:
-      typeof obj.conversationalReply === "string" ? obj.conversationalReply : null,
+    targetHouseholdHint: asNullableTrimmedString(obj.targetHouseholdHint),
+    wasteItemQuery: asNullableTrimmedString(obj.wasteItemQuery),
+    binFilter: asNullableTrimmedString(obj.binFilter),
+    targetDateIso: rawDate && ISO_DATE_RE.test(rawDate) ? rawDate : null,
+    municipalityName: asNullableTrimmedString(obj.municipalityName),
+    regulationText: asNullableTrimmedString(obj.regulationText),
+    conversationalReply: asNullableTrimmedString(obj.conversationalReply),
   };
 }
 
@@ -289,6 +319,7 @@ export function validateBridgeEvent(raw: unknown): ChannelWebhookEvent {
       text: typeof obj.text === "string" ? obj.text : "",
       isMentioningBot: Boolean(obj.isMentioningBot),
       isReplyToBot: Boolean(obj.isReplyToBot),
+      replyToText: asNullableTrimmedString(obj.replyToText) ?? undefined,
       mentionedUserIds: Array.isArray(obj.mentionedUserIds)
         ? obj.mentionedUserIds.filter((x): x is string => typeof x === "string")
         : undefined,

@@ -569,4 +569,69 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     expect(input.reasoning_effort).toBeUndefined();
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it("routes parseUserIntent to fast llama-3.3-70b-instruct-fp8-fast with max_tokens 400, context, and replyToText", async () => {
+    const runMock = vi.fn(async (_model: string, _input: Record<string, unknown>) => ({
+      choices: [
+        {
+          message: {
+            content: JSON.stringify({
+              intent: "next_shift",
+              targetHouseholdHint: null,
+              wasteItemQuery: null,
+              binFilter: "carta",
+              targetDateIso: "2026-12-29",
+              municipalityName: null,
+              regulationText: null,
+              conversationalReply: null,
+            }),
+          },
+        },
+      ],
+    }));
+
+    const router = new FreeLLMRouter({
+      workersAi: { run: runMock },
+    });
+
+    const parsed = await router.parseUserIntent({
+      messageText: "quando passa?",
+      replyToText: "Parlo della raccolta carta",
+      hasMedia: false,
+      hasPendingSwapForUser: false,
+      context: {
+        todayLabel: "Sabato 26/12/2026",
+        todayIso: "2026-12-26",
+        groupName: "EcoTurni",
+        municipality: "Verona (AMIA)",
+        reminderTime: "09:00",
+        timezone: "Europe/Rome",
+        onboardingState: "active",
+        senderName: "Marco",
+        senderHouseholdLabel: "Rossi",
+        activeHouseholds: ["Rossi", "Bianchi"],
+        upcomingShiftsSummary: ["Lunedì 28/12/2026: plastica (Rossi)"],
+        hasWasteRules: true,
+      },
+    });
+
+    expect(parsed).toEqual({
+      intent: "next_shift",
+      targetHouseholdHint: null,
+      wasteItemQuery: null,
+      binFilter: "carta",
+      targetDateIso: "2026-12-29",
+      municipalityName: null,
+      regulationText: null,
+      conversationalReply: null,
+    });
+    expect(runMock).toHaveBeenCalledTimes(1);
+    const [model, input] = runMock.mock.calls[0]!;
+    expect(model).toBe("@cf/meta/llama-3.3-70b-instruct-fp8-fast");
+    expect(input.max_tokens).toBe(400);
+    const messages = input.messages as Array<{ role: string; content: string }>;
+    expect(messages[1]?.content).toContain("Verona (AMIA)");
+    expect(messages[1]?.content).toContain("Parlo della raccolta carta");
+    expect(messages[1]?.content).toContain("Lunedì 28/12/2026: plastica (Rossi)");
+  });
 });

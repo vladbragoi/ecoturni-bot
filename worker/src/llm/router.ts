@@ -81,22 +81,35 @@ const INTENT_JSON_SCHEMA = {
       type: "string",
       enum: [
         "today_shift",
+        "next_shift",
         "my_next_shift",
         "upcoming_shifts",
+        "show_calendar_link",
+        "mark_done",
         "request_swap",
         "accept_swap",
         "reject_swap",
-        "mark_done",
         "waste_question",
+        "regulation_summary",
+        "regulation_full",
+        "update_regulation",
+        "update_municipality",
+        "census_status",
+        "start_census",
         "census_update",
         "municipal_schedule",
-        "show_calendar_link",
+        "confirm_schedule",
         "help",
+        "chat",
         "unknown",
       ],
     },
     targetHouseholdHint: { type: ["string", "null"] },
     wasteItemQuery: { type: ["string", "null"] },
+    binFilter: { type: ["string", "null"] },
+    targetDateIso: { type: ["string", "null"] },
+    municipalityName: { type: ["string", "null"] },
+    regulationText: { type: ["string", "null"] },
     conversationalReply: { type: ["string", "null"] },
   },
   required: ["intent"],
@@ -110,6 +123,21 @@ const REGULATION_JSON_SCHEMA = {
   },
   required: ["wasteRulesSummary"],
 };
+
+export interface UserIntentContext {
+  todayLabel: string;
+  todayIso: string;
+  groupName: string;
+  municipality: string | null;
+  reminderTime: string;
+  timezone: string;
+  onboardingState: string;
+  senderName: string;
+  senderHouseholdLabel: string | null;
+  activeHouseholds: string[];
+  upcomingShiftsSummary: string[];
+  hasWasteRules: boolean;
+}
 
 export interface LLMClient {
   readonly isConfigured: boolean;
@@ -140,9 +168,11 @@ export interface LLMClient {
   }): Promise<string>;
   parseUserIntent(params: {
     messageText: string;
+    replyToText?: string;
     hasMedia: boolean;
     mediaKind?: MediaAttachment["kind"];
     hasPendingSwapForUser: boolean;
+    context?: UserIntentContext;
     media?: MediaAttachment;
   }): Promise<ParsedUserIntent>;
 }
@@ -789,39 +819,75 @@ export class FreeLLMRouter implements LLMClient {
 
   async parseUserIntent(params: {
     messageText: string;
+    replyToText?: string;
     hasMedia: boolean;
     mediaKind?: MediaAttachment["kind"];
     hasPendingSwapForUser: boolean;
+    context?: UserIntentContext;
     media?: MediaAttachment;
   }): Promise<ParsedUserIntent> {
     const systemInstruction =
-      "Classifica l'intento di un messaggio (testo, foto o vocale) indirizzato al bot condominiale EcoTurni. " +
-      "Non inventare mai date di turni: scegli solo lo strumento/intento corretto in JSON.";
+      "Sei EcoTurni, assistente condominiale naturale. " +
+      "Classifica l'intento del messaggio scegliendo l'azione corretta in JSON. " +
+      "Non inventare mai date o turni: per turni usa sempre gli intenti dedicati (today_shift, next_shift, my_next_shift, upcoming_shifts). " +
+      "Usa help SOLO se l'utente chiede esplicitamente cosa sai fare o l'elenco dei comandi. " +
+      "Per saluti, ringraziamenti o domande informative generiche sul gruppo (es. orario promemoria, comune configurato), " +
+      "usa chat e scrivi una conversationalReply breve, cordiale e basata solo sui dati di contesto forniti.";
+
+    const contextLines = params.context
+      ? [
+          `Contesto gruppo:`,
+          `- Data di oggi: ${params.context.todayLabel} (${params.context.todayIso}, fuso ${params.context.timezone})`,
+          `- Gruppo: ${params.context.groupName}`,
+          `- Comune: ${params.context.municipality ?? "Non configurato"}`,
+          `- Orario promemoria: ${params.context.reminderTime}`,
+          `- Stato onboarding: ${params.context.onboardingState}`,
+          `- Regolamento rifiuti presente: ${params.context.hasWasteRules ? "si" : "no"}`,
+          `- Mittente: ${params.context.senderName} (nucleo: ${params.context.senderHouseholdLabel ?? "non assegnato"})`,
+          `- Nuclei attivi: ${params.context.activeHouseholds.join(", ") || "(nessuno)"}`,
+          `- Prossimi turni noti: ${params.context.upcomingShiftsSummary.join(" | ") || "(nessuno)"}`,
+        ]
+      : [];
 
     const prompt = [
+      ...contextLines,
+      params.replyToText ? `Messaggio citato in risposta: "${params.replyToText}"` : "",
       `Messaggio: "${params.messageText}"`,
       `Allegato presente: ${params.hasMedia ? params.mediaKind ?? "media" : "nessuno"}`,
       `Utente ha una proposta di scambio turno in attesa: ${params.hasPendingSwapForUser ? "si" : "no"}`,
       "Intenti disponibili:",
       "- today_shift: chiede chi e di turno oggi",
-      "- my_next_shift: chiede quando tocca a lui/lei",
-      "- upcoming_shifts: chiede i prossimi turni del condominio",
-      "- request_swap: chiede di scambiare/spostare il proprio turno (es. 'sono via settimana prossima, scambio con Mario')",
-      "- accept_swap / reject_swap: risponde a una proposta di scambio in attesa",
-      "- mark_done: avvisa di aver gia portato fuori il bidone",
-      "- waste_question: chiede dove buttare un rifiuto o invia foto di un oggetto",
-      "- municipal_schedule: invia o aggiorna il calendario/volantino della raccolta del comune",
-      "- census_update: aggiorna la propria partecipazione o nucleo familiare",
-      "- show_calendar_link: chiede il calendario completo / PDF / link iCal",
-      "- help: chiede cosa sa fare il bot",
-      "- unknown: altro (fornisci una breve conversationalReply cortese in italiano)",
-    ].join("\n");
+      "- next_shift: chiede a chi tocca il prossimo turno, quando e la prossima raccolta, quando passa un certo bidone (imposta binFilter es. 'plastica'/'carta'/'umido'/'vetro'/'secco'), o chi espone un giorno specifico (imposta targetDateIso='YYYY-MM-DD' calcolato rispetto a todayIso)",
+      "- my_next_shift: chiede specificamente quando tocca a lui/lei ('quando tocca a me?')",
+      "- upcoming_shifts: chiede la lista dei prossimi turni, della settimana o del mese (opzionalmente con binFilter)",
+      "- show_calendar_link: chiede il calendario completo, link web, PDF o feed .ics",
+      "- mark_done: avvisa di aver gia portato fuori il bidone / completato il turno",
+      "- request_swap: chiede di scambiare/spostare il proprio turno (es. 'sono via settimana prossima, scambio con Mario'; estrai targetHouseholdHint se nominato)",
+      "- accept_swap: accetta una proposta di scambio in attesa",
+      "- reject_swap: rifiuta una proposta di scambio in attesa",
+      "- waste_question: chiede dove buttare un oggetto specifico o invia foto di un rifiuto (imposta wasteItemQuery; NON usare regulation_summary per oggetti singoli)",
+      "- regulation_summary: chiede di vedere o riassumere il regolamento rifiuti del comune",
+      "- regulation_full: chiede esplicitamente tutto il regolamento completo/integrale",
+      "- update_regulation: chiede di salvare/aggiornare il testo del regolamento rifiuti (estrai il testo in regulationText)",
+      "- update_municipality: chiede di impostare o cambiare il comune del condominio (estrai il nome in municipalityName)",
+      "- census_status: chiede chi partecipa, l'elenco dei nuclei o lo stato del censimento",
+      "- start_census: chiede di avviare o riprendere il censimento del gruppo",
+      "- census_update: aggiorna la propria partecipazione, esenzione o coinquilini (soprattutto se onboardingState='census_in_progress')",
+      "- municipal_schedule: invia o aggiorna giorni/bidoni/volantino del calendario comunale",
+      "- confirm_schedule: conferma il calendario comunale proposto (quando onboardingState='awaiting_schedule_confirm')",
+      "- help: SOLO se chiede esplicitamente cosa sa fare il bot o la lista comandi",
+      "- chat: saluti, ringraziamenti o domande generiche sul gruppo/orari/comune (fornisci conversationalReply breve e utile in italiano)",
+      "- unknown: altro non classificabile (fornisci conversationalReply breve e cortese in italiano)",
+    ]
+      .filter(Boolean)
+      .join("\n");
 
     const raw = await this.generate({
       systemInstruction,
       prompt,
       media: params.media,
       jsonSchema: INTENT_JSON_SCHEMA,
+      maxTokens: 400,
     });
     return validateUserIntent(extractJsonObject(raw));
   }
