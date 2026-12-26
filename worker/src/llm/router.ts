@@ -143,9 +143,16 @@ export interface LLMClient {
   }): Promise<ParsedUserIntent>;
 }
 
+export interface WorkersAiRunner {
+  run(model: string, input: Record<string, unknown>): Promise<unknown>;
+}
+
 export interface LLMRouterConfig {
   geminiApiKey?: string;
   geminiModel?: string;
+  workersAi?: WorkersAiRunner;
+  workersAiModel?: string;
+  workersAiFallbackModel?: string;
   openRouterApiKey?: string;
   openRouterModel?: string;
 }
@@ -206,22 +213,47 @@ function extractOpenRouterContent(content: unknown): string {
   return "";
 }
 
+function extractWorkersAiContent(result: unknown): string {
+  if (!result || typeof result !== "object") return "";
+  const record = result as {
+    choices?: Array<{ message?: { content?: unknown } }>;
+    response?: unknown;
+  };
+  const choiceContent = extractOpenRouterContent(record.choices?.[0]?.message?.content);
+  if (choiceContent) return choiceContent;
+  if (typeof record.response === "string") return record.response.trim();
+  if (record.response && typeof record.response === "object") {
+    return JSON.stringify(record.response);
+  }
+  return "";
+}
+
 export class FreeLLMRouter implements LLMClient {
   private readonly geminiApiKey: string;
   private readonly geminiModel: string;
+  private readonly workersAi?: WorkersAiRunner;
+  private readonly workersAiModel: string;
+  private readonly workersAiFallbackModel: string;
   private readonly openRouterApiKey: string;
   private readonly openRouterModel: string;
 
   constructor(cfg: LLMRouterConfig) {
     this.geminiApiKey = (cfg.geminiApiKey ?? "").trim();
     this.geminiModel = (cfg.geminiModel ?? "gemini-helium").trim() || "gemini-helium";
+    this.workersAi = cfg.workersAi;
+    this.workersAiModel =
+      (cfg.workersAiModel ?? "@cf/google/gemma-4-26b-a4b-it").trim() ||
+      "@cf/google/gemma-4-26b-a4b-it";
+    this.workersAiFallbackModel =
+      (cfg.workersAiFallbackModel ?? "@cf/meta/llama-4-scout-17b-16e-instruct").trim() ||
+      "@cf/meta/llama-4-scout-17b-16e-instruct";
     this.openRouterApiKey = (cfg.openRouterApiKey ?? "").trim();
     this.openRouterModel =
       (cfg.openRouterModel ?? "openrouter/free").trim() || "openrouter/free";
   }
 
   get isConfigured(): boolean {
-    return Boolean(this.geminiApiKey || this.openRouterApiKey);
+    return Boolean(this.geminiApiKey || this.workersAi || this.openRouterApiKey);
   }
 
   private async callGemini(params: {
@@ -448,6 +480,84 @@ export class FreeLLMRouter implements LLMClient {
     throw new Error("OpenRouter returned empty content");
   }
 
+  private async callWorkersAi(params: {
+    systemInstruction: string;
+    prompt: string;
+    media?: MediaAttachment;
+    jsonSchema?: Record<string, unknown>;
+  }): Promise<string> {
+    const userContent: string | Array<Record<string, unknown>> =
+      params.media?.kind === "image"
+        ? [
+            { type: "text", text: params.prompt },
+            {
+              type: "image_url",
+              image_url: {
+                url: `data:${params.media.mimeType};base64,${params.media.dataBase64}`,
+              },
+            },
+          ]
+        : params.prompt;
+
+    const systemContent = params.jsonSchema
+      ? `${params.systemInstruction}\n\nRispondi ESCLUSIVAMENTE con un singolo oggetto JSON valido conforme a questo JSON Schema (nessun testo extra fuori dal JSON):\n${JSON.stringify(params.jsonSchema)}`
+      : params.systemInstruction;
+
+    const models = [...new Set([this.workersAiModel, this.workersAiFallbackModel])];
+    let lastError: unknown;
+
+    for (const model of models) {
+      const input: Record<string, unknown> = {
+        messages: [
+          { role: "system", content: systemContent },
+          { role: "user", content: userContent },
+        ],
+        temperature: 0.1,
+        max_tokens: 2048,
+      };
+      if (model.includes("gemma-4")) {
+        input.reasoning_effort = "low";
+      }
+
+      try {
+        const res = await this.workersAi!.run(model, input);
+        const content = extractWorkersAiContent(res);
+        if (content) {
+          console.log(
+            JSON.stringify({
+              message: "workers_ai_call_succeeded",
+              model,
+              hasMedia: Boolean(params.media),
+              mediaKind: params.media?.kind ?? null,
+            })
+          );
+          return content;
+        }
+        lastError = new Error(`Workers AI (${model}) returned empty content`);
+        console.warn(
+          JSON.stringify({
+            message: "workers_ai_model_failed",
+            model,
+            error: "empty_content",
+          })
+        );
+      } catch (err) {
+        lastError = err;
+        console.warn(
+          JSON.stringify({
+            message: "workers_ai_model_failed",
+            model,
+            error: err instanceof Error ? err.message : String(err),
+          })
+        );
+      }
+    }
+
+    throw lastError instanceof Error
+      ? lastError
+      : new Error("Workers AI returned empty content");
+  }
+
   private async generate(params: {
     systemInstruction: string;
     prompt: string;
@@ -455,8 +565,14 @@ export class FreeLLMRouter implements LLMClient {
     jsonSchema?: Record<string, unknown>;
   }): Promise<string> {
     if (!this.isConfigured) {
-      throw new Error("No LLM provider configured (set GEMINI_API_KEY or OPENROUTER_API_KEY)");
+      throw new Error(
+        "No LLM provider configured (set GEMINI_API_KEY, Workers AI binding, or OPENROUTER_API_KEY)"
+      );
     }
+
+    const canUseWorkersAi = Boolean(
+      this.workersAi && params.media?.kind !== "document"
+    );
 
     if (this.geminiApiKey) {
       try {
@@ -466,6 +582,21 @@ export class FreeLLMRouter implements LLMClient {
           JSON.stringify({
             message: "gemini_call_failed",
             error: err instanceof Error ? err.message : String(err),
+            fallbackAvailable: Boolean(canUseWorkersAi || this.openRouterApiKey),
+          })
+        );
+        if (!canUseWorkersAi && !this.openRouterApiKey) throw err;
+      }
+    }
+
+    if (canUseWorkersAi) {
+      try {
+        return await this.callWorkersAi(params);
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            message: "workers_ai_call_failed",
+            error: err instanceof Error ? err.message : String(err),
             fallbackAvailable: Boolean(this.openRouterApiKey),
           })
         );
@@ -473,12 +604,16 @@ export class FreeLLMRouter implements LLMClient {
       }
     }
 
-    return this.callOpenRouter({
-      systemInstruction: params.systemInstruction,
-      prompt: params.prompt,
-      media: params.media,
-      jsonSchema: params.jsonSchema,
-    });
+    if (this.openRouterApiKey) {
+      return this.callOpenRouter({
+        systemInstruction: params.systemInstruction,
+        prompt: params.prompt,
+        media: params.media,
+        jsonSchema: params.jsonSchema,
+      });
+    }
+
+    throw new Error("No LLM provider available for this request");
   }
 
   async parseCensusReply(params: {

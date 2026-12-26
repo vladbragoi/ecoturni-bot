@@ -349,4 +349,190 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     expect(capturedBodies[1]?.response_format).toBeUndefined();
     expect(capturedBodies[1]?.plugins).toBeUndefined();
   });
+
+  it("falls back from Gemini HTTP 402 to Cloudflare Workers AI Gemma 4 for images without calling OpenRouter", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("generativelanguage.googleapis.com")) {
+        return new Response(
+          JSON.stringify({ error: { message: "Your prepayment credits are depleted." } }),
+          { status: 402, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const runMock = vi.fn(async (_model: string, _input: Record<string, unknown>) => ({
+      choices: [
+        {
+          message: {
+            content: "Tubetto vuoto: Multi Plastica e Metalli (AMIA Verona 2025).",
+          },
+        },
+      ],
+    }));
+
+    const router = new FreeLLMRouter({
+      geminiApiKey: "test-gemini-key",
+      workersAi: { run: runMock },
+      openRouterApiKey: "test-openrouter-key",
+    });
+
+    const answer = await router.classifyWasteItem({
+      queryText: "dove posso buttarlo?",
+      municipality: "Verona (AMIA)",
+      wasteRulesText: "Tubetto dentifricio vuoto: Multi Plastica e Metalli.",
+      media: {
+        kind: "image",
+        mimeType: "image/jpeg",
+        dataBase64: "AQID",
+        filename: "photo.jpg",
+      },
+    });
+
+    expect(answer).toContain("Multi Plastica e Metalli");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(runMock).toHaveBeenCalledTimes(1);
+    const [model, input] = runMock.mock.calls[0]!;
+    expect(model).toBe("@cf/google/gemma-4-26b-a4b-it");
+    expect(input.reasoning_effort).toBe("low");
+    expect(input.max_tokens).toBe(2048);
+    const messages = input.messages as Array<{ role: string; content: unknown }>;
+    expect(messages[1]?.content).toEqual([
+      expect.objectContaining({ type: "text" }),
+      {
+        type: "image_url",
+        image_url: { url: "data:image/jpeg;base64,AQID" },
+      },
+    ]);
+  });
+
+  it("falls back from Gemma 4 empty content to Llama 4 Scout (no reasoning_effort), then to OpenRouter if both fail", async () => {
+    const calls: Array<{ model: string; input: Record<string, unknown> }> = [];
+    const runMock = vi.fn(async (model: string, input: Record<string, unknown>) => {
+      calls.push({ model, input });
+      if (model === "@cf/google/gemma-4-26b-a4b-it") {
+        return { choices: [{ message: { content: "" } }] };
+      }
+      return { response: "Plastica e metalli." };
+    });
+
+    const fetchMock = vi.fn(async () => {
+      throw new Error("OpenRouter should not be called when Llama 4 Scout succeeds");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const router = new FreeLLMRouter({
+      workersAi: { run: runMock },
+      openRouterApiKey: "test-openrouter-key",
+    });
+
+    const answer = await router.classifyWasteItem({
+      queryText: "dove va?",
+      municipality: "Verona (AMIA)",
+      wasteRulesText: null,
+      media: {
+        kind: "image",
+        mimeType: "image/jpeg",
+        dataBase64: "AQID",
+      },
+    });
+
+    expect(answer).toBe("Plastica e metalli.");
+    expect(calls).toHaveLength(2);
+    expect(calls[0]?.model).toBe("@cf/google/gemma-4-26b-a4b-it");
+    expect(calls[0]?.input.reasoning_effort).toBe("low");
+    expect(calls[1]?.model).toBe("@cf/meta/llama-4-scout-17b-16e-instruct");
+    expect(calls[1]?.input.reasoning_effort).toBeUndefined();
+
+    // Now verify fallback to OpenRouter when both Workers AI models throw
+    const failingRun = vi.fn(async () => {
+      throw new Error("Workers AI unavailable");
+    });
+    const orFetch = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            model: "nvidia/nemotron-3.5-super-vl:free",
+            choices: [{ message: { content: "Risposta da OpenRouter." } }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+    );
+    vi.stubGlobal("fetch", orFetch);
+
+    const router2 = new FreeLLMRouter({
+      workersAi: { run: failingRun },
+      openRouterApiKey: "test-openrouter-key",
+    });
+
+    const answer2 = await router2.classifyWasteItem({
+      queryText: "dove va?",
+      municipality: null,
+      wasteRulesText: null,
+      media: {
+        kind: "image",
+        mimeType: "image/jpeg",
+        dataBase64: "AQID",
+      },
+    });
+
+    expect(answer2).toBe("Risposta da OpenRouter.");
+    expect(failingRun).toHaveBeenCalledTimes(2);
+    expect(orFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips Workers AI for PDF documents and routes directly to OpenRouter with cloudflare-ai file-parser", async () => {
+    const runMock = vi.fn(async () => ({ response: "should not run" }));
+    let capturedBody: Record<string, unknown> = {};
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      capturedBody = init?.body
+        ? (JSON.parse(String(init.body)) as Record<string, unknown>)
+        : {};
+      return new Response(
+        JSON.stringify({
+          model: "meta-llama/llama-3.3-70b-instruct:free",
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  municipality: "Verona",
+                  rules: [{ weekday: 0, binName: "Plastica", frequency: "weekly" }],
+                  holidays: [],
+                  wasteRulesSummary: "Plastica lunedi",
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const router = new FreeLLMRouter({
+      workersAi: { run: runMock },
+      openRouterApiKey: "test-openrouter-key",
+    });
+
+    const schedule = await router.extractMunicipalSchedule({
+      messageText: "Calendario PDF",
+      currentYear: 2026,
+      media: {
+        kind: "document",
+        mimeType: "application/pdf",
+        dataBase64: "JVBERi0xLjQK",
+        filename: "calendario.pdf",
+      },
+    });
+
+    expect(runMock).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(capturedBody.plugins).toEqual([
+      { id: "file-parser", pdf: { engine: "cloudflare-ai" } },
+      { id: "response-healing" },
+    ]);
+    expect(schedule.municipality).toBe("Verona");
+  });
 });

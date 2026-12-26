@@ -14,13 +14,13 @@ import {
 import { getLocalDateTime } from "./calendar/engine.js";
 import { generateIcalFeed } from "./calendar/ical.js";
 import { CondoRepository } from "./db/repository.js";
-import { FreeLLMRouter } from "./llm/router.js";
+import { FreeLLMRouter, type WorkersAiRunner } from "./llm/router.js";
 import { BotOrchestrator } from "./services/orchestrator.js";
 import type { ChannelAdapter, ChannelWebhookEvent } from "./types/channel.js";
 import { validateBridgeEvent } from "./types/validators.js";
 import { renderCalendarHtml } from "./web/calendarPage.js";
 
-/** Runtime secrets configured via `wrangler secret put` (never stored in wrangler.jsonc). */
+/** Runtime secrets and optional bindings configured via Wrangler (never stored in plain text for secrets). */
 export interface WorkerSecrets {
   GEMINI_API_KEY?: string;
   OPENROUTER_API_KEY?: string;
@@ -29,6 +29,9 @@ export interface WorkerSecrets {
   TELEGRAM_BOT_TOKEN?: string;
   TELEGRAM_WEBHOOK_SECRET?: string;
   TELEGRAM_BOT_USERNAME?: string;
+  AI?: WorkersAiRunner;
+  WORKERS_AI_MODEL?: string;
+  WORKERS_AI_FALLBACK_MODEL?: string;
 }
 
 export type AppEnv = Env & WorkerSecrets;
@@ -41,6 +44,9 @@ function buildOrchestrator(env: AppEnv): {
   const llm = new FreeLLMRouter({
     geminiApiKey: env.GEMINI_API_KEY,
     geminiModel: env.GEMINI_MODEL,
+    workersAi: env.AI,
+    workersAiModel: env.WORKERS_AI_MODEL,
+    workersAiFallbackModel: env.WORKERS_AI_FALLBACK_MODEL,
     openRouterApiKey: env.OPENROUTER_API_KEY,
     openRouterModel: env.OPENROUTER_MODEL,
   });
@@ -78,7 +84,8 @@ app.get("/health", async (c) => {
     status: "ok",
     service: "ecoturni-bot",
     groups: groups.length,
-    llmConfigured: Boolean(c.env.GEMINI_API_KEY || c.env.OPENROUTER_API_KEY),
+    llmConfigured: Boolean(c.env.GEMINI_API_KEY || c.env.AI || c.env.OPENROUTER_API_KEY),
+    workersAi: Boolean(c.env.AI),
     channels: {
       whatsappBridge: Boolean(c.env.WHATSAPP_BRIDGE_URL && c.env.BRIDGE_SHARED_SECRET),
       telegram: Boolean(c.env.TELEGRAM_BOT_TOKEN),

@@ -23,6 +23,9 @@
       "migrations_dir": "migrations"
     }
   ],
+  "ai": {
+    "binding": "AI"
+  },
   "triggers": {
     "crons": ["*/15 * * * *"]
   },
@@ -31,6 +34,8 @@
     "DEFAULT_REMINDER_TIME": "09:00",
     "GEMINI_MODEL": "gemini-helium",
     "OPENROUTER_MODEL": "openrouter/free",
+    "WORKERS_AI_MODEL": "@cf/google/gemma-4-26b-a4b-it",
+    "WORKERS_AI_FALLBACK_MODEL": "@cf/meta/llama-4-scout-17b-16e-instruct",
     "CENSUS_DMS_PER_TICK": "3",
     "PUBLIC_BASE_URL": "http://localhost:8787"
   }
