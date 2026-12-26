@@ -131,6 +131,9 @@ function createMockLLM(): LLMClient {
           "Tubetto dentifricio vuoto: Multi Plastica e Metalli. Bicchieri di vetro: Secco.",
       };
     },
+    async summarizeWasteRegulation({ municipality }) {
+      return `Sintesi compatta per ${municipality ?? "Comune"}:\n- Carta: scatole e Tetra Pak\n- Plastica/Metalli: tubetto dentifricio vuoto`;
+    },
     async classifyWasteItem({ wasteRulesText }) {
       return `♻️ In base alle regole locali: ${wasteRulesText ?? "Carta"}`;
     },
@@ -812,5 +815,151 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(capturedIntentCalls[0]?.hasMedia).toBe(true);
     expect(capturedIntentCalls[0]?.mediaKind).toBe("image");
     expect(capturedIntentCalls[0]?.media).toBeUndefined();
+  });
+
+  it("returns full untruncated regulation for /regolamento, /regolamento tutto, and 'leggi tutto il regolamento' without calling parseUserIntent or overwriting D1", async () => {
+    const adapter = new MockAdapter();
+    let parseIntentCalls = 0;
+    const baseLlm = createMockLLM();
+    const spyLlm: LLMClient = {
+      ...baseLlm,
+      async parseUserIntent(params) {
+        parseIntentCalls += 1;
+        return baseLlm.parseUserIntent(params);
+      },
+    };
+    const spyOrchestrator = new BotOrchestrator(repo, spyLlm, {
+      defaultTimezone: "Europe/Rome",
+      defaultReminderTime: "09:00",
+      publicBaseUrl: "https://ecoturni.example.com",
+      censusDmsPerTick: 2,
+    });
+
+    const longRules = [
+      "- CARTA: " + "giornali, riviste, scatole di cartone, ".repeat(15),
+      "- PLASTICA: " + "bottiglie, flaconi, tubetto dentifricio vuoto, ".repeat(15),
+      "- SECCO_FINALE: bicchieri di vetro e scontrini termici.",
+    ].join("\n");
+    expect(longRules.length).toBeGreaterThan(1200);
+
+    const { group } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100991",
+      name: "EcoTurni Full Reg",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    await repo.updateGroupOnboarding(group.id, {
+      onboardingState: "active",
+      municipality: "Verona (AMIA)",
+      wasteRulesText: longRules,
+    });
+
+    for (const [idx, text] of [
+      "/regolamento",
+      "/regolamento tutto",
+      "leggi tutto il regolamento",
+    ].entries()) {
+      await spyOrchestrator.handleEvent(
+        {
+          type: "message",
+          channel: "telegram",
+          eventId: `evt-full-reg-${idx}`,
+          chatId: "-100991",
+          isGroup: true,
+          senderId: "6001",
+          senderName: "V",
+          text,
+          isMentioningBot: idx === 2,
+          isReplyToBot: false,
+          timestampIso: "2026-12-26T07:40:00.000Z",
+        },
+        adapter
+      );
+    }
+
+    expect(parseIntentCalls).toBe(0);
+    expect(adapter.groupMessages).toHaveLength(3);
+    for (const msg of adapter.groupMessages) {
+      expect(msg.text).toContain("SECCO_FINALE: bicchieri di vetro e scontrini termici.");
+      expect(msg.text).toContain("/regolamento sintesi");
+      expect(msg.text).toContain(`https://ecoturni.example.com/c/${group.publicToken}`);
+    }
+    const stored = await repo.getGroupById(group.id);
+    expect(stored?.wasteRulesText).toBe(longRules);
+  });
+
+  it("summarizes regulation via /regolamento sintesi and 'riassumi il regolamento' without overwriting D1", async () => {
+    const adapter = new MockAdapter();
+    let summarizeCalls = 0;
+    const baseLlm = createMockLLM();
+    const spyLlm: LLMClient = {
+      ...baseLlm,
+      async summarizeWasteRegulation(params) {
+        summarizeCalls += 1;
+        return baseLlm.summarizeWasteRegulation(params);
+      },
+    };
+    const spyOrchestrator = new BotOrchestrator(repo, spyLlm, {
+      defaultTimezone: "Europe/Rome",
+      defaultReminderTime: "09:00",
+      publicBaseUrl: "https://ecoturni.example.com",
+      censusDmsPerTick: 2,
+    });
+
+    const originalRules = "CARTA: scatole.\nPLASTICA: tubetto dentifricio vuoto.\nSECCO: scontrini.";
+    const { group } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100992",
+      name: "EcoTurni Summary Reg",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    await repo.updateGroupOnboarding(group.id, {
+      onboardingState: "active",
+      municipality: "Verona (AMIA)",
+      wasteRulesText: originalRules,
+    });
+
+    await spyOrchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "evt-sum-1",
+        chatId: "-100992",
+        isGroup: true,
+        senderId: "6002",
+        senderName: "V",
+        text: "/regolamento sintesi",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: "2026-12-26T07:41:00.000Z",
+      },
+      adapter
+    );
+
+    await spyOrchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "evt-sum-2",
+        chatId: "-100992",
+        isGroup: true,
+        senderId: "6002",
+        senderName: "V",
+        text: "riassumi il regolamento",
+        isMentioningBot: true,
+        isReplyToBot: false,
+        timestampIso: "2026-12-26T07:42:00.000Z",
+      },
+      adapter
+    );
+
+    expect(summarizeCalls).toBe(2);
+    expect(adapter.groupMessages).toHaveLength(2);
+    expect(adapter.groupMessages[0]?.text).toContain("Sintesi compatta per Verona (AMIA)");
+    expect(adapter.groupMessages[1]?.text).toContain("Sintesi regolamento rifiuti");
+    const stored = await repo.getGroupById(group.id);
+    expect(stored?.wasteRulesText).toBe(originalRules);
   });
 });

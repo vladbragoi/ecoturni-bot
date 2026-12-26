@@ -36,6 +36,34 @@ function uint8ArrayToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+export function splitTelegramMessage(text: string, maxLen = 3900): string[] {
+  if (text.length <= maxLen) return [text];
+
+  const chunks: string[] = [];
+  let remaining = text;
+  const minBreak = Math.floor(maxLen * 0.4);
+
+  while (remaining.length > maxLen) {
+    const slice = remaining.slice(0, maxLen);
+    let splitIdx = slice.lastIndexOf("\n\n");
+    if (splitIdx < minBreak) splitIdx = slice.lastIndexOf("\n");
+    if (splitIdx < minBreak) splitIdx = slice.lastIndexOf(" ");
+
+    if (splitIdx >= minBreak) {
+      chunks.push(remaining.slice(0, splitIdx).trimEnd());
+      remaining = remaining.slice(splitIdx).replace(/^\n+|^ +/, "");
+    } else {
+      chunks.push(slice);
+      remaining = remaining.slice(maxLen);
+    }
+  }
+
+  if (remaining.trim().length > 0) {
+    chunks.push(remaining);
+  }
+  return chunks;
+}
+
 export class TelegramAdapter implements ChannelAdapter {
   readonly channel = "telegram" as const;
 
@@ -70,18 +98,23 @@ export class TelegramAdapter implements ChannelAdapter {
   }
 
   async sendMessage(msg: OutgoingMessage): Promise<boolean> {
-    const res = await this.callTelegram("sendMessage", {
-      chat_id: msg.chatId,
-      text: msg.text,
-      parse_mode: "Markdown",
-    });
-    if (res?.ok) return true;
+    const chunks = splitTelegramMessage(msg.text);
+    let allOk = true;
+    for (const chunk of chunks) {
+      const res = await this.callTelegram("sendMessage", {
+        chat_id: msg.chatId,
+        text: chunk,
+        parse_mode: "Markdown",
+      });
+      if (res?.ok) continue;
 
-    const fallback = await this.callTelegram("sendMessage", {
-      chat_id: msg.chatId,
-      text: msg.text,
-    });
-    return Boolean(fallback?.ok);
+      const fallback = await this.callTelegram("sendMessage", {
+        chat_id: msg.chatId,
+        text: chunk,
+      });
+      if (!fallback?.ok) allOk = false;
+    }
+    return allOk;
   }
 
   async sendDirectMessage(externalUserId: string, text: string): Promise<boolean> {

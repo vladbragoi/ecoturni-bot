@@ -37,6 +37,10 @@ const WASTE_QUESTION_RE =
   /\b(dove\s+(si\s+|posso\s+|lo\s+|la\s+|li\s+|le\s+)?(butt|gett|mett)|dove\s+va\b|che\s+bidone|quale\s+bidone|come\s+(si\s+)?(smalt|differenzi)|cos['’]?è\b)/i;
 const REGULATION_KEYWORD_RE =
   /\b(regolamento|dizionario|guida\s+(alla\s+)?differenziata|dove\s+lo\s+butto|regole\s+(di\s+)?conferimento)\b/i;
+const REGULATION_SUMMARY_REQUEST_RE =
+  /\b(riassum\w*|sintes[ii]|sintetic\w*|breve|in\s+breve|schema)\b.*\b(regolamento|regole|differenziata|dizionario)\b|\b(regolamento|regole|differenziata|dizionario)\b.*\b(riassum\w*|sintes[ii]|sintetic\w*|breve|in\s+breve|schema)\b/i;
+const REGULATION_READ_REQUEST_RE =
+  /\b(leggi|mostra|elenca|scrivi|dammi|ved(?:ere|iamo)|qual\s*[eè]|tutto\s+il)\b.*\b(regolamento|regole\s+(?:dei\s+|di\s+)?(?:rifiuti|conferimento|differenziata)|dizionario)\b|^(?:il\s+)?regolamento\s*\??$/i;
 
 function shouldExtractScheduleDirectly(
   group: CondoGroup,
@@ -436,6 +440,15 @@ export class BotOrchestrator {
       }
     }
 
+    if (!event.media) {
+      if (REGULATION_SUMMARY_REQUEST_RE.test(trimmed)) {
+        return this.handleSummarizeWasteRegulation(group);
+      }
+      if (REGULATION_READ_REQUEST_RE.test(trimmed)) {
+        return this.formatFullWasteRegulation(group);
+      }
+    }
+
     if (!this.llm.isConfigured) {
       return this.formatHelpText(group);
     }
@@ -644,28 +657,86 @@ export class BotOrchestrator {
     return `✅ Comune aggiornato a *${municipality}*!`;
   }
 
+  private formatFullWasteRegulation(group: CondoGroup): string {
+    if (!group.wasteRulesText) {
+      return (
+        "ℹ️ Nessun regolamento rifiuti caricato.\n" +
+        "Invia */regolamento <testo>* oppure allega o rispondi a un PDF/foto della guida comunale scrivendo */regolamento*."
+      );
+    }
+    const base = this.cfg.publicBaseUrl.replace(/\/+$/, "");
+    const webUrl = `${base}/c/${group.publicToken}`;
+    return (
+      `📘 *Regolamento rifiuti completo (${group.municipality ?? "Non specificato"})*\n\n` +
+      `${group.wasteRulesText}\n\n` +
+      `📋 Per una scheda sintetica scrivi */regolamento sintesi*.\n` +
+      `📄 Versione web/stampabile: ${webUrl}\n` +
+      `Per aggiornarlo invia */regolamento <testo>* oppure allega/cita un PDF o una foto con */regolamento*.`
+    );
+  }
+
+  private async handleSummarizeWasteRegulation(group: CondoGroup): Promise<string> {
+    if (!group.wasteRulesText) {
+      return (
+        "ℹ️ Nessun regolamento rifiuti caricato.\n" +
+        "Invia */regolamento <testo>* oppure allega o rispondi a un PDF/foto della guida comunale scrivendo */regolamento*."
+      );
+    }
+
+    let summary = "";
+    if (this.llm.isConfigured) {
+      try {
+        summary = (
+          await this.llm.summarizeWasteRegulation({
+            municipality: group.municipality,
+            wasteRulesText: group.wasteRulesText,
+          })
+        ).trim();
+      } catch (err) {
+        console.warn(
+          JSON.stringify({
+            message: "regulation_summary_llm_failed",
+            error: err instanceof Error ? err.message : String(err),
+          })
+        );
+      }
+    }
+
+    if (!summary) {
+      const compactLines: string[] = [];
+      let total = 0;
+      for (const rawLine of group.wasteRulesText.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        const snippet = line.length > 160 ? `${line.slice(0, 157)}...` : line;
+        const nextLen = total + snippet.length + (compactLines.length > 0 ? 1 : 0);
+        if (nextLen > 1400) break;
+        compactLines.push(snippet);
+        total = nextLen;
+      }
+      summary = compactLines.join("\n");
+    }
+
+    return (
+      `📋 *Sintesi regolamento rifiuti (${group.municipality ?? "Non specificato"})*\n\n` +
+      `${summary}\n\n` +
+      `_Scrivi */regolamento* per leggere il testo completo._`
+    );
+  }
+
   private async handleUpdateWasteRegulation(
     group: CondoGroup,
     text: string,
     media?: MediaAttachment
   ): Promise<string> {
     const cleaned = text.trim();
-    if (!cleaned && !media) {
-      if (group.wasteRulesText) {
-        const preview =
-          group.wasteRulesText.length > 900
-            ? `${group.wasteRulesText.slice(0, 900)}...`
-            : group.wasteRulesText;
-        return (
-          `📘 *Regolamento rifiuti attivo (${group.municipality ?? "Non specificato"})*\n\n` +
-          `${preview}\n\n` +
-          `Per aggiornarlo invia */regolamento <testo>* oppure allega/cita un PDF o una foto con */regolamento*.`
-        );
+    if (!media) {
+      if (!cleaned || /^(tutto|completo|leggi|mostra)$/i.test(cleaned)) {
+        return this.formatFullWasteRegulation(group);
       }
-      return (
-        "ℹ️ Nessun regolamento rifiuti caricato.\n" +
-        "Invia */regolamento <testo>* oppure allega o rispondi a un PDF/foto della guida comunale scrivendo */regolamento*."
-      );
+      if (/^(sintesi|breve|riassunto|schema|sintetic[oa])$/i.test(cleaned)) {
+        return this.handleSummarizeWasteRegulation(group);
+      }
     }
 
     if (media) {
@@ -708,7 +779,7 @@ export class BotOrchestrator {
       `• */prossimi* — Prossimi 10 turni\n` +
       `• */calendario* — Link Web, stampa PDF e feed .ics\n` +
       `• */dove* \`<oggetto>\` — Chiedi dove buttare un rifiuto (anche con foto!)\n` +
-      `• */regolamento* \`[testo/PDF]\` — Consulta o carica il regolamento rifiuti del Comune\n` +
+      `• */regolamento* \`[sintesi|testo/PDF]\` — Leggi, sintetizza o carica il regolamento rifiuti\n` +
       `• */comune* \`<nome>\` — Imposta il Comune del condominio\n` +
       `• */scambio* \`[nucleo]\` — Proponi uno scambio turno\n` +
       `• */fatto* — Segna il tuo turno di oggi come completato\n` +

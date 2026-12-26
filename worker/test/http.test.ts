@@ -6,6 +6,7 @@ import { signHmacSha256 } from "../src/adapters/crypto.js";
 import {
   extractTelegramMediaRef,
   parseTelegramUpdate,
+  splitTelegramMessage,
 } from "../src/adapters/telegram.js";
 import worker from "../src/index.js";
 
@@ -299,5 +300,20 @@ describe("Cloudflare Worker HTTP Routes", () => {
       filename: "4_5868216127217212586.pdf",
       kind: "document",
     });
+  });
+
+  it("splits long multiline Telegram messages at newline boundaries without dropping content", () => {
+    const lines = Array.from({ length: 100 }, (_, i) =>
+      `Riga ${i + 1}: regola raccolta differenziata numero ${i + 1}`
+    );
+    const fullText = lines.join("\n");
+    expect(fullText.length).toBeGreaterThan(4500);
+
+    const chunks = splitTelegramMessage(fullText, 3900);
+    expect(chunks.length).toBeGreaterThan(1);
+    for (const chunk of chunks) {
+      expect(chunk.length).toBeLessThanOrEqual(3900);
+    }
+    expect(chunks.join("\n")).toBe(fullText);
   });
 });

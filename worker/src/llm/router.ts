@@ -128,6 +128,10 @@ export interface LLMClient {
     messageText: string;
     media?: MediaAttachment;
   }): Promise<ParsedWasteRegulation>;
+  summarizeWasteRegulation(params: {
+    municipality: string | null;
+    wasteRulesText: string;
+  }): Promise<string>;
   classifyWasteItem(params: {
     queryText: string;
     municipality: string | null;
@@ -701,6 +705,27 @@ export class FreeLLMRouter implements LLMClient {
       jsonSchema: REGULATION_JSON_SCHEMA,
     });
     return validateWasteRegulation(extractJsonObject(raw));
+  }
+
+  async summarizeWasteRegulation(params: {
+    municipality: string | null;
+    wasteRulesText: string;
+  }): Promise<string> {
+    const systemInstruction =
+      "Sei EcoTurni, assistente AI per la raccolta differenziata condominiale in Italia. " +
+      "Sintetizza il regolamento comunale fornito in una scheda pratica, completa di tutte le frazioni presenti " +
+      "e delle principali eccezioni locali, in italiano, usando elenchi puntati compatti (massimo 1400 caratteri totali). " +
+      "Non inventare regole non presenti nel testo.";
+
+    const prompt = [
+      `Comune: ${params.municipality ?? "Non specificato"}`,
+      `Regolamento completo:\n${params.wasteRulesText}`,
+    ].join("\n\n");
+
+    return this.generate({
+      systemInstruction,
+      prompt,
+    });
   }
 
   async classifyWasteItem(params: {

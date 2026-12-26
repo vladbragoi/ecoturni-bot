@@ -85,6 +85,9 @@ export function renderCalendarHtml(params: {
     .skip { background: #fde2e4; color: #9d0208; }
     .sched { background: #e9ecef; color: #495057; }
     .empty { text-align: center; color: var(--muted); padding: 24px; }
+    .rules { margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--border); }
+    .rules h2 { margin: 0 0 10px 0; font-size: 1.1rem; color: var(--primary); }
+    .rules-text { white-space: pre-wrap; word-break: break-word; font-family: inherit; font-size: 0.9rem; line-height: 1.5; background: #fafcfb; border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin: 0; }
     footer { margin-top: 16px; font-size: 0.8rem; color: var(--muted); text-align: right; }
     @media print {
       body { background: #fff; padding: 0; }
@@ -120,6 +123,14 @@ export function renderCalendarHtml(params: {
         ${rowsHtml}
       </tbody>
     </table>
+    ${
+      params.group.wasteRulesText
+        ? `<section class="rules">
+      <h2>Regolamento raccolta differenziata${params.group.municipality ? ` — ${escapeHtml(params.group.municipality)}` : ""}</h2>
+      <pre class="rules-text">${escapeHtml(params.group.wasteRulesText)}</pre>
+    </section>`
+        : ""
+    }
     <footer>Generato automaticamente da EcoTurni AI</footer>
   </div>
 </body>
