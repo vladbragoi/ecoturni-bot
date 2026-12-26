@@ -1635,4 +1635,192 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(futureShiftsAfterRejoin.length).toBeGreaterThan(0);
     expect(futureShiftsAfterRejoin.every((s) => s.householdId === hhMarco.id)).toBe(true);
   });
+
+  it("passes real calendarCoverageSummary and collectionRulesSummary to parseUserIntent", async () => {
+    const baseLlm = createMockLLM();
+    let capturedContext: Parameters<LLMClient["parseUserIntent"]>[0]["context"];
+    const llm: LLMClient = {
+      ...baseLlm,
+      async parseUserIntent(params) {
+        capturedContext = params.context;
+        return baseLlm.parseUserIntent(params);
+      },
+    };
+    const orchestrator = new BotOrchestrator(repo, llm, {
+      defaultTimezone: "Europe/Rome",
+      defaultReminderTime: "09:00",
+      publicBaseUrl: "https://ecoturni.example.com",
+      censusDmsPerTick: 3,
+    });
+    const adapter = new MockAdapter();
+    const fixedNow = new Date("2026-12-26T10:00:00Z");
+
+    const { group } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100996",
+      name: "EcoTurni Info",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    await repo.upsertParticipants(group.id, [
+      { externalUserId: "9101", displayName: "Marco" },
+    ]);
+    const marco = await repo.getMemberByExternalUser(group.id, "9101");
+    const hhMarco = await repo.createHousehold({
+      groupId: group.id,
+      label: "Marco",
+      participates: true,
+    });
+    await repo.assignMemberToHousehold({
+      memberId: marco!.id,
+      householdId: hhMarco.id,
+      participates: true,
+      isPrimaryContact: true,
+      censusStatus: "confirmed",
+    });
+
+    await repo.replaceMunicipalSchedule(
+      group.id,
+      [
+        { weekday: 0, binName: "Plastica", frequency: "weekly" },
+        { weekday: 3, binName: "Carta", frequency: "biweekly_even" },
+      ],
+      []
+    );
+    await repo.replaceFutureShifts(group.id, "2026-12-28", [
+      {
+        groupId: group.id,
+        shiftDate: "2026-12-28",
+        binName: "Plastica",
+        householdId: hhMarco.id,
+        status: "scheduled",
+        note: null,
+      },
+      {
+        groupId: group.id,
+        shiftDate: "2027-01-25",
+        binName: "Plastica",
+        householdId: hhMarco.id,
+        status: "scheduled",
+        note: null,
+      },
+    ]);
+    await repo.updateGroupOnboarding(group.id, {
+      onboardingState: "active",
+      municipality: "Verona (AMIA)",
+    });
+
+    await orchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "evt-cov-1",
+        chatId: "-100996",
+        chatName: "EcoTurni Info",
+        isGroup: true,
+        senderId: "9101",
+        senderName: "Marco",
+        text: "quanto dura il calendario?",
+        isMentioningBot: true,
+        isReplyToBot: false,
+        timestampIso: fixedNow.toISOString(),
+      },
+      adapter,
+      fixedNow
+    );
+
+    expect(capturedContext?.calendarCoverageSummary).toContain("dal 28/12/2026 al 25/01/2027");
+    expect(capturedContext?.calendarCoverageSummary).toContain("2 turni futuri");
+    expect(capturedContext?.collectionRulesSummary).toEqual([
+      "Lunedì: Plastica (ogni settimana)",
+      "Giovedì: Carta (settimane pari)",
+    ]);
+  });
+
+  it("auto-extends shifts when < 21 days remain, continues rotation, and notifies the group once", async () => {
+    const orchestrator = new BotOrchestrator(repo, createMockLLM(), {
+      defaultTimezone: "Europe/Rome",
+      defaultReminderTime: "09:00",
+      publicBaseUrl: "https://ecoturni.example.com",
+      censusDmsPerTick: 3,
+    });
+    const adapter = new MockAdapter();
+    const fixedNow = new Date("2026-12-26T07:00:00Z"); // 08:00 Rome (< 09:00 so no reminder fires)
+
+    const { group } = await repo.findOrCreateGroup({
+      channel: "whatsapp",
+      externalChatId: "120363997@g.us",
+      name: "EcoTurni Ext",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    await repo.upsertParticipants(group.id, [
+      { externalUserId: "u1", displayName: "Marco" },
+      { externalUserId: "u2", displayName: "Anna" },
+    ]);
+    const marco = await repo.getMemberByExternalUser(group.id, "u1");
+    const anna = await repo.getMemberByExternalUser(group.id, "u2");
+    const hhMarco = await repo.createHousehold({
+      groupId: group.id,
+      label: "Marco",
+      participates: true,
+    });
+    const hhAnna = await repo.createHousehold({
+      groupId: group.id,
+      label: "Anna",
+      participates: true,
+    });
+    await repo.assignMemberToHousehold({
+      memberId: marco!.id,
+      householdId: hhMarco.id,
+      participates: true,
+      isPrimaryContact: true,
+      censusStatus: "confirmed",
+    });
+    await repo.assignMemberToHousehold({
+      memberId: anna!.id,
+      householdId: hhAnna.id,
+      participates: true,
+      isPrimaryContact: true,
+      censusStatus: "confirmed",
+    });
+
+    await repo.replaceMunicipalSchedule(
+      group.id,
+      [{ weekday: 0, binName: "Plastica", frequency: "weekly" }],
+      []
+    );
+    await repo.replaceFutureShifts(group.id, "2026-12-28", [
+      {
+        groupId: group.id,
+        shiftDate: "2027-01-04",
+        binName: "Plastica",
+        householdId: hhMarco.id,
+        status: "scheduled",
+        note: null,
+      },
+    ]);
+    await repo.updateGroupOnboarding(group.id, {
+      onboardingState: "active",
+      municipality: "Verona (AMIA)",
+    });
+
+    const tick1 = await orchestrator.runScheduledTick(() => adapter, fixedNow);
+    expect(tick1.extendedGroups).toBe(1);
+    expect(adapter.groupMessages).toHaveLength(1);
+    const notice = adapter.groupMessages[0]!.text;
+    expect(notice).toContain("Nuova turnazione generata automaticamente");
+    expect(notice).toContain("11/01/2027");
+    expect(notice).toContain(`https://ecoturni.example.com/c/${group.publicToken}`);
+    expect(notice).toContain(`https://ecoturni.example.com/c/${group.publicToken}.ics`);
+
+    const extendedShifts = await repo.listUpcomingShifts(group.id, "2027-01-11", 5);
+    expect(extendedShifts.length).toBeGreaterThan(0);
+    expect(extendedShifts[0]?.shiftDate).toBe("2027-01-11");
+    expect(extendedShifts[0]?.householdId).toBe(hhAnna.id); // continued with next household!
+
+    const tick2 = await orchestrator.runScheduledTick(() => adapter, fixedNow);
+    expect(tick2.extendedGroups).toBe(0);
+    expect(adapter.groupMessages).toHaveLength(1); // no duplicate notice
+  });
 });

@@ -53,6 +53,22 @@ function truncatePreview(text: string, maxLen = 220): string {
   return `${compact.slice(0, maxLen - 1).trimEnd()}…`;
 }
 
+const RULE_FREQ_LABELS: Record<string, string> = {
+  weekly: "ogni settimana",
+  biweekly_even: "settimane pari",
+  biweekly_odd: "settimane dispari",
+};
+
+function formatCollectionRuleCompact(rule: {
+  weekday: number;
+  binName: string;
+  frequency: string;
+}): string {
+  const day = ITALIAN_WEEKDAYS[rule.weekday] ?? `Giorno ${rule.weekday}`;
+  const freq = RULE_FREQ_LABELS[rule.frequency] ?? rule.frequency;
+  return `${day}: ${rule.binName} (${freq})`;
+}
+
 function parsePendingAction(raw: string | null): PendingAction | null {
   if (!raw) return null;
   try {
@@ -630,20 +646,35 @@ export class BotOrchestrator {
 
     // Build compact real D1 context for accurate intent classification and grounded chat replies
     const { isoDate: todayIso } = getLocalDateTime(now, group.timezone);
-    const [households, upcomingShifts, hasPendingSwap] = await Promise.all([
-      this.repo.listHouseholds(group.id),
-      this.repo.listUpcomingShifts(group.id, todayIso, 8),
-      member?.householdId
-        ? this.repo
-            .findPendingSwapForTarget(group.id, member.householdId)
-            .then(Boolean)
-        : Promise.resolve(false),
-    ]);
+    const [households, upcomingShifts, shiftCoverage, collectionRules, hasPendingSwap] =
+      await Promise.all([
+        this.repo.listHouseholds(group.id),
+        this.repo.listUpcomingShifts(group.id, todayIso, 8),
+        this.repo.getUpcomingShiftCoverage(group.id, todayIso),
+        this.repo.listCollectionRules(group.id),
+        member?.householdId
+          ? this.repo
+              .findPendingSwapForTarget(group.id, member.householdId)
+              .then(Boolean)
+          : Promise.resolve(false),
+      ]);
 
     const activeHouseholds = households.filter((h) => h.participates);
     const senderHousehold = member?.householdId
       ? (households.find((h) => h.id === member.householdId) ?? null)
       : null;
+
+    let calendarCoverageSummary = "nessun turno futuro programmato";
+    if (shiftCoverage.count > 0 && shiftCoverage.firstDate && shiftCoverage.lastDate) {
+      const daysRemaining = Math.max(
+        0,
+        Math.floor(
+          (Date.parse(shiftCoverage.lastDate) - Date.parse(todayIso)) / 86400000
+        )
+      );
+      const weeksRemaining = Math.max(1, Math.round(daysRemaining / 7));
+      calendarCoverageSummary = `dal ${formatItalianDate(shiftCoverage.firstDate)} al ${formatItalianDate(shiftCoverage.lastDate)} (${shiftCoverage.count} turni futuri, circa ${weeksRemaining} settimane / ${daysRemaining} giorni rimanenti)`;
+    }
 
     const context: UserIntentContext = {
       todayLabel: formatItalianDateWithWeekday(todayIso),
@@ -661,6 +692,8 @@ export class BotOrchestrator {
       ),
       hasWasteRules: Boolean(group.wasteRulesText),
       pendingActionSummary: describePendingAction(group),
+      calendarCoverageSummary,
+      collectionRulesSummary: collectionRules.map(formatCollectionRuleCompact),
     };
 
     const intent = await this.llm.parseUserIntent({
@@ -1596,11 +1629,10 @@ export class BotOrchestrator {
       }
 
       // 3. Auto-extend calendar deterministically when < 21 days of upcoming shifts remain
-      const upcoming = await this.repo.listUpcomingShifts(group.id, todayIso, 100);
-      const lastShift = upcoming[upcoming.length - 1];
-      const daysRemaining = lastShift
+      const coverage = await this.repo.getUpcomingShiftCoverage(group.id, todayIso);
+      const daysRemaining = coverage.lastDate
         ? Math.floor(
-            (Date.parse(lastShift.shiftDate) - Date.parse(todayIso)) / 86400000
+            (Date.parse(coverage.lastDate) - Date.parse(todayIso)) / 86400000
           )
         : -1;
 
@@ -1612,11 +1644,11 @@ export class BotOrchestrator {
         const holidays = await this.repo.listHolidayOverrides(group.id);
 
         if (households.length > 0 && rules.length > 0) {
-          const nextStartMonday = lastShift
-            ? getNextMonday(lastShift.shiftDate, false)
+          const nextStartMonday = coverage.lastDate
+            ? getNextMonday(coverage.lastDate, false)
             : getNextMonday(todayIso, true);
-          const lastIdx = lastShift
-            ? households.findIndex((h) => h.id === lastShift.householdId)
+          const lastIdx = coverage.lastHouseholdId
+            ? households.findIndex((h) => h.id === coverage.lastHouseholdId)
             : -1;
           const nextIdx = lastIdx >= 0 ? (lastIdx + 1) % households.length : 0;
 
@@ -1632,6 +1664,21 @@ export class BotOrchestrator {
 
           await this.repo.replaceFutureShifts(group.id, nextStartMonday, newShifts);
           extendedGroups++;
+
+          if (newShifts.length > 0) {
+            const firstNewDate = newShifts[0]!.shiftDate;
+            const lastNewDate = newShifts[newShifts.length - 1]!.shiftDate;
+            const base = this.cfg.publicBaseUrl.replace(/\/+$/, "");
+            await adapter.sendMessage({
+              chatId: group.externalChatId,
+              text:
+                `📅 *Nuova turnazione generata automaticamente!*\n\n` +
+                `• Periodo aggiunto: dal *${formatItalianDate(firstNewDate)}* al *${formatItalianDate(lastNewDate)}*\n` +
+                `• Esposizioni programmate: *${newShifts.length}* su *${households.length}* nuclei attivi\n\n` +
+                `🌐 *Calendario Web / Stampa PDF:* ${base}/c/${group.publicToken}\n` +
+                `📲 *Abbonamento Google / Apple Calendar (.ics):* ${base}/c/${group.publicToken}.ics`,
+            });
+          }
         }
       }
     }

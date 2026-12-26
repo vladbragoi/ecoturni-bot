@@ -570,7 +570,7 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("routes parseUserIntent to fast llama-3.3-70b-instruct-fp8-fast with max_tokens 400, context, and replyToText", async () => {
+  it("routes parseUserIntent to fast llama-3.3-70b-instruct-fp8-fast with max_tokens 700, context, operating facts, and replyToText", async () => {
     const runMock = vi.fn(async (_model: string, _input: Record<string, unknown>) => ({
       choices: [
         {
@@ -613,6 +613,12 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
         upcomingShiftsSummary: ["Lunedì 28/12/2026: plastica (Rossi)"],
         hasWasteRules: true,
         pendingActionSummary: null,
+        calendarCoverageSummary:
+          "dal 28/12/2026 al 13/04/2027 (32 turni futuri, circa 15 settimane / 108 giorni rimanenti)",
+        collectionRulesSummary: [
+          "Lunedì: plastica (ogni settimana)",
+          "Martedì: carta (ogni settimana)",
+        ],
       },
     });
 
@@ -629,12 +635,23 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     expect(runMock).toHaveBeenCalledTimes(1);
     const [model, input] = runMock.mock.calls[0]!;
     expect(model).toBe("@cf/meta/llama-3.3-70b-instruct-fp8-fast");
-    expect(input.max_tokens).toBe(400);
+    expect(input.max_tokens).toBe(700);
     const messages = input.messages as Array<{ role: string; content: string }>;
     expect(messages[1]?.content).toContain("Verona (AMIA)");
     expect(messages[1]?.content).toContain("Parlo della raccolta carta");
     expect(messages[1]?.content).toContain("Lunedì 28/12/2026: plastica (Rossi)");
     expect(messages[1]?.content).toContain("Modifica in attesa di conferma: nessuna");
+    expect(messages[1]?.content).toContain(
+      "Copertura calendario attuale: dal 28/12/2026 al 13/04/2027 (32 turni futuri"
+    );
+    expect(messages[1]?.content).toContain(
+      "Regole raccolta configurate: Lunedì: plastica (ogni settimana) | Martedì: carta (ogni settimana)"
+    );
+    expect(messages[1]?.content).toContain("21 giorni");
+    expect(messages[1]?.content).toContain("12 nuove settimane");
+    expect(messages[1]?.content).toContain("ogni 15 minuti");
+    expect(messages[1]?.content).toContain("avviso nel gruppo");
+    expect(messages[1]?.content).toContain("100% deterministica");
   });
 
   it("includes pendingActionSummary in parseUserIntent prompt and accepts confirm_action / cancel_action", async () => {

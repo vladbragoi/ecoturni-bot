@@ -140,6 +140,8 @@ export interface UserIntentContext {
   upcomingShiftsSummary: string[];
   hasWasteRules: boolean;
   pendingActionSummary: string | null;
+  calendarCoverageSummary?: string | null;
+  collectionRulesSummary?: string[];
 }
 
 export interface LLMClient {
@@ -835,8 +837,8 @@ export class FreeLLMRouter implements LLMClient {
       "Non inventare mai date o turni: per turni usa sempre gli intenti dedicati (today_shift, next_shift, my_next_shift, upcoming_shifts). " +
       "Se l'utente chiede di essere rimosso, tolto, escluso dal calendario/turni o di aggiungersi/partecipare/cambiare nucleo, usa SEMPRE census_update (anche se onboardingState='active'; NON rifiutare mai queste richieste in chat). " +
       "Usa help SOLO se l'utente chiede esplicitamente cosa sai fare o l'elenco dei comandi. " +
-      "Per saluti, ringraziamenti o domande informative generiche sul gruppo (es. orario promemoria, comune configurato), " +
-      "usa chat e scrivi una conversationalReply breve, cordiale e basata solo sui dati di contesto forniti.";
+      "Per saluti, ringraziamenti o domande su come funziona EcoTurni, durata del calendario attuale, aggiornamenti automatici, generazione turni o promemoria (es. orario promemoria, comune configurato), " +
+      "usa chat e scrivi una conversationalReply precisa, chiara e basata ESCLUSIVAMENTE sui dati in 'Contesto gruppo' e 'Funzionamento reale di EcoTurni': non dire mai 'non ho informazioni' se il dato e nel contesto e non inventare sincronizzazioni automatiche con il Comune.";
 
     const contextLines = params.context
       ? [
@@ -850,8 +852,20 @@ export class FreeLLMRouter implements LLMClient {
           `- Modifica in attesa di conferma: ${params.context.pendingActionSummary ?? "nessuna"}`,
           `- Mittente: ${params.context.senderName} (nucleo: ${params.context.senderHouseholdLabel ?? "non assegnato"})`,
           `- Nuclei attivi: ${params.context.activeHouseholds.join(", ") || "(nessuno)"}`,
+          params.context.calendarCoverageSummary
+            ? `- Copertura calendario attuale: ${params.context.calendarCoverageSummary}`
+            : "",
+          params.context.collectionRulesSummary &&
+          params.context.collectionRulesSummary.length > 0
+            ? `- Regole raccolta configurate: ${params.context.collectionRulesSummary.join(" | ")}`
+            : "",
           `- Prossimi turni noti: ${params.context.upcomingShiftsSummary.join(" | ") || "(nessuno)"}`,
-        ]
+          `Funzionamento reale di EcoTurni:`,
+          `- Generazione turni: 100% deterministica (non AI), rotazione settimanale equa (1 settimana = 1 nucleo familiare tra i soli nuclei partecipanti; coppie/famiglie nello stesso nucleo fanno 1 solo turno) seguendo le regole configurate del Comune (settimanali, settimane ISO pari/dispari e festivita salvate).`,
+          `- Durata e rinnovo automatico: alla configurazione iniziale genera almeno 16 settimane (o 2 settimane per nucleo). Un controllo automatico gira ogni 15 minuti e, quando restano meno di 21 giorni di turni programmati, estende automaticamente il calendario aggiungendo almeno 12 nuove settimane (continuando dal nucleo successivo in rotazione) e invia un avviso nel gruppo con i link aggiornati.`,
+          `- Aggiornamenti: scambi turno, aggiunte/rimozioni di partecipanti o riconfigurazioni confermate aggiornano subito il database, la pagina web (cache 1 min) e il feed .ics (cache 5 min; Google/Apple Calendar ricaricano l'abbonamento .ics periodicamente). EcoTurni NON scarica da solo cambi di calendario dal Comune: se il Comune cambia giorni/volantino, basta inviare il nuovo PDF/foto o testo in chat e confermare.`,
+          `- Promemoria: controllati ogni 15 minuti; nei giorni con raccolta prevista, a partire dall'orario promemoria configurato (${params.context.reminderTime}, fuso ${params.context.timezone}), EcoTurni invia un promemoria nel gruppo taggando i referenti del nucleo di turno (una volta al giorno).`,
+        ].filter(Boolean)
       : [];
 
     const prompt = [
@@ -883,7 +897,7 @@ export class FreeLLMRouter implements LLMClient {
       "- municipal_schedule: invia o aggiorna giorni/bidoni/volantino del calendario comunale",
       "- confirm_schedule: alias di confirm_action per confermare il calendario comunale proposto",
       "- help: SOLO se chiede esplicitamente cosa sa fare il bot o la lista comandi",
-      "- chat: saluti, ringraziamenti o domande generiche sul gruppo/orari/comune (fornisci conversationalReply breve e utile in italiano)",
+      "- chat: saluti, ringraziamenti o domande generiche sul gruppo/orari/comune/funzionamento di EcoTurni (fornisci conversationalReply precisa, chiara e basata sui dati reali forniti)",
       "- unknown: altro non classificabile (fornisci conversationalReply breve e cortese in italiano)",
     ]
       .filter(Boolean)
@@ -894,7 +908,7 @@ export class FreeLLMRouter implements LLMClient {
       prompt,
       media: params.media,
       jsonSchema: INTENT_JSON_SCHEMA,
-      maxTokens: 400,
+      maxTokens: 700,
     });
     return validateUserIntent(extractJsonObject(raw));
   }

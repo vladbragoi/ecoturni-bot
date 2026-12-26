@@ -19,6 +19,13 @@ import type {
 import type { ChannelName, GroupParticipant } from "../types/channel.js";
 import { addDays, formatIsoDate, parseIsoDate } from "../calendar/engine.js";
 
+export interface ShiftCoverageSummary {
+  count: number;
+  firstDate: string | null;
+  lastDate: string | null;
+  lastHouseholdId: string | null;
+}
+
 function randomToken(bytesLength = 16): string {
   const bytes = new Uint8Array(bytesLength);
   crypto.getRandomValues(bytes);
@@ -645,6 +652,46 @@ export class CondoRepository {
       note: r.note ? String(r.note) : null,
       householdLabel: String(r.household_label),
     }));
+  }
+
+  async getUpcomingShiftCoverage(
+    groupId: string,
+    fromDateIso: string
+  ): Promise<ShiftCoverageSummary> {
+    const agg = await this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt, MIN(shift_date) AS first_date, MAX(shift_date) AS last_date
+         FROM shifts
+         WHERE group_id = ? AND shift_date >= ?`
+      )
+      .bind(groupId, fromDateIso)
+      .first<Record<string, unknown>>();
+
+    const count = Number(agg?.cnt ?? 0);
+    const firstDate = agg?.first_date ? String(agg.first_date) : null;
+    const lastDate = agg?.last_date ? String(agg.last_date) : null;
+
+    if (count === 0) {
+      return { count: 0, firstDate: null, lastDate: null, lastHouseholdId: null };
+    }
+
+    const lastRow = await this.db
+      .prepare(
+        `SELECT household_id
+         FROM shifts
+         WHERE group_id = ? AND shift_date >= ?
+         ORDER BY shift_date DESC, bin_name DESC
+         LIMIT 1`
+      )
+      .bind(groupId, fromDateIso)
+      .first<Record<string, unknown>>();
+
+    return {
+      count,
+      firstDate,
+      lastDate,
+      lastHouseholdId: lastRow?.household_id ? String(lastRow.household_id) : null,
+    };
   }
 
   async getNextShiftForHousehold(

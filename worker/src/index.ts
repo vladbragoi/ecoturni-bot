@@ -108,7 +108,7 @@ app.get("/c/:tokenWithExt", async (c) => {
   }
 
   const { isoDate: todayIso } = getLocalDateTime(new Date(), group.timezone);
-  const shifts = await repo.listUpcomingShifts(group.id, todayIso, 150);
+  const shifts = await repo.listUpcomingShifts(group.id, todayIso, 250);
 
   if (isIcs) {
     const ics = generateIcalFeed(group, shifts);
