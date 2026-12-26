@@ -2235,4 +2235,59 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     const annaContacts = await repo.getHouseholdContacts(annaHh.id);
     expect(annaContacts.map((c) => c.externalUserId)).toEqual(["u-anna"]);
   });
+
+  it("reports a clear timeout message instead of unreadable-calendar when extractExistingCalendar times out", async () => {
+    const adapter = new MockAdapter();
+    const { group } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100999888",
+      name: "EcoTurni Timeout",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+
+    const baseLlm = createMockLLM();
+    const timeoutLlm: LLMClient = {
+      ...baseLlm,
+      async extractExistingCalendar() {
+        const err = new Error("The operation was aborted due to timeout");
+        err.name = "TimeoutError";
+        throw err;
+      },
+    };
+    const timeoutOrchestrator = new BotOrchestrator(repo, timeoutLlm, {
+      defaultTimezone: "Europe/Rome",
+      defaultReminderTime: "09:00",
+      publicBaseUrl: "https://ecoturni.example.com",
+      censusDmsPerTick: 3,
+    });
+
+    await timeoutOrchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "imp-to-1",
+        chatId: group.externalChatId,
+        chatName: group.name,
+        isGroup: true,
+        senderId: "u-1",
+        senderName: "Mario",
+        text: "Importa questo calendario",
+        isMentioningBot: true,
+        isReplyToBot: false,
+        media: {
+          kind: "document",
+          mimeType: "application/pdf",
+          dataBase64: "JVBERi0xLjQK",
+          filename: "turni.pdf",
+        },
+        timestampIso: "2026-12-26T19:53:00.000Z",
+      },
+      adapter
+    );
+
+    const reply = adapter.groupMessages.at(-1)?.text ?? "";
+    expect(reply).toContain("ha impiegato troppo tempo");
+    expect(reply).not.toContain("Non sono riuscito a leggere in modo affidabile");
+  });
 });

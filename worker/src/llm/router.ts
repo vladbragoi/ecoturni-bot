@@ -271,6 +271,9 @@ export interface LLMClient {
 
 export interface WorkersAiRunner {
   run(model: string, input: Record<string, unknown>): Promise<unknown>;
+  toMarkdown?(
+    files: Array<{ name: string; blob: Blob }>
+  ): Promise<Array<{ format: string; data?: string; error?: string }>>;
 }
 
 export interface LLMRouterConfig {
@@ -525,9 +528,36 @@ export class FreeLLMRouter implements LLMClient {
             ? 10_000
             : 8_000;
 
-      let resp: Response;
+      let data: {
+        model?: string;
+        choices?: Array<{
+          finish_reason?: string | null;
+          message?: { content?: unknown; reasoning?: unknown };
+        }>;
+      };
       try {
-        resp = await sendRequest(useEnhancedOptions, timeoutMs);
+        const resp = await sendRequest(useEnhancedOptions, timeoutMs);
+        if (!resp.ok) {
+          const errBody = await resp.text();
+          if (
+            useEnhancedOptions &&
+            (resp.status === 400 ||
+              resp.status === 404 ||
+              resp.status === 429 ||
+              resp.status >= 500)
+          ) {
+            console.warn(
+              JSON.stringify({
+                message: "openrouter_retry_status",
+                status: resp.status,
+                body: errBody.slice(0, 150),
+              })
+            );
+            continue;
+          }
+          throw new Error(`OpenRouter HTTP ${resp.status}: ${errBody.slice(0, 200)}`);
+        }
+        data = (await resp.json()) as typeof data;
       } catch (err) {
         const isTimeout =
           (err instanceof Error &&
@@ -548,34 +578,6 @@ export class FreeLLMRouter implements LLMClient {
         throw err;
       }
 
-      if (!resp.ok) {
-        const errBody = await resp.text();
-        if (
-          useEnhancedOptions &&
-          (resp.status === 400 ||
-            resp.status === 404 ||
-            resp.status === 429 ||
-            resp.status >= 500)
-        ) {
-          console.warn(
-            JSON.stringify({
-              message: "openrouter_retry_status",
-              status: resp.status,
-              body: errBody.slice(0, 150),
-            })
-          );
-          continue;
-        }
-        throw new Error(`OpenRouter HTTP ${resp.status}: ${errBody.slice(0, 200)}`);
-      }
-
-      const data = (await resp.json()) as {
-        model?: string;
-        choices?: Array<{
-          finish_reason?: string | null;
-          message?: { content?: unknown; reasoning?: unknown };
-        }>;
-      };
       const choice = data.choices?.[0];
       const content = extractOpenRouterContent(choice?.message?.content);
       if (!content) {
@@ -639,7 +641,11 @@ export class FreeLLMRouter implements LLMClient {
     const models = isImage
       ? [...new Set([this.workersAiModel, this.workersAiFallbackModel])]
       : [...new Set([this.workersAiTextModel, this.workersAiFallbackModel])];
-    const timeoutsMs = isImage ? [14_000, 9_000] : [10_000, 8_000];
+    const timeoutsMs = isImage
+      ? [14_000, 9_000]
+      : (params.maxTokens ?? 2048) >= 3000
+        ? [18_000, 14_000]
+        : [10_000, 8_000];
     let lastError: unknown;
 
     for (let i = 0; i < models.length; i++) {
@@ -712,6 +718,73 @@ export class FreeLLMRouter implements LLMClient {
       : new Error("Workers AI returned empty content");
   }
 
+  private async convertDocumentToMarkdown(
+    media: MediaAttachment
+  ): Promise<string | null> {
+    if (!this.workersAi?.toMarkdown) {
+      return null;
+    }
+    const filename = media.filename || "document.pdf";
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const bin = atob(media.dataBase64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) {
+        bytes[i] = bin.charCodeAt(i);
+      }
+      const blob = new Blob([bytes], {
+        type: media.mimeType || "application/pdf",
+      });
+      const res = await Promise.race([
+        this.workersAi.toMarkdown([{ name: filename, blob }]),
+        new Promise<never>((_, reject) => {
+          timeoutHandle = setTimeout(
+            () => reject(new Error("Workers AI toMarkdown timed out after 8s")),
+            8_000
+          );
+        }),
+      ]);
+      const entry = Array.isArray(res) ? res[0] : undefined;
+      if (
+        entry &&
+        entry.format !== "error" &&
+        typeof entry.data === "string" &&
+        entry.data.trim().length >= 20
+      ) {
+        const markdown = entry.data.trim();
+        console.log(
+          JSON.stringify({
+            message: "workers_ai_pdf_markdown_succeeded",
+            filename,
+            chars: markdown.length,
+          })
+        );
+        return markdown.slice(0, 24_000);
+      }
+      console.warn(
+        JSON.stringify({
+          message: "workers_ai_pdf_markdown_failed",
+          filename,
+          error: entry?.error ?? "empty_markdown",
+        })
+      );
+      return null;
+    } catch (err) {
+      console.warn(
+        JSON.stringify({
+          message: "workers_ai_pdf_markdown_failed",
+          filename,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+      return null;
+    } finally {
+      if (timeoutHandle !== undefined) {
+        clearTimeout(timeoutHandle);
+      }
+    }
+  }
+
   private async generate(params: {
     systemInstruction: string;
     prompt: string;
@@ -725,9 +798,11 @@ export class FreeLLMRouter implements LLMClient {
       );
     }
 
+    const isDocument = params.media?.kind === "document";
     const canUseWorkersAi = Boolean(
-      this.workersAi && params.media?.kind !== "document"
+      this.workersAi && (!isDocument || typeof this.workersAi.toMarkdown === "function")
     );
+    const hasFallback = Boolean(canUseWorkersAi || this.openRouterApiKey);
 
     if (this.geminiApiKey) {
       try {
@@ -737,14 +812,41 @@ export class FreeLLMRouter implements LLMClient {
           JSON.stringify({
             message: "gemini_call_failed",
             error: err instanceof Error ? err.message : String(err),
-            fallbackAvailable: Boolean(canUseWorkersAi || this.openRouterApiKey),
+            fallbackAvailable: hasFallback,
           })
         );
-        if (!canUseWorkersAi && !this.openRouterApiKey) throw err;
+        if (!hasFallback) throw err;
       }
     }
 
-    if (canUseWorkersAi) {
+    if (isDocument && params.media && this.workersAi?.toMarkdown) {
+      const pdfMarkdown = await this.convertDocumentToMarkdown(params.media);
+      if (pdfMarkdown) {
+        const enrichedPrompt = `${params.prompt}\n\nContenuto estratto dal documento PDF:\n${pdfMarkdown}`;
+        try {
+          return await this.callWorkersAi({
+            ...params,
+            prompt: enrichedPrompt,
+            media: undefined,
+          });
+        } catch (err) {
+          console.error(
+            JSON.stringify({
+              message: "workers_ai_call_failed",
+              error: err instanceof Error ? err.message : String(err),
+              fallbackAvailable: Boolean(this.openRouterApiKey),
+            })
+          );
+          if (!this.openRouterApiKey) throw err;
+          return this.callOpenRouter({
+            systemInstruction: params.systemInstruction,
+            prompt: enrichedPrompt,
+            media: undefined,
+            jsonSchema: params.jsonSchema,
+          });
+        }
+      }
+    } else if (canUseWorkersAi) {
       try {
         return await this.callWorkersAi(params);
       } catch (err) {
@@ -850,6 +952,7 @@ export class FreeLLMRouter implements LLMClient {
       "4) weeklyAssignments: se il calendario assegna intere settimane a un nucleo (es. 'Dal 05/01 al 11/01: Fam. Rossi' o 'Settimana 1: Int. 2'), inserisci weekStartDate in YYYY-MM-DD (il lunedi o data iniziale della settimana) e householdLabel; " +
       "5) rules e holidays: solo se sul foglio compaiono anche i giorni fissi di raccolta del Comune o eccezioni/festivita, altrimenti lascia array vuoti []. " +
       "Risolvi le date senza anno in base a todayIso/currentYear (es. se todayIso e fine dicembre 2026 e vedi '05/01', usa '2027-01-05'). " +
+      "L'input puo includere una tabella Markdown estratta da un PDF (colonne con date/settimane, bidoni e nomi dei condomini/nuclei): estrai TUTTE le righe con date/settimane e nomi esattamente come riportate. " +
       "Rispondi ESCLUSIVAMENTE in JSON conforme allo schema.";
 
     const prompt = [

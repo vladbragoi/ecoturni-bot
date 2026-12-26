@@ -910,4 +910,196 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     expect(intentPrompt).toContain("import_calendar");
     expect(intentPrompt).toContain("/importa");
   });
+
+  it("converts PDF documents via Workers AI toMarkdown and runs fast llama-3.3-70b without calling OpenRouter", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const toMarkdownMock = vi.fn(async (files: Array<{ name: string; blob: Blob }>) => {
+      expect(files[0]?.name).toBe("turni.pdf");
+      return [
+        {
+          format: "markdown",
+          data: "| Data | Frazione | Nucleo |\n| --- | --- | --- |\n| 28/12/2026 | Umido | Famiglia Rossi |\n| 30/12/2026 | Plastica | Sig. Bianchi |",
+        },
+      ];
+    });
+    const runMock = vi.fn(async (model: string, input: Record<string, unknown>) => {
+      expect(model).toBe("@cf/meta/llama-3.3-70b-instruct-fp8-fast");
+      const userText = String(
+        (input.messages as Array<{ content: string }>)[1]?.content ?? ""
+      );
+      expect(userText).toContain("Contenuto estratto dal documento PDF:");
+      expect(userText).toContain("Famiglia Rossi");
+      return {
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                municipality: "Verona",
+                households: ["Famiglia Rossi", "Sig. Bianchi"],
+                rules: [],
+                holidays: [],
+                explicitShifts: [
+                  {
+                    shiftDate: "2026-12-28",
+                    binName: "Umido",
+                    householdLabel: "Famiglia Rossi",
+                    note: null,
+                  },
+                  {
+                    shiftDate: "2026-12-30",
+                    binName: "Plastica",
+                    householdLabel: "Sig. Bianchi",
+                    note: null,
+                  },
+                ],
+                weeklyAssignments: [],
+              }),
+            },
+          },
+        ],
+      };
+    });
+
+    const router = new FreeLLMRouter({
+      workersAi: { run: runMock, toMarkdown: toMarkdownMock },
+      openRouterApiKey: "test-or-key",
+    });
+
+    const extracted = await router.extractExistingCalendar({
+      messageText: "Importa questo calendario",
+      currentYear: 2026,
+      todayIso: "2026-12-26",
+      media: {
+        kind: "document",
+        mimeType: "application/pdf",
+        dataBase64: "JVBERi0xLjQK",
+        filename: "turni.pdf",
+      },
+    });
+
+    expect(toMarkdownMock).toHaveBeenCalledTimes(1);
+    expect(runMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(extracted.households).toEqual(["Famiglia Rossi", "Sig. Bianchi"]);
+    expect(extracted.explicitShifts).toHaveLength(2);
+  });
+
+  it("falls back to OpenRouter file-parser when Workers AI toMarkdown returns empty or error", async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      new Response(
+        JSON.stringify({
+          model: "meta-llama/llama-3.3-70b-instruct:free",
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  municipality: "Verona",
+                  households: ["Famiglia Rossi"],
+                  rules: [],
+                  holidays: [],
+                  explicitShifts: [
+                    {
+                      shiftDate: "2026-12-28",
+                      binName: "Umido",
+                      householdLabel: "Famiglia Rossi",
+                      note: null,
+                    },
+                  ],
+                  weeklyAssignments: [],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const router = new FreeLLMRouter({
+      workersAi: {
+        run: vi.fn(),
+        toMarkdown: vi.fn(async () => [{ format: "error", error: "scanned_pdf" }]),
+      },
+      openRouterApiKey: "test-or-key",
+    });
+
+    const extracted = await router.extractExistingCalendar({
+      messageText: "Importa questo calendario",
+      currentYear: 2026,
+      todayIso: "2026-12-26",
+      media: {
+        kind: "document",
+        mimeType: "application/pdf",
+        dataBase64: "JVBERi0xLjQK",
+        filename: "scan.pdf",
+      },
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(String(fetchMock.mock.calls[0]![1]?.body));
+    expect(body.plugins).toEqual([
+      { id: "file-parser", pdf: { engine: "cloudflare-ai" } },
+      { id: "response-healing" },
+    ]);
+    expect(extracted.explicitShifts).toHaveLength(1);
+  });
+
+  it("retries OpenRouter attempt 2 when resp.json() throws a TimeoutError", async () => {
+    let calls = 0;
+    const fetchMock = vi.fn(async () => {
+      calls++;
+      if (calls === 1) {
+        const timeoutErr = new Error("The operation was aborted due to timeout");
+        timeoutErr.name = "TimeoutError";
+        return {
+          ok: true,
+          status: 200,
+          json: async () => {
+            throw timeoutErr;
+          },
+        } as unknown as Response;
+      }
+      return new Response(
+        JSON.stringify({
+          model: "google/gemma-3-27b-it:free",
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  municipality: "Verona",
+                  households: ["Famiglia Rossi"],
+                  rules: [],
+                  holidays: [],
+                  explicitShifts: [
+                    {
+                      shiftDate: "2026-12-28",
+                      binName: "Umido",
+                      householdLabel: "Famiglia Rossi",
+                      note: null,
+                    },
+                  ],
+                  weeklyAssignments: [],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const router = new FreeLLMRouter({ openRouterApiKey: "test-or-key" });
+    const extracted = await router.extractExistingCalendar({
+      messageText: "Importa",
+      currentYear: 2026,
+      todayIso: "2026-12-26",
+    });
+
+    expect(calls).toBe(2);
+    expect(extracted.households).toEqual(["Famiglia Rossi"]);
+  });
 });

@@ -1874,6 +1874,16 @@ export class BotOrchestrator {
           error: msg,
         })
       );
+      const isTimeout =
+        (err instanceof Error &&
+          (err.name === "TimeoutError" || err.name === "AbortError")) ||
+        /timeout|aborted/i.test(msg);
+      if (isTimeout) {
+        return "⏱️ Il modello AI gratuito ha impiegato troppo tempo a leggere il calendario. Riprova tra qualche secondo (oppure incolla il testo dopo `/importa`)!";
+      }
+      if (msg.includes("HTTP 429")) {
+        return "⚠️ Limite temporaneo del modello AI raggiunto (429). Riprova tra un minuto.";
+      }
       return (
         "⚠️ Non sono riuscito a leggere in modo affidabile il calendario inviato.\n" +
         "Assicurati che contenga almeno i *nomi dei nuclei/condomini* e le *date o settimane* (foto nitida, PDF leggibile o elenco testuale) e riprova!"
