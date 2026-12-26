@@ -151,11 +151,30 @@ function createMockLLM(): LLMClient {
       if (hasPendingSwapForUser && /^(accetto|ok accetto|va bene|si|sì)$/.test(lower.trim())) {
         return { ...base, intent: "accept_swap" };
       }
+      if (
+        context?.pendingActionSummary &&
+        /\b(confermo|procedi|ok salva)\b/i.test(lower)
+      ) {
+        return { ...base, intent: "confirm_action" };
+      }
+      if (
+        context?.pendingActionSummary &&
+        /\b(annulla|lascia stare|non modificare)\b/i.test(lower)
+      ) {
+        return { ...base, intent: "cancel_action" };
+      }
       if (lower.includes("scambi")) {
         return { ...base, intent: "request_swap" };
       }
       if (lower.includes("tetrapak") || lower.includes("dove")) {
         return { ...base, intent: "waste_question", wasteItemQuery: messageText };
+      }
+      if (lower.includes("aggiorna il regolamento")) {
+        return {
+          ...base,
+          intent: "update_regulation",
+          regulationText: messageText,
+        };
       }
       if (lower.includes("tutto il regolamento") || lower.includes("regolamento completo")) {
         return { ...base, intent: "regulation_full" };
@@ -463,6 +482,7 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
         reminderTime: "09:00",
         onboardingState: "active",
         pendingScheduleJson: null,
+        pendingActionJson: null,
         wasteRulesText: null,
         wasteRulesSummary: null,
         lastReminderDate: null,
@@ -631,7 +651,7 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(adapter.groupMessages[0]?.text).toContain("regole locali");
   });
 
-  it("supports /comune and /regolamento text updates without altering active onboarding state", async () => {
+  it("supports /comune and /regolamento text updates only after explicit confirmation without altering active onboarding state", async () => {
     const adapter = new MockAdapter();
     const { group } = await repo.findOrCreateGroup({
       channel: "telegram",
@@ -642,6 +662,7 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     });
     await repo.updateGroupOnboarding(group.id, { onboardingState: "active" });
 
+    // 1. /comune stages confirmation without mutating D1 yet
     await orchestrator.handleEvent(
       {
         type: "message",
@@ -659,6 +680,32 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
       adapter
     );
 
+    const stagedMuni = await repo.getGroupById(group.id);
+    expect(stagedMuni?.municipality).toBeNull();
+    expect(stagedMuni?.pendingActionJson).toContain("update_municipality");
+    expect(adapter.groupMessages[0]?.text).toContain("Conferma cambio comune");
+
+    // Confirm /comune
+    await orchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "evt-comune-confirm",
+        chatId: "-100666",
+        isGroup: true,
+        senderId: "4001",
+        senderName: "Elena",
+        text: "/confermo",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: "2026-01-05T08:04:30.000Z",
+      },
+      adapter
+    );
+    expect((await repo.getGroupById(group.id))?.municipality).toBe("Verona (AMIA)");
+    expect((await repo.getGroupById(group.id))?.pendingActionJson).toBeNull();
+
+    // 2. /regolamento stages confirmation without mutating D1 yet
     await orchestrator.handleEvent(
       {
         type: "message",
@@ -676,14 +723,38 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
       adapter
     );
 
+    const stagedReg = await repo.getGroupById(group.id);
+    expect(stagedReg?.wasteRulesText).toBeNull();
+    expect(stagedReg?.pendingActionJson).toContain("update_regulation");
+    expect(adapter.groupMessages[2]?.text).toContain("Conferma aggiornamento regolamento");
+
+    // Confirm /regolamento
+    await orchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "evt-reg-confirm",
+        chatId: "-100666",
+        isGroup: true,
+        senderId: "4001",
+        senderName: "Elena",
+        text: "/confermo",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: "2026-01-05T08:05:30.000Z",
+      },
+      adapter
+    );
+
     const updated = await repo.getGroupById(group.id);
     expect(updated?.onboardingState).toBe("active");
     expect(updated?.municipality).toBe("Verona (AMIA)");
     expect(updated?.wasteRulesText).toContain("Tubetto dentifricio vuoto");
-    expect(adapter.groupMessages).toHaveLength(2);
+    expect(updated?.pendingActionJson).toBeNull();
+    expect(adapter.groupMessages).toHaveLength(4);
   });
 
-  it("routes a PDF with regulation caption to extractWasteRegulation without overwriting active schedule", async () => {
+  it("stages a PDF with regulation caption for confirmation before saving without overwriting active schedule", async () => {
     const adapter = new MockAdapter();
     const { group } = await repo.findOrCreateGroup({
       channel: "telegram",
@@ -717,12 +788,40 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
       adapter
     );
 
+    const staged = await repo.getGroupById(group.id);
+    expect(staged?.onboardingState).toBe("active");
+    expect(staged?.municipality).toBeNull();
+    expect(staged?.wasteRulesText).toBeNull();
+    expect(staged?.pendingScheduleJson).toBeNull();
+    expect(staged?.pendingActionJson).toContain("update_regulation");
+    expect(adapter.groupMessages[0]?.text).toContain("Conferma aggiornamento regolamento");
+    expect(adapter.groupMessages[0]?.text).toContain("Verona (AMIA)");
+
+    // Confirm via natural language
+    await orchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "evt-reg-pdf-confirm",
+        chatId: "-100555",
+        isGroup: true,
+        senderId: "4002",
+        senderName: "Marco",
+        text: "Sì, confermo",
+        isMentioningBot: true,
+        isReplyToBot: false,
+        timestampIso: "2026-01-05T08:06:30.000Z",
+      },
+      adapter
+    );
+
     const updated = await repo.getGroupById(group.id);
     expect(updated?.onboardingState).toBe("active");
     expect(updated?.municipality).toBe("Verona (AMIA)");
     expect(updated?.wasteRulesText).toContain("Multi Plastica e Metalli");
     expect(updated?.pendingScheduleJson).toBeNull();
-    expect(adapter.groupMessages[0]?.text).toContain("Verona (AMIA)");
+    expect(updated?.pendingActionJson).toBeNull();
+    expect(adapter.groupMessages[1]?.text).toContain("Verona (AMIA)");
   });
 
   it("calls classifyWasteItem directly without parseUserIntent when replying to a photo with 'dove posso buttarlo?'", async () => {
@@ -1035,7 +1134,7 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect((await repo.getGroupById(group.id))?.wasteRulesText).toBe(originalRules);
     expect(adapter.groupMessages[5]?.text).toContain("/regolamento aggiorna");
 
-    // Explicit aggiorna updates wasteRulesText and clears cached summary
+    // Explicit aggiorna MUST stage pendingActionJson first without overwriting D1 or clearing cache
     const updatedRules = "CARTA: solo cartone pulito.\nPLASTICA: solo bottiglie.";
     await spyOrchestrator.handleEvent(
       {
@@ -1054,9 +1153,33 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
       adapter
     );
 
+    const stagedUpdate = await repo.getGroupById(group.id);
+    expect(stagedUpdate?.wasteRulesText).toBe(originalRules);
+    expect(stagedUpdate?.wasteRulesSummary).not.toBeNull();
+    expect(stagedUpdate?.pendingActionJson).toContain("update_regulation");
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Conferma aggiornamento regolamento");
+
+    await spyOrchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "evt-explicit-update-confirm",
+        chatId: "-100992",
+        isGroup: true,
+        senderId: "6002",
+        senderName: "V",
+        text: "/confermo",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: "2026-12-26T07:47:30.000Z",
+      },
+      adapter
+    );
+
     const afterUpdate = await repo.getGroupById(group.id);
     expect(afterUpdate?.wasteRulesText).toBe(updatedRules);
     expect(afterUpdate?.wasteRulesSummary).toBeNull();
+    expect(afterUpdate?.pendingActionJson).toBeNull();
   });
 
   it("routes all natural-language actions via parseUserIntent with real context while executing slash commands deterministically in group and DM", async () => {
@@ -1184,9 +1307,16 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(adapter.groupMessages.at(-1)?.text).toContain("Martedì 29/12/2026");
     expect(adapter.groupMessages.at(-1)?.text).toContain("carta");
 
-    // 5. Natural language: update municipality
+    // 5. Natural language: update municipality MUST stage first, then confirm
     await sendGroup("nl-comune", "Imposta il comune a Verona (AMIA)", true);
+    expect((await repo.getGroupById(group.id))?.municipality).toBeNull();
+    expect((await repo.getGroupById(group.id))?.pendingActionJson).toContain("update_municipality");
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Conferma cambio comune");
+
+    await sendGroup("nl-comune-confirm", "Sì, confermo", true);
+    expect(lastContext?.pendingActionSummary).toContain("Verona (AMIA)");
     expect((await repo.getGroupById(group.id))?.municipality).toBe("Verona (AMIA)");
+    expect((await repo.getGroupById(group.id))?.pendingActionJson).toBeNull();
     expect(adapter.groupMessages.at(-1)?.text).toContain("Verona (AMIA)");
 
     // 6. Natural language: census status
@@ -1205,8 +1335,121 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(adapter.groupMessages.at(-1)?.text).toContain("Dimmi pure");
     expect(adapter.groupMessages.at(-1)?.text).not.toContain("/prossimi");
 
-    // 9. Natural language: start census
+    // 9. Natural language: start census on active group MUST stage first, then confirm
     await sendGroup("nl-census", "Avvia il censimento", true);
+    expect((await repo.getGroupById(group.id))?.onboardingState).toBe("active");
+    expect((await repo.getGroupById(group.id))?.pendingActionJson).toContain("restart_census");
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Conferma riavvio censimento");
+
+    await sendGroup("nl-census-confirm", "Sì, procedi", true);
     expect((await repo.getGroupById(group.id))?.onboardingState).toBe("census_in_progress");
+    expect((await repo.getGroupById(group.id))?.pendingActionJson).toBeNull();
+  });
+
+  it("cancels staged regulation, municipality, census restart, and active schedule reconfiguration leaving D1 unchanged", async () => {
+    const adapter = new MockAdapter();
+    const fixedNow = new Date("2026-12-26T12:00:00Z");
+    const { group } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100994",
+      name: "EcoTurni Cancel",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    const originalRules = "CARTA: scatole.\nUMIDO: scarti alimentari.";
+    await repo.updateGroupOnboarding(group.id, {
+      onboardingState: "active",
+      municipality: "Verona (AMIA)",
+      wasteRulesText: originalRules,
+    });
+    const hh = await repo.createHousehold({
+      groupId: group.id,
+      label: "Famiglia Verdi",
+      participates: true,
+    });
+    await repo.replaceFutureShifts(group.id, "2026-12-28", [
+      {
+        groupId: group.id,
+        shiftDate: "2026-12-28",
+        binName: "Organico",
+        householdId: hh.id,
+        status: "scheduled",
+        note: null,
+      },
+    ]);
+
+    const sendGroup = (id: string, text: string, isMentioningBot = false) =>
+      orchestrator.handleEvent(
+        {
+          type: "message",
+          channel: "telegram",
+          eventId: id,
+          chatId: "-100994",
+          chatName: "EcoTurni Cancel",
+          isGroup: true,
+          senderId: "8001",
+          senderName: "Giulia",
+          text,
+          isMentioningBot,
+          isReplyToBot: false,
+          timestampIso: fixedNow.toISOString(),
+        },
+        adapter,
+        fixedNow
+      );
+
+    // 1. Regulation update -> cancel via /annulla
+    await sendGroup("c-reg", "/regolamento aggiorna SOLO SECCO E BASTA");
+    expect((await repo.getGroupById(group.id))?.pendingActionJson).toContain("update_regulation");
+    await sendGroup("c-reg-no", "/annulla");
+    expect((await repo.getGroupById(group.id))?.pendingActionJson).toBeNull();
+    expect((await repo.getGroupById(group.id))?.wasteRulesText).toBe(originalRules);
+
+    // 2. Municipality change -> cancel via natural language "no, lascia stare"
+    await sendGroup("c-muni", "/comune Roma (AMA)");
+    expect((await repo.getGroupById(group.id))?.pendingActionJson).toContain("update_municipality");
+    await sendGroup("c-muni-no", "no, lascia stare", true);
+    expect((await repo.getGroupById(group.id))?.pendingActionJson).toBeNull();
+    expect((await repo.getGroupById(group.id))?.municipality).toBe("Verona (AMIA)");
+
+    // 3. Restart census on active group -> cancel via unmentioned "annulla"
+    await sendGroup("c-census", "/inizia");
+    expect((await repo.getGroupById(group.id))?.pendingActionJson).toContain("restart_census");
+    // Unrelated unmentioned chatter stays ignored
+    const countBeforeChatter = adapter.groupMessages.length;
+    await sendGroup("c-chatter", "ciao a tutti ci vediamo stasera", false);
+    expect(adapter.groupMessages).toHaveLength(countBeforeChatter);
+    // Unmentioned "annulla" passes gating and cancels safely
+    await sendGroup("c-census-no", "annulla", false);
+    expect((await repo.getGroupById(group.id))?.pendingActionJson).toBeNull();
+    expect((await repo.getGroupById(group.id))?.onboardingState).toBe("active");
+
+    // 4. Calendar reconfiguration on active group keeps onboardingState='active' while pending
+    await sendGroup("c-sched", "Comune di Milano: plastica lunedi, carta giovedi", true);
+    const pendingSchedGroup = await repo.getGroupById(group.id);
+    expect(pendingSchedGroup?.onboardingState).toBe("active");
+    expect(pendingSchedGroup?.pendingScheduleJson).not.toBeNull();
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Riconfigurazione Calendario");
+    expect(adapter.groupMessages.at(-1)?.text).toContain("/annulla");
+
+    // Cancel preserves original shifts and active state
+    await sendGroup("c-sched-no", "/annulla");
+    const afterCancel = await repo.getGroupById(group.id);
+    expect(afterCancel?.onboardingState).toBe("active");
+    expect(afterCancel?.pendingScheduleJson).toBeNull();
+    const shiftsAfterCancel = await repo.listUpcomingShifts(group.id, "2026-12-28", 5);
+    expect(shiftsAfterCancel).toHaveLength(1);
+    expect(shiftsAfterCancel[0]?.binName).toBe("Organico");
+
+    // Re-stage and confirm via unmentioned "confermo" replaces schedule cleanly
+    await sendGroup("c-sched-2", "Comune di Milano: plastica lunedi, carta giovedi", true);
+    expect((await repo.getGroupById(group.id))?.onboardingState).toBe("active");
+    await sendGroup("c-sched-yes", "confermo", false);
+    const afterConfirm = await repo.getGroupById(group.id);
+    expect(afterConfirm?.onboardingState).toBe("active");
+    expect(afterConfirm?.pendingScheduleJson).toBeNull();
+    expect(afterConfirm?.municipality).toBe("Milano");
+    const shiftsAfterConfirm = await repo.listUpcomingShifts(group.id, "2026-12-28", 5);
+    expect(shiftsAfterConfirm.some((s) => s.binName === "Plastica")).toBe(true);
   });
 });

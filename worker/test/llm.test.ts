@@ -612,6 +612,7 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
         activeHouseholds: ["Rossi", "Bianchi"],
         upcomingShiftsSummary: ["Lunedì 28/12/2026: plastica (Rossi)"],
         hasWasteRules: true,
+        pendingActionSummary: null,
       },
     });
 
@@ -633,5 +634,69 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     expect(messages[1]?.content).toContain("Verona (AMIA)");
     expect(messages[1]?.content).toContain("Parlo della raccolta carta");
     expect(messages[1]?.content).toContain("Lunedì 28/12/2026: plastica (Rossi)");
+    expect(messages[1]?.content).toContain("Modifica in attesa di conferma: nessuna");
+  });
+
+  it("includes pendingActionSummary in parseUserIntent prompt and accepts confirm_action / cancel_action", async () => {
+    const responses = ["confirm_action", "cancel_action"];
+    let callIdx = 0;
+    const runMock = vi.fn(async (_model: string, _input: Record<string, unknown>) => ({
+      choices: [
+        {
+          message: {
+            content: JSON.stringify({
+              intent: responses[callIdx++],
+              targetHouseholdHint: null,
+              wasteItemQuery: null,
+              binFilter: null,
+              targetDateIso: null,
+              municipalityName: null,
+              regulationText: null,
+              conversationalReply: null,
+            }),
+          },
+        },
+      ],
+    }));
+
+    const router = new FreeLLMRouter({
+      workersAi: { run: runMock },
+    });
+
+    const ctx = {
+      todayLabel: "Sabato 26/12/2026",
+      todayIso: "2026-12-26",
+      groupName: "EcoTurni",
+      municipality: "Verona (AMIA)",
+      reminderTime: "09:00",
+      timezone: "Europe/Rome",
+      onboardingState: "active",
+      senderName: "Marco",
+      senderHouseholdLabel: "Rossi",
+      activeHouseholds: ["Rossi"],
+      upcomingShiftsSummary: [],
+      hasWasteRules: true,
+      pendingActionSummary: 'cambio comune da "Verona (AMIA)" a "Milano (AMSA)"',
+    };
+
+    const confirmParsed = await router.parseUserIntent({
+      messageText: "sì procedi",
+      hasMedia: false,
+      hasPendingSwapForUser: false,
+      context: ctx,
+    });
+    const cancelParsed = await router.parseUserIntent({
+      messageText: "no lascia stare",
+      hasMedia: false,
+      hasPendingSwapForUser: false,
+      context: ctx,
+    });
+
+    expect(confirmParsed.intent).toBe("confirm_action");
+    expect(cancelParsed.intent).toBe("cancel_action");
+    const firstMessages = runMock.mock.calls[0]![1].messages as Array<{ content: string }>;
+    expect(firstMessages[1]?.content).toContain(
+      'Modifica in attesa di conferma: cambio comune da "Verona (AMIA)" a "Milano (AMSA)"'
+    );
   });
 });

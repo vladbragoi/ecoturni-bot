@@ -99,6 +99,8 @@ const INTENT_JSON_SCHEMA = {
         "census_update",
         "municipal_schedule",
         "confirm_schedule",
+        "confirm_action",
+        "cancel_action",
         "help",
         "chat",
         "unknown",
@@ -137,6 +139,7 @@ export interface UserIntentContext {
   activeHouseholds: string[];
   upcomingShiftsSummary: string[];
   hasWasteRules: boolean;
+  pendingActionSummary: string | null;
 }
 
 export interface LLMClient {
@@ -843,6 +846,7 @@ export class FreeLLMRouter implements LLMClient {
           `- Orario promemoria: ${params.context.reminderTime}`,
           `- Stato onboarding: ${params.context.onboardingState}`,
           `- Regolamento rifiuti presente: ${params.context.hasWasteRules ? "si" : "no"}`,
+          `- Modifica in attesa di conferma: ${params.context.pendingActionSummary ?? "nessuna"}`,
           `- Mittente: ${params.context.senderName} (nucleo: ${params.context.senderHouseholdLabel ?? "non assegnato"})`,
           `- Nuclei attivi: ${params.context.activeHouseholds.join(", ") || "(nessuno)"}`,
           `- Prossimi turni noti: ${params.context.upcomingShiftsSummary.join(" | ") || "(nessuno)"}`,
@@ -863,8 +867,10 @@ export class FreeLLMRouter implements LLMClient {
       "- show_calendar_link: chiede il calendario completo, link web, PDF o feed .ics",
       "- mark_done: avvisa di aver gia portato fuori il bidone / completato il turno",
       "- request_swap: chiede di scambiare/spostare il proprio turno (es. 'sono via settimana prossima, scambio con Mario'; estrai targetHouseholdHint se nominato)",
-      "- accept_swap: accetta una proposta di scambio in attesa",
-      "- reject_swap: rifiuta una proposta di scambio in attesa",
+      "- accept_swap: accetta una proposta di scambio in attesa (solo se 'Utente ha una proposta di scambio turno in attesa' e 'si')",
+      "- reject_swap: rifiuta una proposta di scambio in attesa (solo se 'Utente ha una proposta di scambio turno in attesa' e 'si')",
+      "- confirm_action: conferma una modifica in attesa (calendario, regolamento, comune o riavvio censimento) quando 'Modifica in attesa di conferma' NON e 'nessuna' (es. 'si', 'confermo', 'ok procedi', 'salva', 'va bene')",
+      "- cancel_action: annulla/scarta una modifica in attesa quando 'Modifica in attesa di conferma' NON e 'nessuna' (es. 'annulla', 'no lascia stare', 'non modificare', 'ferma')",
       "- waste_question: chiede dove buttare un oggetto specifico o invia foto di un rifiuto (imposta wasteItemQuery; NON usare regulation_summary per oggetti singoli)",
       "- regulation_summary: chiede di vedere o riassumere il regolamento rifiuti del comune",
       "- regulation_full: chiede esplicitamente tutto il regolamento completo/integrale",
@@ -874,7 +880,7 @@ export class FreeLLMRouter implements LLMClient {
       "- start_census: chiede di avviare o riprendere il censimento del gruppo",
       "- census_update: aggiorna la propria partecipazione, esenzione o coinquilini (soprattutto se onboardingState='census_in_progress')",
       "- municipal_schedule: invia o aggiorna giorni/bidoni/volantino del calendario comunale",
-      "- confirm_schedule: conferma il calendario comunale proposto (quando onboardingState='awaiting_schedule_confirm')",
+      "- confirm_schedule: alias di confirm_action per confermare il calendario comunale proposto",
       "- help: SOLO se chiede esplicitamente cosa sa fare il bot o la lista comandi",
       "- chat: saluti, ringraziamenti o domande generiche sul gruppo/orari/comune (fornisci conversationalReply breve e utile in italiano)",
       "- unknown: altro non classificabile (fornisci conversationalReply breve e cortese in italiano)",

@@ -13,6 +13,28 @@ export type CollectionFrequency = "weekly" | "biweekly_even" | "biweekly_odd";
 export type ShiftStatus = "scheduled" | "completed" | "skipped";
 export type SwapStatus = "pending" | "accepted" | "rejected" | "expired";
 
+export type PendingAction =
+  | {
+      type: "update_regulation";
+      municipality: string | null;
+      wasteRulesText: string;
+      requestedBy: string;
+      createdAtIso: string;
+    }
+  | {
+      type: "update_municipality";
+      municipality: string;
+      previousMunicipality: string | null;
+      requestedBy: string;
+      createdAtIso: string;
+    }
+  | {
+      type: "restart_census";
+      previousState: OnboardingState;
+      requestedBy: string;
+      createdAtIso: string;
+    };
+
 export interface CondoGroup {
   id: string;
   channel: string;
@@ -24,6 +46,7 @@ export interface CondoGroup {
   reminderTime: string;
   onboardingState: OnboardingState;
   pendingScheduleJson: string | null;
+  pendingActionJson: string | null;
   wasteRulesText: string | null;
   wasteRulesSummary: string | null;
   lastReminderDate: string | null;

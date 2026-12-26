@@ -45,15 +45,19 @@ export class OnboardingService {
       media: params.media,
     });
 
+    const isReconfiguration = params.group.onboardingState === "active";
     await this.repo.updateGroupOnboarding(params.group.id, {
-      onboardingState: "awaiting_schedule_confirm",
+      ...(isReconfiguration ? {} : { onboardingState: "awaiting_schedule_confirm" }),
       pendingScheduleJson: JSON.stringify(extracted),
     });
 
-    return this.formatSchedulePreview(extracted);
+    return this.formatSchedulePreview(extracted, isReconfiguration);
   }
 
-  formatSchedulePreview(schedule: ExtractedMunicipalSchedule): string {
+  formatSchedulePreview(
+    schedule: ExtractedMunicipalSchedule,
+    isReconfiguration = false
+  ): string {
     const ruleLines = [...schedule.rules]
       .sort((a, b) => a.weekday - b.weekday)
       .map((r) => {
@@ -77,11 +81,16 @@ export class OnboardingService {
             .join("\n")
         : "";
 
+    const header = isReconfiguration
+      ? `⚠️ *Richiesta conferma — Riconfigurazione Calendario (${schedule.municipality})*\n\n` +
+        `_Confermando verranno sostituite le regole attuali e rigenerati i turni futuri (il calendario attuale resta attivo finché non confermi)._\n\n`
+      : `🏛️ *Calendario Comunale Rilevato — ${schedule.municipality}*\n\n`;
+
     return (
-      `🏛️ *Calendario Comunale Rilevato — ${schedule.municipality}*\n\n` +
+      header +
       ruleLines.join("\n") +
       holidayBlock +
-      `\n\n✅ Se è tutto corretto, rispondi */confermo* (o citami scrivendo *"confermo"*) per generare subito tutti i turni dei nuclei familiari!`
+      `\n\n✅ Rispondi *"confermo"* (o */confermo*) per applicare, oppure *"annulla"* (o */annulla*) per annullare.`
     );
   }
 

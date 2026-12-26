@@ -41,6 +41,9 @@ function mapGroup(row: Record<string, unknown>): CondoGroup {
     pendingScheduleJson: row.pending_schedule_json
       ? String(row.pending_schedule_json)
       : null,
+    pendingActionJson: row.pending_action_json
+      ? String(row.pending_action_json)
+      : null,
     wasteRulesText: row.waste_rules_text ? String(row.waste_rules_text) : null,
     wasteRulesSummary: row.waste_rules_summary ? String(row.waste_rules_summary) : null,
     lastReminderDate: row.last_reminder_date ? String(row.last_reminder_date) : null,
@@ -196,6 +199,7 @@ export class CondoRepository {
       onboardingState?: OnboardingState;
       municipality?: string | null;
       pendingScheduleJson?: string | null;
+      pendingActionJson?: string | null;
       wasteRulesText?: string | null;
       wasteRulesSummary?: string | null;
       lastReminderDate?: string | null;
@@ -215,6 +219,10 @@ export class CondoRepository {
     if (patch.pendingScheduleJson !== undefined) {
       fields.push("pending_schedule_json = ?");
       values.push(patch.pendingScheduleJson);
+    }
+    if (patch.pendingActionJson !== undefined) {
+      fields.push("pending_action_json = ?");
+      values.push(patch.pendingActionJson);
     }
     if (patch.wasteRulesText !== undefined) {
       fields.push("waste_rules_text = ?");
@@ -299,7 +307,9 @@ export class CondoRepository {
         `SELECT m.*, g.channel as g_channel, g.external_chat_id as g_chat_id,
                 g.name as g_name, g.public_token as g_token, g.municipality as g_muni,
                 g.timezone as g_tz, g.reminder_time as g_rem, g.onboarding_state as g_state,
-                g.pending_schedule_json as g_pending, g.waste_rules_text as g_rules,
+                g.pending_schedule_json as g_pending,
+                g.pending_action_json as g_pending_action,
+                g.waste_rules_text as g_rules,
                 g.waste_rules_summary as g_rules_summary,
                 g.last_reminder_date as g_last_rem
          FROM members m
@@ -323,6 +333,7 @@ export class CondoRepository {
         reminderTime: String(row.g_rem),
         onboardingState: String(row.g_state) as OnboardingState,
         pendingScheduleJson: row.g_pending ? String(row.g_pending) : null,
+        pendingActionJson: row.g_pending_action ? String(row.g_pending_action) : null,
         wasteRulesText: row.g_rules ? String(row.g_rules) : null,
         wasteRulesSummary: row.g_rules_summary ? String(row.g_rules_summary) : null,
         lastReminderDate: row.g_last_rem ? String(row.g_last_rem) : null,

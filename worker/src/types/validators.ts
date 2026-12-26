@@ -34,6 +34,8 @@ const VALID_INTENTS = new Set([
   "census_update",
   "municipal_schedule",
   "confirm_schedule",
+  "confirm_action",
+  "cancel_action",
   "help",
   "chat",
   "unknown",
@@ -59,6 +61,8 @@ export type ValidIntent =
   | "census_update"
   | "municipal_schedule"
   | "confirm_schedule"
+  | "confirm_action"
+  | "cancel_action"
   | "help"
   | "chat"
   | "unknown";

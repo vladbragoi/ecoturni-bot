@@ -20,7 +20,7 @@ import type {
   IncomingMessageEvent,
   MediaAttachment,
 } from "../types/channel.js";
-import type { CondoGroup } from "../types/domain.js";
+import type { CondoGroup, PendingAction } from "../types/domain.js";
 import { CensusService } from "./census.js";
 import { OnboardingService } from "./onboarding.js";
 import { SwapService } from "./swaps.js";
@@ -36,6 +36,102 @@ const WASTE_QUESTION_RE =
   /\b(dove\s+(si\s+|posso\s+|lo\s+|la\s+|li\s+|le\s+)?(butt|gett|mett)|dove\s+va\b|che\s+bidone|quale\s+bidone|come\s+(si\s+)?(smalt|differenzi)|cos['’]?è\b)/i;
 const REGULATION_KEYWORD_RE =
   /\b(regolamento|dizionario|guida\s+(alla\s+)?differenziata|dove\s+lo\s+butto|regole\s+(di\s+)?conferimento)\b/i;
+
+const UNMENTIONED_CONFIRM_CANCEL_RE =
+  /^(confermo|si confermo|sì confermo|ok confermo|procedi|annulla|no annulla|annullo)$/i;
+const FALLBACK_CONFIRM_RE =
+  /^(confermo|si|sì|si confermo|sì confermo|ok confermo|procedi)$/i;
+const FALLBACK_CANCEL_RE =
+  /^(annulla|no|no annulla|annullo|lascia stare)$/i;
+
+function truncatePreview(text: string, maxLen = 220): string {
+  const compact = text.replace(/\s+/g, " ").trim();
+  if (compact.length <= maxLen) return compact;
+  return `${compact.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+function parsePendingAction(raw: string | null): PendingAction | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return null;
+    if (
+      parsed.type === "update_regulation" &&
+      typeof parsed.wasteRulesText === "string" &&
+      typeof parsed.requestedBy === "string" &&
+      typeof parsed.createdAtIso === "string"
+    ) {
+      return {
+        type: "update_regulation",
+        municipality: typeof parsed.municipality === "string" ? parsed.municipality : null,
+        wasteRulesText: parsed.wasteRulesText,
+        requestedBy: parsed.requestedBy,
+        createdAtIso: parsed.createdAtIso,
+      };
+    }
+    if (
+      parsed.type === "update_municipality" &&
+      typeof parsed.municipality === "string" &&
+      typeof parsed.requestedBy === "string" &&
+      typeof parsed.createdAtIso === "string"
+    ) {
+      return {
+        type: "update_municipality",
+        municipality: parsed.municipality,
+        previousMunicipality:
+          typeof parsed.previousMunicipality === "string"
+            ? parsed.previousMunicipality
+            : null,
+        requestedBy: parsed.requestedBy,
+        createdAtIso: parsed.createdAtIso,
+      };
+    }
+    if (
+      parsed.type === "restart_census" &&
+      typeof parsed.previousState === "string" &&
+      typeof parsed.requestedBy === "string" &&
+      typeof parsed.createdAtIso === "string"
+    ) {
+      return {
+        type: "restart_census",
+        previousState: parsed.previousState as CondoGroup["onboardingState"],
+        requestedBy: parsed.requestedBy,
+        createdAtIso: parsed.createdAtIso,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function describePendingAction(group: CondoGroup): string | null {
+  const action = parsePendingAction(group.pendingActionJson);
+  if (action) {
+    if (action.type === "update_regulation") {
+      return `aggiornamento regolamento rifiuti (${action.wasteRulesText.length} caratteri${action.municipality ? `, comune ${action.municipality}` : ""})`;
+    }
+    if (action.type === "update_municipality") {
+      return `cambio comune da "${action.previousMunicipality ?? "Non specificato"}" a "${action.municipality}"`;
+    }
+    if (action.type === "restart_census") {
+      return "riavvio del censimento condominiale";
+    }
+  }
+  if (group.pendingScheduleJson) {
+    try {
+      const parsed = JSON.parse(group.pendingScheduleJson) as { municipality?: unknown };
+      const muni =
+        typeof parsed.municipality === "string" && parsed.municipality.trim()
+          ? parsed.municipality.trim()
+          : "Comune";
+      return `riconfigurazione/attivazione calendario comunale (${muni})`;
+    } catch {
+      return "riconfigurazione/attivazione calendario comunale";
+    }
+  }
+  return null;
+}
 
 function formatItalianDateWithWeekday(isoDate: string): string {
   const wd = ITALIAN_WEEKDAYS[getIsoWeekday(parseIsoDate(isoDate))] ?? "";
@@ -222,10 +318,14 @@ export class BotOrchestrator {
         (event.media?.kind === "document" ||
           (event.media?.kind === "image" &&
             /calendario|raccolta|comune|volantino|bidon/i.test(trimmed)));
-      const isExpectedScheduleConfirm =
-        existing?.onboardingState === "awaiting_schedule_confirm" &&
-        /^(confermo|si confermo|ok confermo)$/i.test(trimmed);
-      if (!isExpectedScheduleUpload && !isExpectedScheduleConfirm) {
+      const hasPendingConfirmation = Boolean(
+        existing?.pendingActionJson ||
+          existing?.pendingScheduleJson ||
+          existing?.onboardingState === "awaiting_schedule_confirm"
+      );
+      const isExpectedConfirmationReply =
+        hasPendingConfirmation && UNMENTIONED_CONFIRM_CANCEL_RE.test(trimmed);
+      if (!isExpectedScheduleUpload && !isExpectedConfirmationReply) {
         return;
       }
     }
@@ -278,8 +378,7 @@ export class BotOrchestrator {
     const restText = firstWs === -1 ? "" : trimmed.slice(firstWs).trim();
 
     if (cmd === "/inizia" || cmd === "/start") {
-      await this.census.startGroupCensus({ group, adapter });
-      return null;
+      return this.handleRequestStartCensus(group, event.senderName, adapter, now);
     }
 
     if (cmd === "/censimento" || cmd === "/nuclei") {
@@ -287,18 +386,11 @@ export class BotOrchestrator {
     }
 
     if (cmd === "/confermo") {
-      const confirmReply = await this.onboarding.confirmAndGenerateCalendar({
-        group,
-        publicBaseUrl: this.cfg.publicBaseUrl,
-        now,
-      });
-      if (isDm && group.onboardingState === "awaiting_schedule_confirm") {
-        await adapter.sendMessage({
-          chatId: group.externalChatId,
-          text: confirmReply,
-        });
-      }
-      return confirmReply;
+      return this.handleConfirmPending(group, adapter, now, isDm);
+    }
+
+    if (cmd === "/annulla") {
+      return this.handleCancelPending(group);
     }
 
     if (cmd === "/oggi") {
@@ -342,11 +434,17 @@ export class BotOrchestrator {
     }
 
     if (cmd === "/comune") {
-      return this.handleUpdateMunicipality(group, restText);
+      return this.handleUpdateMunicipality(group, restText, event.senderName, now);
     }
 
     if (cmd === "/regolamento") {
-      return this.handleUpdateWasteRegulation(group, restText, event.media);
+      return this.handleUpdateWasteRegulation(
+        group,
+        restText,
+        event.senderName,
+        now,
+        event.media
+      );
     }
 
     if (cmd === "/aiuto" || cmd === "/help" || cmd === "/info") {
@@ -379,7 +477,13 @@ export class BotOrchestrator {
     // Direct multimodal fast-paths (avoid wasting a separate text intent classification call)
     if (event.media?.kind === "document") {
       if (REGULATION_KEYWORD_RE.test(combinedText)) {
-        return this.handleUpdateWasteRegulation(group, combinedText, event.media);
+        return this.handleUpdateWasteRegulation(
+          group,
+          combinedText,
+          event.senderName,
+          now,
+          event.media
+        );
       }
       return this.onboarding.extractAndStageMunicipalSchedule({
         group,
@@ -416,7 +520,13 @@ export class BotOrchestrator {
         });
       }
       if (REGULATION_KEYWORD_RE.test(trimmed)) {
-        return this.handleUpdateWasteRegulation(group, combinedText, event.media);
+        return this.handleUpdateWasteRegulation(
+          group,
+          combinedText,
+          event.senderName,
+          now,
+          event.media
+        );
       }
     }
 
@@ -437,22 +547,18 @@ export class BotOrchestrator {
           }
         }
       }
-      if (
-        group.onboardingState === "awaiting_schedule_confirm" &&
-        /^(confermo|si confermo|ok confermo)$/i.test(trimmed)
-      ) {
-        const confirmReply = await this.onboarding.confirmAndGenerateCalendar({
-          group,
-          publicBaseUrl: this.cfg.publicBaseUrl,
-          now,
-        });
-        if (isDm) {
-          await adapter.sendMessage({
-            chatId: group.externalChatId,
-            text: confirmReply,
-          });
+      const hasPendingConfirmation = Boolean(
+        group.pendingActionJson ||
+          group.pendingScheduleJson ||
+          group.onboardingState === "awaiting_schedule_confirm"
+      );
+      if (hasPendingConfirmation) {
+        if (FALLBACK_CONFIRM_RE.test(trimmed)) {
+          return this.handleConfirmPending(group, adapter, now, isDm);
         }
-        return confirmReply;
+        if (FALLBACK_CANCEL_RE.test(trimmed)) {
+          return this.handleCancelPending(group);
+        }
       }
       if (group.onboardingState === "census_in_progress" && member) {
         const { replyText, censusCompleted } = await this.census.handleCensusReply({
@@ -509,6 +615,7 @@ export class BotOrchestrator {
         (s) => `${formatItalianDateWithWeekday(s.shiftDate)}: ${s.binName} (${s.householdLabel})`
       ),
       hasWasteRules: Boolean(group.wasteRulesText),
+      pendingActionSummary: describePendingAction(group),
     };
 
     const intent = await this.llm.parseUserIntent({
@@ -567,15 +674,21 @@ export class BotOrchestrator {
         return this.handleUpdateWasteRegulation(
           group,
           intent.regulationText ?? combinedText,
+          event.senderName,
+          now,
           event.media
         );
       case "update_municipality":
-        return this.handleUpdateMunicipality(group, intent.municipalityName ?? "");
+        return this.handleUpdateMunicipality(
+          group,
+          intent.municipalityName ?? "",
+          event.senderName,
+          now
+        );
       case "census_status":
         return this.formatCensusStatus(group);
       case "start_census":
-        await this.census.startGroupCensus({ group, adapter });
-        return null;
+        return this.handleRequestStartCensus(group, event.senderName, adapter, now);
       case "census_update": {
         if (!member) return "⚠️ Non trovato nel censimento.";
         const { replyText, censusCompleted } = await this.census.handleCensusReply({
@@ -604,20 +717,11 @@ export class BotOrchestrator {
           media: event.media,
           now,
         });
-      case "confirm_schedule": {
-        const confirmReply = await this.onboarding.confirmAndGenerateCalendar({
-          group,
-          publicBaseUrl: this.cfg.publicBaseUrl,
-          now,
-        });
-        if (isDm && group.onboardingState === "awaiting_schedule_confirm") {
-          await adapter.sendMessage({
-            chatId: group.externalChatId,
-            text: confirmReply,
-          });
-        }
-        return confirmReply;
-      }
+      case "confirm_action":
+      case "confirm_schedule":
+        return this.handleConfirmPending(group, adapter, now, isDm);
+      case "cancel_action":
+        return this.handleCancelPending(group);
       case "help":
         return this.formatHelpText(group);
       case "chat":
@@ -817,9 +921,144 @@ export class BotOrchestrator {
     return "✅ Ottimo lavoro! Ho segnato il turno di oggi come *completato*. Grazie!";
   }
 
+  private async handleRequestStartCensus(
+    group: CondoGroup,
+    senderName: string,
+    adapter: ChannelAdapter,
+    now: Date
+  ): Promise<string | null> {
+    const households = await this.repo.listHouseholds(group.id);
+    const hasActiveConfig =
+      group.onboardingState !== "census_in_progress" ||
+      households.some((h) => h.participates);
+
+    if (!hasActiveConfig) {
+      await this.census.startGroupCensus({ group, adapter });
+      return null;
+    }
+
+    const pending: PendingAction = {
+      type: "restart_census",
+      previousState: group.onboardingState,
+      requestedBy: senderName,
+      createdAtIso: now.toISOString(),
+    };
+    await this.repo.updateGroupOnboarding(group.id, {
+      pendingActionJson: JSON.stringify(pending),
+    });
+
+    const activeCount = households.filter((h) => h.participates).length;
+    return (
+      `⚠️ *Conferma riavvio censimento*\n\n` +
+      `Il gruppo è già configurato (stato: *${group.onboardingState}*, nuclei attivi: *${activeCount}*). ` +
+      `Riavviando il censimento i promemoria automatici resteranno in pausa finché non verrà completato.\n\n` +
+      `✅ Rispondi *"confermo"* (o */confermo*) per riavviare, oppure *"annulla"* (o */annulla*) per annullare.`
+    );
+  }
+
+  private async handleConfirmPending(
+    group: CondoGroup,
+    adapter: ChannelAdapter,
+    now: Date,
+    isDm: boolean
+  ): Promise<string | null> {
+    const pendingAction = parsePendingAction(group.pendingActionJson);
+    if (pendingAction) {
+      if (pendingAction.type === "update_regulation") {
+        const nextMunicipality = pendingAction.municipality ?? group.municipality;
+        await this.repo.updateGroupOnboarding(group.id, {
+          ...(pendingAction.municipality
+            ? { municipality: pendingAction.municipality }
+            : {}),
+          wasteRulesText: pendingAction.wasteRulesText,
+          pendingActionJson: null,
+        });
+        const reply =
+          `✅ *Regolamento rifiuti aggiornato!*\n` +
+          `🏛️ Comune: *${nextMunicipality ?? "Non specificato"}*\n` +
+          `📄 Lunghezza salvata: *${pendingAction.wasteRulesText.length}* caratteri\n\n` +
+          `Ora userò queste regole per rispondere alle domande su */dove* e in chat (il calendario turni non è stato modificato).`;
+        if (isDm) {
+          await adapter.sendMessage({ chatId: group.externalChatId, text: reply });
+        }
+        return reply;
+      }
+
+      if (pendingAction.type === "update_municipality") {
+        await this.repo.updateGroupOnboarding(group.id, {
+          municipality: pendingAction.municipality,
+          pendingActionJson: null,
+        });
+        const reply = `✅ Comune aggiornato a *${pendingAction.municipality}*!`;
+        if (isDm) {
+          await adapter.sendMessage({ chatId: group.externalChatId, text: reply });
+        }
+        return reply;
+      }
+
+      if (pendingAction.type === "restart_census") {
+        await this.repo.updateGroupOnboarding(group.id, {
+          pendingActionJson: null,
+        });
+        await this.census.startGroupCensus({ group, adapter });
+        return isDm ? "✅ Censimento riavviato nel gruppo!" : null;
+      }
+    }
+
+    if (group.pendingScheduleJson) {
+      const confirmReply = await this.onboarding.confirmAndGenerateCalendar({
+        group,
+        publicBaseUrl: this.cfg.publicBaseUrl,
+        now,
+      });
+      if (isDm) {
+        await adapter.sendMessage({
+          chatId: group.externalChatId,
+          text: confirmReply,
+        });
+      }
+      return confirmReply;
+    }
+
+    return "ℹ️ Non c'è nessuna modifica in attesa di conferma.";
+  }
+
+  private async handleCancelPending(group: CondoGroup): Promise<string> {
+    const pendingAction = parsePendingAction(group.pendingActionJson);
+    if (pendingAction) {
+      await this.repo.updateGroupOnboarding(group.id, {
+        pendingActionJson: null,
+      });
+      if (pendingAction.type === "update_regulation") {
+        return "❌ Aggiornamento del regolamento annullato. Il regolamento attuale non è stato modificato.";
+      }
+      if (pendingAction.type === "update_municipality") {
+        return `❌ Cambio comune annullato. Il comune rimane *${group.municipality ?? "Non specificato"}*.`;
+      }
+      return "❌ Riavvio del censimento annullato. Configurazione e turni non sono stati modificati.";
+    }
+
+    if (
+      group.pendingScheduleJson ||
+      group.onboardingState === "awaiting_schedule_confirm"
+    ) {
+      await this.repo.updateGroupOnboarding(group.id, {
+        pendingScheduleJson: null,
+        ...(group.onboardingState === "awaiting_schedule_confirm"
+          ? { onboardingState: "awaiting_schedule" }
+          : {}),
+      });
+      return "❌ Riconfigurazione del calendario annullata. Il calendario attuale non è stato modificato.";
+    }
+
+    return "ℹ️ Non c'è nessuna modifica in attesa da annullare.";
+  }
+
   private async handleUpdateMunicipality(
     group: CondoGroup,
-    rawName: string
+    rawName: string,
+    senderName: string,
+    now: Date
   ): Promise<string> {
     const cleaned = rawName.trim();
     if (!cleaned) {
@@ -829,8 +1068,27 @@ export class BotOrchestrator {
       );
     }
     const municipality = cleaned.slice(0, 120);
-    await this.repo.updateGroupOnboarding(group.id, { municipality });
-    return `✅ Comune aggiornato a *${municipality}*!`;
+    if (municipality.toLowerCase() === (group.municipality ?? "").trim().toLowerCase()) {
+      return `ℹ️ Il comune è già impostato su *${group.municipality}*.`;
+    }
+
+    const pending: PendingAction = {
+      type: "update_municipality",
+      municipality,
+      previousMunicipality: group.municipality,
+      requestedBy: senderName,
+      createdAtIso: now.toISOString(),
+    };
+    await this.repo.updateGroupOnboarding(group.id, {
+      pendingActionJson: JSON.stringify(pending),
+    });
+
+    return (
+      `⚠️ *Conferma cambio comune*\n\n` +
+      `• Attuale: *${group.municipality ?? "Non specificato"}*\n` +
+      `• Nuovo: *${municipality}*\n\n` +
+      `✅ Rispondi *"confermo"* (o */confermo*) per applicare, oppure *"annulla"* (o */annulla*) per annullare.`
+    );
   }
 
   private formatFullWasteRegulation(group: CondoGroup): string {
@@ -911,6 +1169,8 @@ export class BotOrchestrator {
   private async handleUpdateWasteRegulation(
     group: CondoGroup,
     text: string,
+    senderName: string,
+    now: Date,
     media?: MediaAttachment
   ): Promise<string> {
     const cleaned = text.trim();
@@ -945,15 +1205,26 @@ export class BotOrchestrator {
         media,
       });
       const nextMunicipality = parsed.municipality ?? group.municipality;
-      await this.repo.updateGroupOnboarding(group.id, {
+      const pending: PendingAction = {
+        type: "update_regulation",
         municipality: nextMunicipality,
         wasteRulesText: parsed.wasteRulesSummary,
+        requestedBy: senderName,
+        createdAtIso: now.toISOString(),
+      };
+      await this.repo.updateGroupOnboarding(group.id, {
+        pendingActionJson: JSON.stringify(pending),
       });
+
+      const replaceNote = group.wasteRulesText
+        ? `\n_Sostituirà il regolamento attuale (${group.wasteRulesText.length} caratteri)._`
+        : "";
       return (
-        `✅ *Regolamento rifiuti salvato!*\n` +
+        `⚠️ *Conferma aggiornamento regolamento rifiuti*\n\n` +
         `🏛️ Comune: *${nextMunicipality ?? "Non specificato"}*\n` +
-        `📄 Lunghezza sintesi: *${parsed.wasteRulesSummary.length}* caratteri\n\n` +
-        `Ora puoi chiedere dove buttare un rifiuto con */dove <oggetto>* o citandomi (il calendario turni non è stato modificato).`
+        `📄 Nuova lunghezza: *${parsed.wasteRulesSummary.length}* caratteri${replaceNote}\n` +
+        `📝 Anteprima: _"${truncatePreview(parsed.wasteRulesSummary)}"_\n\n` +
+        `✅ Rispondi *"confermo"* (o */confermo*) per salvare, oppure *"annulla"* (o */annulla*) per annullare.`
       );
     }
 
@@ -968,12 +1239,32 @@ export class BotOrchestrator {
     }
 
     const summary = (explicitUpdate ? explicitUpdate[1]!.trim() : cleaned).slice(0, 6000);
-    await this.repo.updateGroupOnboarding(group.id, {
+    if (!summary) {
+      return (
+        "ℹ️ Nessun testo regolamento rilevato.\n" +
+        "Invia */regolamento aggiorna <testo>* oppure allega o rispondi a un PDF/foto della guida comunale."
+      );
+    }
+
+    const pending: PendingAction = {
+      type: "update_regulation",
+      municipality: null,
       wasteRulesText: summary,
+      requestedBy: senderName,
+      createdAtIso: now.toISOString(),
+    };
+    await this.repo.updateGroupOnboarding(group.id, {
+      pendingActionJson: JSON.stringify(pending),
     });
+
+    const replaceNote = group.wasteRulesText
+      ? `\n_Sostituirà il regolamento attuale (${group.wasteRulesText.length} caratteri)._`
+      : "";
     return (
-      `✅ *Regolamento rifiuti aggiornato!* (${summary.length} caratteri salvati)\n` +
-      `Ora userò queste regole per rispondere alle domande su */dove* e in chat.`
+      `⚠️ *Conferma aggiornamento regolamento rifiuti*\n\n` +
+      `📄 Nuova lunghezza: *${summary.length}* caratteri${replaceNote}\n` +
+      `📝 Anteprima: _"${truncatePreview(summary)}"_\n\n` +
+      `✅ Rispondi *"confermo"* (o */confermo*) per salvare, oppure *"annulla"* (o */annulla*) per annullare.`
     );
   }
 
@@ -991,7 +1282,7 @@ export class BotOrchestrator {
       `• _"Imposta il comune a Verona (AMIA)"_\n` +
       `• _"Quanti nuclei siamo in rotazione?"_\n\n` +
       `*Comandi rapidi deterministici:*\n` +
-      `/oggi · /prossimi · /calendario · /dove · /regolamento · /comune · /scambio · /fatto · /nuclei · /inizia`
+      `/oggi · /prossimi · /calendario · /dove · /regolamento · /comune · /scambio · /fatto · /nuclei · /inizia · /confermo · /annulla`
     );
   }
 
