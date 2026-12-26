@@ -177,6 +177,8 @@ function createMockLLM(): LLMClient {
       const lower = messageText.toLowerCase();
       const base = {
         targetHouseholdHint: null,
+        senderHouseholdHint: null,
+        swapMode: null as "swap" | "takeover" | null,
         wasteItemQuery: null,
         binFilter: null,
         targetDateIso: null,
@@ -202,8 +204,26 @@ function createMockLLM(): LLMClient {
       if (lower.includes("importa") || lower.includes("copia questo calendario")) {
         return { ...base, intent: "import_calendar" };
       }
-      if (lower.includes("scambi")) {
-        return { ...base, intent: "request_swap" };
+      if (lower.includes("al posto di") || lower.includes("scambi")) {
+        const swapTarget = messageText.match(/(?:scambi\w*\s+con|al\s+posto\s+di)\s+([^.,!?]+)/i)?.[1]?.trim() ?? null;
+        const senderClaim =
+          messageText.match(/([A-Za-zÀ-ÿ ]+?)\s+sono\s+io/i)?.[1]?.trim() ??
+          messageText.match(/\(([^)]+)\)/)?.[1]?.trim() ??
+          null;
+        return {
+          ...base,
+          intent: "request_swap",
+          targetHouseholdHint: swapTarget,
+          senderHouseholdHint: senderClaim,
+          swapMode: lower.includes("al posto di") ? "takeover" : "swap",
+        };
+      }
+      if (lower.includes("partecipo come") || /\bsono\s+io\b/.test(lower)) {
+        const senderClaim =
+          messageText.match(/partecipo\s+come\s+([^.,!?]+)/i)?.[1]?.trim() ??
+          messageText.match(/([A-Za-zÀ-ÿ ]+?)\s+sono\s+io/i)?.[1]?.trim() ??
+          null;
+        return { ...base, intent: "census_update", senderHouseholdHint: senderClaim };
       }
       if (lower.includes("tetrapak") || lower.includes("dove")) {
         return { ...base, intent: "waste_question", wasteItemQuery: messageText };
@@ -1999,11 +2019,13 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(reminderMsg.text).toContain("Famiglia Rossi (Int. 3)* _(esterno al gruppo)_");
     expect(reminderMsg.mentionUserIds).toEqual([]);
 
-    // 5. Swap targeting external household (and fallback swap when only external exists) is blocked cleanly
+    // 5. Swap targeting external household stages a confirmed direct swap (and empty /scambio falls back cleanly)
     await send("ext-swap-1", "/scambio Famiglia Rossi", false);
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Conferma scambio turno");
     expect(adapter.groupMessages.at(-1)?.text).toContain(
-      "è un nucleo esterno non presente nel gruppo"
+      "è un nucleo esterno al gruppo: confermi tu lo scambio diretto"
     );
+    await send("ext-swap-cancel", "/annulla", false);
     await send("ext-swap-2", "/scambio", false);
     expect(adapter.groupMessages.at(-1)?.text).toContain(
       "sono esterni al gruppo"
@@ -2289,5 +2311,326 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     const reply = adapter.groupMessages.at(-1)?.text ?? "";
     expect(reply).toContain("ha impiegato troppo tempo");
     expect(reply).not.toContain("Non sono riuscito a leggere in modo affidabile");
+  });
+
+  it("links a member claiming an active imported household without wiping or regenerating imported shifts", async () => {
+    const adapter = new MockAdapter();
+    const { group } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "claim-import-1",
+      name: "Condominio Claim",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+
+    await repo.upsertParticipants(group.id, [
+      { externalUserId: "tg-v", displayName: "V" },
+    ]);
+    const memberV = (await repo.getMemberByExternalUser(group.id, "tg-v"))!;
+    const oldHh = await repo.createHousehold({
+      groupId: group.id,
+      label: "V",
+      participates: false,
+    });
+    await repo.assignMemberToHousehold({
+      memberId: memberV.id,
+      householdId: oldHh.id,
+      participates: true,
+      isPrimaryContact: true,
+      censusStatus: "confirmed",
+    });
+
+    const hhVlad = await repo.createHousehold({
+      groupId: group.id,
+      label: "Vladislav Bragoi",
+      participates: true,
+      rotationOrder: 0,
+    });
+    const hhGino = await repo.createHousehold({
+      groupId: group.id,
+      label: "Gino Trentini",
+      participates: true,
+      rotationOrder: 1,
+    });
+    await repo.replaceFutureShifts(group.id, "2026-12-01", [
+      {
+        groupId: group.id,
+        shiftDate: "2026-12-07",
+        binName: "plastica",
+        householdId: hhVlad.id,
+        status: "scheduled",
+        note: null,
+      },
+      {
+        groupId: group.id,
+        shiftDate: "2027-01-11",
+        binName: "plastica",
+        householdId: hhGino.id,
+        status: "scheduled",
+        note: null,
+      },
+      {
+        groupId: group.id,
+        shiftDate: "2027-01-12",
+        binName: "carta",
+        householdId: hhGino.id,
+        status: "scheduled",
+        note: null,
+      },
+    ]);
+    await repo.updateGroupOnboarding(group.id, { onboardingState: "active" });
+
+    const now = new Date("2026-12-26T20:45:00.000Z");
+    const send = (id: string, text: string) =>
+      orchestrator.handleEvent(
+        {
+          type: "message",
+          channel: "telegram",
+          eventId: id,
+          chatId: group.externalChatId,
+          chatName: group.name,
+          isGroup: true,
+          senderId: "tg-v",
+          senderName: "V",
+          text,
+          isMentioningBot: true,
+          isReplyToBot: false,
+          timestampIso: now.toISOString(),
+        },
+        adapter,
+        now
+      );
+
+    await send("claim-1", "vladislav bragoi sono io");
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Conferma aggiornamento partecipazione");
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Vladislav Bragoi");
+
+    await send("claim-ok", "/confermo");
+    expect(adapter.groupMessages.at(-1)?.text).toContain("resta invariato");
+
+    const updatedMember = await repo.getMemberByExternalUser(group.id, "tg-v");
+    expect(updatedMember?.householdId).toBe(hhVlad.id);
+
+    const shiftsAfter = await repo.listUpcomingShifts(group.id, "2026-12-01", 10);
+    expect(shiftsAfter).toHaveLength(3);
+    expect(shiftsAfter[0]?.householdId).toBe(hhVlad.id);
+    expect(shiftsAfter[1]?.householdId).toBe(hhGino.id);
+    expect(shiftsAfter[2]?.householdId).toBe(hhGino.id);
+  });
+
+  it("handles screenshot scenario: self-claim + past-cycle swap/takeover with external household after confirmation", async () => {
+    const adapter = new MockAdapter();
+    const { group } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "swap-screenshot-1",
+      name: "Condominio Screenshot",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+
+    await repo.upsertParticipants(group.id, [
+      { externalUserId: "tg-v", displayName: "V" },
+    ]);
+    const memberV = (await repo.getMemberByExternalUser(group.id, "tg-v"))!;
+    const oldHh = await repo.createHousehold({
+      groupId: group.id,
+      label: "V",
+      participates: false,
+    });
+    await repo.assignMemberToHousehold({
+      memberId: memberV.id,
+      householdId: oldHh.id,
+      participates: true,
+      isPrimaryContact: true,
+      censusStatus: "confirmed",
+    });
+
+    const hhVlad = await repo.createHousehold({
+      groupId: group.id,
+      label: "Vladislav Bragoi",
+      participates: true,
+      rotationOrder: 0,
+    });
+    const hhGino = await repo.createHousehold({
+      groupId: group.id,
+      label: "Gino Trentini",
+      participates: true,
+      rotationOrder: 1,
+    });
+    const hhMarius = await repo.createHousehold({
+      groupId: group.id,
+      label: "Marius Cojocariu",
+      participates: true,
+      rotationOrder: 2,
+    });
+    await repo.replaceFutureShifts(group.id, "2026-12-01", [
+      {
+        groupId: group.id,
+        shiftDate: "2026-12-07",
+        binName: "plastica",
+        householdId: hhVlad.id,
+        status: "scheduled",
+        note: null,
+      },
+      {
+        groupId: group.id,
+        shiftDate: "2026-12-08",
+        binName: "carta",
+        householdId: hhVlad.id,
+        status: "scheduled",
+        note: null,
+      },
+      {
+        groupId: group.id,
+        shiftDate: "2027-01-11",
+        binName: "plastica",
+        householdId: hhGino.id,
+        status: "scheduled",
+        note: null,
+      },
+      {
+        groupId: group.id,
+        shiftDate: "2027-01-12",
+        binName: "carta",
+        householdId: hhGino.id,
+        status: "scheduled",
+        note: null,
+      },
+      {
+        groupId: group.id,
+        shiftDate: "2027-01-18",
+        binName: "plastica",
+        householdId: hhMarius.id,
+        status: "scheduled",
+        note: null,
+      },
+    ]);
+    await repo.updateGroupOnboarding(group.id, { onboardingState: "active" });
+
+    const now = new Date("2026-12-26T20:45:00.000Z");
+    const send = (id: string, text: string) =>
+      orchestrator.handleEvent(
+        {
+          type: "message",
+          channel: "telegram",
+          eventId: id,
+          chatId: group.externalChatId,
+          chatName: group.name,
+          isGroup: true,
+          senderId: "tg-v",
+          senderName: "V",
+          text,
+          isMentioningBot: true,
+          isReplyToBot: false,
+          timestampIso: now.toISOString(),
+        },
+        adapter,
+        now
+      );
+
+    await send("ss-1", "vladislav bragoi sono io. Mi sono scambiato con Gino Trentini");
+    const stageMsg = adapter.groupMessages.at(-1)?.text ?? "";
+    expect(stageMsg).toContain("Conferma modifica turno");
+    expect(stageMsg).toContain("Gino Trentini* → *Vladislav Bragoi");
+    expect(stageMsg).toContain("Collegherò anche il tuo account");
+    expect(stageMsg).toContain("11/01 plastica");
+    expect(stageMsg).toContain("12/01 carta");
+
+    await send("ss-confirm", "/confermo");
+    const doneMsg = adapter.groupMessages.at(-1)?.text ?? "";
+    expect(doneMsg).toContain("Turno aggiornato!");
+    expect(doneMsg).toContain("2 turni aggiornati");
+
+    const updatedMember = await repo.getMemberByExternalUser(group.id, "tg-v");
+    expect(updatedMember?.householdId).toBe(hhVlad.id);
+
+    const shifts = await repo.listUpcomingShifts(group.id, "2027-01-01", 10);
+    expect(shifts.find((s) => s.shiftDate === "2027-01-11")?.householdId).toBe(hhVlad.id);
+    expect(shifts.find((s) => s.shiftDate === "2027-01-12")?.householdId).toBe(hhVlad.id);
+    expect(shifts.find((s) => s.shiftDate === "2027-01-18")?.householdId).toBe(hhMarius.id);
+  });
+
+  it("performs confirmed two-way swap with an external household when both have upcoming shifts", async () => {
+    const adapter = new MockAdapter();
+    const { group } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "ext-twoway-1",
+      name: "Condominio Scambio Esterno",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+
+    await repo.upsertParticipants(group.id, [
+      { externalUserId: "tg-anna", displayName: "Anna" },
+    ]);
+    const memberAnna = (await repo.getMemberByExternalUser(group.id, "tg-anna"))!;
+    const hhAnna = await repo.createHousehold({
+      groupId: group.id,
+      label: "Anna",
+      participates: true,
+      rotationOrder: 0,
+    });
+    await repo.assignMemberToHousehold({
+      memberId: memberAnna.id,
+      householdId: hhAnna.id,
+      participates: true,
+      isPrimaryContact: true,
+      censusStatus: "confirmed",
+    });
+    const hhBianchi = await repo.createHousehold({
+      groupId: group.id,
+      label: "Sig. Bianchi",
+      participates: true,
+      rotationOrder: 1,
+    });
+    await repo.replaceFutureShifts(group.id, "2027-01-01", [
+      {
+        groupId: group.id,
+        shiftDate: "2027-01-04",
+        binName: "plastica",
+        householdId: hhAnna.id,
+        status: "scheduled",
+        note: null,
+      },
+      {
+        groupId: group.id,
+        shiftDate: "2027-01-11",
+        binName: "plastica",
+        householdId: hhBianchi.id,
+        status: "scheduled",
+        note: null,
+      },
+    ]);
+    await repo.updateGroupOnboarding(group.id, { onboardingState: "active" });
+
+    const now = new Date("2026-12-26T20:45:00.000Z");
+    const send = (id: string, text: string) =>
+      orchestrator.handleEvent(
+        {
+          type: "message",
+          channel: "telegram",
+          eventId: id,
+          chatId: group.externalChatId,
+          chatName: group.name,
+          isGroup: true,
+          senderId: "tg-anna",
+          senderName: "Anna",
+          text,
+          isMentioningBot: true,
+          isReplyToBot: false,
+          timestampIso: now.toISOString(),
+        },
+        adapter,
+        now
+      );
+
+    await send("tw-1", "mi sono scambiata con Sig. Bianchi");
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Conferma scambio turno");
+    await send("tw-ok", "confermo");
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Scambio turno confermato!");
+
+    const shifts = await repo.listUpcomingShifts(group.id, "2027-01-01", 10);
+    expect(shifts.find((s) => s.shiftDate === "2027-01-04")?.householdId).toBe(hhBianchi.id);
+    expect(shifts.find((s) => s.shiftDate === "2027-01-11")?.householdId).toBe(hhAnna.id);
   });
 });

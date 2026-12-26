@@ -62,6 +62,26 @@ function tryDeterministicCensusParse(text: string): ParsedCensusReply | null {
     };
   }
 
+  const trimmed = text.trim();
+  if (!/\b(scambi\w*|al\s+posto\s+di|sostitu\w*|tocca|toccher[aà])\b/i.test(trimmed)) {
+    const claimMatch =
+      trimmed.match(/^partecipo\s+come\s+(.+)$/i) ??
+      trimmed.match(/^(?:io\s+sono|sono\s+io)\s+(.+)$/i) ??
+      trimmed.match(/^(.+?)\s+sono\s+io$/i);
+    const claimedLabel = claimMatch?.[1]?.replace(/[.!]+$/, "").trim();
+    if (claimedLabel && claimedLabel.length <= 80) {
+      return {
+        understood: true,
+        participates: true,
+        householdLabel: claimedLabel,
+        sharedWithNames: [],
+        isPrimaryContact: true,
+        notifyAllMembers: false,
+        clarificationQuestion: null,
+      };
+    }
+  }
+
   return null;
 }
 
@@ -272,17 +292,27 @@ export class CensusService {
       }
     }
 
-    // 2b. Or if user already had a household
-    if (!targetHousehold && params.member.householdId) {
-      targetHousehold =
-        existingHouseholds.find((h) => h.id === params.member.householdId) ?? null;
-    }
-
-    // 2c. Or match by explicit householdLabel (e.g., "Int. 4" or "Famiglia Rossi")
+    // 2b. Check explicit householdLabel FIRST (e.g., "partecipo come Vladislav Bragoi" or "Int. 4")
     if (!targetHousehold && parsed.householdLabel) {
       const normLabel = normalizeName(parsed.householdLabel);
       targetHousehold =
         existingHouseholds.find((h) => normalizeName(h.label) === normLabel) ?? null;
+      if (!targetHousehold) {
+        const subMatches = existingHouseholds.filter((h) => {
+          if (!h.participates) return false;
+          const normExisting = normalizeName(h.label);
+          return normExisting.includes(normLabel) || normLabel.includes(normExisting);
+        });
+        if (subMatches.length === 1) {
+          targetHousehold = subMatches[0]!;
+        }
+      }
+    }
+
+    // 2c. Or if user already had a household
+    if (!targetHousehold && params.member.householdId) {
+      targetHousehold =
+        existingHouseholds.find((h) => h.id === params.member.householdId) ?? null;
     }
 
     // 2d. Reuse member's previously deactivated solo household or unlinked external household when joining

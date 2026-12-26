@@ -14,7 +14,11 @@ import {
 import { getLocalDateTime } from "./calendar/engine.js";
 import { generateIcalFeed } from "./calendar/ical.js";
 import { CondoRepository } from "./db/repository.js";
-import { FreeLLMRouter, type WorkersAiRunner } from "./llm/router.js";
+import {
+  FreeLLMRouter,
+  parseProviderOrder,
+  type WorkersAiRunner,
+} from "./llm/router.js";
 import { BotOrchestrator } from "./services/orchestrator.js";
 import type { ChannelAdapter, ChannelWebhookEvent } from "./types/channel.js";
 import { validateBridgeEvent } from "./types/validators.js";
@@ -24,6 +28,7 @@ import { renderCalendarHtml } from "./web/calendarPage.js";
 export interface WorkerSecrets {
   GEMINI_API_KEY?: string;
   OPENROUTER_API_KEY?: string;
+  LLM_PROVIDER_ORDER?: string;
   BRIDGE_SHARED_SECRET?: string;
   WHATSAPP_BRIDGE_URL?: string;
   TELEGRAM_BOT_TOKEN?: string;
@@ -51,6 +56,7 @@ function buildOrchestrator(env: AppEnv): {
     workersAiFallbackModel: env.WORKERS_AI_FALLBACK_MODEL,
     openRouterApiKey: env.OPENROUTER_API_KEY,
     openRouterModel: env.OPENROUTER_MODEL,
+    providerOrder: parseProviderOrder(env.LLM_PROVIDER_ORDER),
   });
   const orchestrator = new BotOrchestrator(repo, llm, {
     defaultTimezone: env.DEFAULT_TIMEZONE || "Europe/Rome",
@@ -87,6 +93,9 @@ app.get("/health", async (c) => {
     service: "ecoturni-bot",
     groups: groups.length,
     llmConfigured: Boolean(c.env.GEMINI_API_KEY || c.env.AI || c.env.OPENROUTER_API_KEY),
+    llmProviderOrder: parseProviderOrder(c.env.LLM_PROVIDER_ORDER),
+    geminiConfigured: Boolean(c.env.GEMINI_API_KEY),
+    openRouterConfigured: Boolean(c.env.OPENROUTER_API_KEY),
     workersAi: Boolean(c.env.AI),
     channels: {
       whatsappBridge: Boolean(c.env.WHATSAPP_BRIDGE_URL && c.env.BRIDGE_SHARED_SECRET),

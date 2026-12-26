@@ -90,6 +90,8 @@ export interface ParsedCensusReply {
 export interface ParsedUserIntent {
   intent: ValidIntent;
   targetHouseholdHint: string | null;
+  senderHouseholdHint?: string | null;
+  swapMode?: "swap" | "takeover" | null;
   wasteItemQuery: string | null;
   binFilter: string | null;
   targetDateIso: string | null;
@@ -210,9 +212,13 @@ export function validateUserIntent(raw: unknown): ParsedUserIntent {
       ? (obj.intent as ValidIntent)
       : "unknown";
   const rawDate = asNullableTrimmedString(obj.targetDateIso);
+  const rawSwapMode =
+    obj.swapMode === "swap" || obj.swapMode === "takeover" ? obj.swapMode : null;
   return {
     intent,
     targetHouseholdHint: asNullableTrimmedString(obj.targetHouseholdHint),
+    senderHouseholdHint: asNullableTrimmedString(obj.senderHouseholdHint),
+    swapMode: rawSwapMode,
     wasteItemQuery: asNullableTrimmedString(obj.wasteItemQuery),
     binFilter: asNullableTrimmedString(obj.binFilter),
     targetDateIso: rawDate && ISO_DATE_RE.test(rawDate) ? rawDate : null,

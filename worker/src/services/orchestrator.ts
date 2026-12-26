@@ -197,6 +197,51 @@ function parsePendingAction(raw: string | null): PendingAction | null {
         createdAtIso: parsed.createdAtIso,
       };
     }
+    if (
+      parsed.type === "modify_shift" &&
+      (parsed.mode === "swap" || parsed.mode === "reassign_week") &&
+      typeof parsed.requesterHouseholdId === "string" &&
+      typeof parsed.requesterHouseholdLabel === "string" &&
+      typeof parsed.targetHouseholdId === "string" &&
+      typeof parsed.targetHouseholdLabel === "string" &&
+      typeof parsed.targetWeekStart === "string" &&
+      typeof parsed.shiftSummary === "string" &&
+      typeof parsed.requestedBy === "string" &&
+      typeof parsed.createdAtIso === "string"
+    ) {
+      const lm = parsed.linkMember as Record<string, unknown> | null | undefined;
+      const linkMember =
+        lm &&
+        typeof lm === "object" &&
+        typeof lm.memberId === "string" &&
+        typeof lm.displayName === "string" &&
+        typeof lm.householdId === "string" &&
+        typeof lm.householdLabel === "string"
+          ? {
+              memberId: lm.memberId,
+              displayName: lm.displayName,
+              householdId: lm.householdId,
+              householdLabel: lm.householdLabel,
+            }
+          : null;
+      return {
+        type: "modify_shift",
+        mode: parsed.mode,
+        requesterHouseholdId: parsed.requesterHouseholdId,
+        requesterHouseholdLabel: parsed.requesterHouseholdLabel,
+        requesterWeekStart:
+          typeof parsed.requesterWeekStart === "string"
+            ? parsed.requesterWeekStart
+            : null,
+        targetHouseholdId: parsed.targetHouseholdId,
+        targetHouseholdLabel: parsed.targetHouseholdLabel,
+        targetWeekStart: parsed.targetWeekStart,
+        shiftSummary: parsed.shiftSummary,
+        linkMember,
+        requestedBy: parsed.requestedBy,
+        createdAtIso: parsed.createdAtIso,
+      };
+    }
     return null;
   } catch {
     return null;
@@ -236,6 +281,11 @@ function describePendingAction(group: CondoGroup): string | null {
     }
     if (action.type === "import_calendar") {
       return `importazione calendario esistente (${action.calendar.households.length} nuclei, ${action.calendar.explicitShifts.length} turni esatti, ${action.calendar.weeklyAssignments.length} settimane)`;
+    }
+    if (action.type === "modify_shift") {
+      return action.mode === "swap"
+        ? `scambio turno tra ${action.requesterHouseholdLabel} e ${action.targetHouseholdLabel} (${action.shiftSummary})`
+        : `sostituzione turno: ${action.requesterHouseholdLabel} al posto di ${action.targetHouseholdLabel} (${action.shiftSummary})`;
     }
   }
   if (group.pendingScheduleJson) {
@@ -609,9 +659,10 @@ export class BotOrchestrator {
     if (cmd === "/scambio") {
       const member = await this.repo.getMemberByExternalUser(group.id, event.senderId);
       if (!member) return null;
-      return this.swaps.proposeSwap({
+      return this.handleSwapOrTakeoverRequest({
         group,
-        requester: member,
+        member,
+        rawText: restText,
         targetHouseholdHint: restText || null,
         now,
       });
@@ -865,10 +916,13 @@ export class BotOrchestrator {
         return this.handleMarkDone(group, event.senderId, now);
       case "request_swap":
         if (!member) return "⚠️ Non sei ancora registrato nel censimento.";
-        return this.swaps.proposeSwap({
+        return this.handleSwapOrTakeoverRequest({
           group,
-          requester: member,
+          member,
+          rawText: trimmed,
           targetHouseholdHint: intent.targetHouseholdHint,
+          senderHouseholdHint: intent.senderHouseholdHint,
+          swapMode: intent.swapMode,
           now,
         });
       case "accept_swap":
@@ -914,7 +968,15 @@ export class BotOrchestrator {
         return this.handleRequestStartCensus(group, event.senderName, adapter, now);
       case "census_update":
         if (!member) return "⚠️ Non trovato nel censimento.";
-        return this.handleCensusUpdateRequest(group, member, event, adapter, now, isDm);
+        return this.handleCensusUpdateRequest(
+          group,
+          member,
+          event,
+          adapter,
+          now,
+          isDm,
+          intent.senderHouseholdHint
+        );
       case "add_external_household":
         return this.handleManageExternalHousehold(
           group,
@@ -1261,7 +1323,8 @@ export class BotOrchestrator {
     event: IncomingMessageEvent,
     adapter: ChannelAdapter,
     now: Date,
-    isDm: boolean
+    isDm: boolean,
+    senderHouseholdHint?: string | null
   ): Promise<string> {
     const trimmed = event.text.trim();
     const { parsed, errorReply } = await this.census.parseCensusReplyInput({
@@ -1278,12 +1341,30 @@ export class BotOrchestrator {
     }
 
     const participates: boolean = parsed.participates;
+    let resolvedLabel =
+      participates && !parsed.householdLabel && senderHouseholdHint
+        ? senderHouseholdHint
+        : parsed.householdLabel;
+    if (participates && resolvedLabel) {
+      const existingHouseholds = await this.repo.listHouseholds(group.id);
+      const matched = this.findHouseholdByHint(
+        existingHouseholds.filter((h) => h.participates),
+        resolvedLabel
+      );
+      if (matched) {
+        resolvedLabel = matched.label;
+      }
+    }
+    const resolvedParsed =
+      resolvedLabel !== parsed.householdLabel
+        ? { ...parsed, householdLabel: resolvedLabel }
+        : parsed;
 
     if (group.onboardingState === "census_in_progress") {
       const { replyText, censusCompleted } = await this.census.applyParsedCensusReply({
         group,
         member,
-        parsed,
+        parsed: resolvedParsed,
         mentionedUserIds: event.mentionedUserIds,
       });
       if (isDm && censusCompleted) {
@@ -1310,10 +1391,10 @@ export class BotOrchestrator {
       displayName: member.displayName,
       parsed: {
         participates,
-        householdLabel: parsed.householdLabel,
-        sharedWithNames: parsed.sharedWithNames,
-        isPrimaryContact: parsed.isPrimaryContact,
-        notifyAllMembers: parsed.notifyAllMembers,
+        householdLabel: resolvedParsed.householdLabel,
+        sharedWithNames: resolvedParsed.sharedWithNames,
+        isPrimaryContact: resolvedParsed.isPrimaryContact,
+        notifyAllMembers: resolvedParsed.notifyAllMembers,
       },
       mentionedUserIds: event.mentionedUserIds ?? [],
       requestedBy: event.senderName,
@@ -1323,7 +1404,7 @@ export class BotOrchestrator {
       pendingActionJson: JSON.stringify(pending),
     });
 
-    if (!parsed.participates) {
+    if (!resolvedParsed.participates) {
       let householdWarning = "";
       if (member.householdId) {
         const [households, contacts] = await Promise.all([
@@ -1352,15 +1433,15 @@ export class BotOrchestrator {
     }
 
     const detailLines: string[] = [`• Membro: *${member.displayName}*`];
-    if (parsed.householdLabel) {
-      detailLines.push(`• Nucleo: *${parsed.householdLabel}*`);
+    if (resolvedParsed.householdLabel) {
+      detailLines.push(`• Nucleo: *${resolvedParsed.householdLabel}*`);
     }
-    if (parsed.sharedWithNames.length > 0) {
-      detailLines.push(`• Condiviso con: *${parsed.sharedWithNames.join(", ")}*`);
+    if (resolvedParsed.sharedWithNames.length > 0) {
+      detailLines.push(`• Condiviso con: *${resolvedParsed.sharedWithNames.join(", ")}*`);
     }
     const regenNote =
       group.onboardingState === "active"
-        ? "\n_Confermando i turni futuri saranno ricalcolati automaticamente._\n"
+        ? "\n_Se ti colleghi a un nucleo già attivo il calendario resta invariato; altrimenti i turni futuri saranno ricalcolati._\n"
         : "\n";
     return (
       `⚠️ *Conferma aggiornamento partecipazione*\n\n` +
@@ -1429,6 +1510,11 @@ export class BotOrchestrator {
         if (!targetMember) {
           return "⚠️ Membro non trovato nel gruppo.";
         }
+        const activeBefore = (await this.repo.listHouseholds(group.id))
+          .filter((h) => h.participates)
+          .map((h) => h.id)
+          .sort()
+          .join(",");
         const applied = await this.census.applyParsedCensusReply({
           group,
           member: targetMember,
@@ -1443,22 +1529,86 @@ export class BotOrchestrator {
           },
           mentionedUserIds: pendingAction.mentionedUserIds,
         });
+        const activeAfter = (await this.repo.listHouseholds(group.id))
+          .filter((h) => h.participates)
+          .map((h) => h.id)
+          .sort()
+          .join(",");
 
         let calendarNote = "";
         if (group.onboardingState === "active") {
-          const regen = await this.regenerateActiveCalendarShifts(group, now);
-          if (regen.activeHouseholdsCount === 0) {
+          if (activeBefore === activeAfter) {
             calendarNote =
-              `\n\n⚠️ Al momento non ci sono più nuclei attivi in rotazione: i turni futuri sono stati rimossi finché qualcuno non parteciperà di nuovo (es. scrivendo *"partecipo"*).`;
-          } else if (regen.shiftsGenerated > 0) {
-            const base = this.cfg.publicBaseUrl.replace(/\/+$/, "");
-            calendarNote =
-              `\n\n📅 Calendario ricalcolato dal *${formatItalianDate(regen.fromDateIso)}* su *${regen.activeHouseholdsCount}* nuclei attivi (*${regen.shiftsGenerated}* turni futuri).\n` +
-              `🌐 ${base}/c/${group.publicToken}`;
+              "\n\n📅 Il calendario esistente resta invariato (nessun turno duplicato o ricalcolato).";
+          } else {
+            const regen = await this.regenerateActiveCalendarShifts(group, now);
+            if (regen.activeHouseholdsCount === 0) {
+              calendarNote =
+                `\n\n⚠️ Al momento non ci sono più nuclei attivi in rotazione: i turni futuri sono stati rimossi finché qualcuno non parteciperà di nuovo (es. scrivendo *"partecipo"*).`;
+            } else if (regen.shiftsGenerated > 0) {
+              const base = this.cfg.publicBaseUrl.replace(/\/+$/, "");
+              calendarNote =
+                `\n\n📅 Calendario ricalcolato dal *${formatItalianDate(regen.fromDateIso)}* su *${regen.activeHouseholdsCount}* nuclei attivi (*${regen.shiftsGenerated}* turni futuri).\n` +
+                `🌐 ${base}/c/${group.publicToken}`;
+            }
           }
         }
 
         const reply = applied.replyText + calendarNote;
+        if (isDm) {
+          await adapter.sendMessage({ chatId: group.externalChatId, text: reply });
+        }
+        return reply;
+      }
+
+      if (pendingAction.type === "modify_shift") {
+        await this.repo.updateGroupOnboarding(group.id, {
+          pendingActionJson: null,
+        });
+
+        let linkNote = "";
+        if (pendingAction.linkMember) {
+          await this.repo.assignMemberToHousehold({
+            memberId: pendingAction.linkMember.memberId,
+            householdId: pendingAction.linkMember.householdId,
+            participates: true,
+            isPrimaryContact: true,
+            censusStatus: "confirmed",
+          });
+          linkNote = `\n🔗 Account *${pendingAction.linkMember.displayName}* collegato al nucleo *${pendingAction.linkMember.householdLabel}* (nessun turno duplicato).`;
+        }
+
+        const base = this.cfg.publicBaseUrl.replace(/\/+$/, "");
+        let reply: string;
+        if (pendingAction.mode === "swap" && pendingAction.requesterWeekStart) {
+          await this.repo.applyDirectSwap({
+            groupId: group.id,
+            householdAId: pendingAction.requesterHouseholdId,
+            weekAStart: pendingAction.requesterWeekStart,
+            householdBId: pendingAction.targetHouseholdId,
+            weekBStart: pendingAction.targetWeekStart,
+            note: `Scambio ${pendingAction.requesterHouseholdLabel} ⇄ ${pendingAction.targetHouseholdLabel}`,
+          });
+          reply =
+            `✅ *Scambio turno confermato!*\n` +
+            `• *${pendingAction.requesterHouseholdLabel}* (sett. *${formatItalianDate(pendingAction.requesterWeekStart)}*) ⇄ *${pendingAction.targetHouseholdLabel}* (sett. *${formatItalianDate(pendingAction.targetWeekStart)}*)\n` +
+            `📅 ${pendingAction.shiftSummary}${linkNote}\n\n` +
+            `🌐 ${base}/c/${group.publicToken}`;
+        } else {
+          const updated = await this.repo.reassignWeekShifts({
+            groupId: group.id,
+            fromHouseholdId: pendingAction.targetHouseholdId,
+            toHouseholdId: pendingAction.requesterHouseholdId,
+            weekStart: pendingAction.targetWeekStart,
+            note: `Al posto di ${pendingAction.targetHouseholdLabel}`,
+          });
+          reply =
+            `✅ *Turno aggiornato!*\n` +
+            `• *${pendingAction.targetHouseholdLabel}* → *${pendingAction.requesterHouseholdLabel}* (${updated} turni aggiornati)\n` +
+            `📅 ${pendingAction.shiftSummary}${linkNote}\n\n` +
+            `🌐 ${base}/c/${group.publicToken}`;
+        }
+
         if (isDm) {
           await adapter.sendMessage({ chatId: group.externalChatId, text: reply });
         }
@@ -1713,6 +1863,276 @@ export class BotOrchestrator {
     }
 
     return "ℹ️ Non c'è nessuna modifica in attesa di conferma.";
+  }
+
+  private findHouseholdByHint(
+    households: Household[],
+    hint: string | null | undefined,
+    excludeId?: string | null
+  ): Household | null {
+    const norm = normalizeHouseholdName(hint ?? "");
+    if (!norm) return null;
+    const pool = excludeId ? households.filter((h) => h.id !== excludeId) : households;
+    const exact = pool.find((h) => normalizeHouseholdName(h.label) === norm);
+    if (exact) return exact;
+    const subMatches = pool.filter((h) => {
+      const hNorm = normalizeHouseholdName(h.label);
+      return hNorm.includes(norm) || (hNorm.length >= 3 && norm.includes(hNorm));
+    });
+    return subMatches.length === 1 ? subMatches[0]! : null;
+  }
+
+  private detectSenderHouseholdFromText(
+    rawText: string,
+    activeHouseholds: Household[],
+    excludeId?: string | null
+  ): Household | null {
+    const normText = normalizeHouseholdName(rawText);
+    if (!normText) return null;
+    const pool = excludeId
+      ? activeHouseholds.filter((h) => h.id !== excludeId)
+      : activeHouseholds;
+    const matched = pool.filter((h) => {
+      const label = normalizeHouseholdName(h.label);
+      if (label.length < 3) return false;
+      const esc = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const re = new RegExp(
+        `(?:\\b${esc}\\s+sono\\s+io\\b|\\bio\\s+sono\\s+${esc}\\b|\\bsono\\s+${esc}\\b|\\bpartecipo\\s+come\\s+${esc}\\b|\\(\\s*${esc}\\s*\\))`,
+        "i"
+      );
+      return re.test(normText);
+    });
+    return matched.length === 1 ? matched[0]! : null;
+  }
+
+  private formatWeekShiftSummary(
+    shifts: Array<{ shiftDate: string; binName: string }>
+  ): string {
+    return shifts
+      .map((s) => {
+        const wd = (ITALIAN_WEEKDAYS[getIsoWeekday(parseIsoDate(s.shiftDate))] ?? "").slice(0, 3);
+        return `${wd} ${formatItalianDate(s.shiftDate).slice(0, 5)} ${s.binName}`;
+      })
+      .join(", ");
+  }
+
+  private async handleSwapOrTakeoverRequest(params: {
+    group: CondoGroup;
+    member: GroupMember;
+    rawText: string;
+    targetHouseholdHint?: string | null;
+    senderHouseholdHint?: string | null;
+    swapMode?: "swap" | "takeover" | null;
+    now: Date;
+  }): Promise<string> {
+    const { isoDate: todayIso } = getLocalDateTime(params.now, params.group.timezone);
+    const [households, allMembers, upcoming] = await Promise.all([
+      this.repo.listHouseholds(params.group.id),
+      this.repo.listMembers(params.group.id),
+      this.repo.listUpcomingShifts(params.group.id, todayIso, 100),
+    ]);
+    const activeHouseholds = households.filter((h) => h.participates);
+    const targetHousehold = params.targetHouseholdHint
+      ? this.findHouseholdByHint(activeHouseholds, params.targetHouseholdHint)
+      : null;
+
+    let requesterHousehold: Household | null = null;
+    let linkMember: {
+      memberId: string;
+      displayName: string;
+      householdId: string;
+      householdLabel: string;
+    } | null = null;
+
+    const hintedSender =
+      this.findHouseholdByHint(
+        activeHouseholds,
+        params.senderHouseholdHint,
+        targetHousehold?.id
+      ) ??
+      this.detectSenderHouseholdFromText(
+        params.rawText,
+        activeHouseholds,
+        targetHousehold?.id
+      );
+
+    if (hintedSender) {
+      requesterHousehold = hintedSender;
+      if (params.member.householdId !== hintedSender.id) {
+        linkMember = {
+          memberId: params.member.id,
+          displayName: params.member.displayName,
+          householdId: hintedSender.id,
+          householdLabel: hintedSender.label,
+        };
+      }
+    } else if (params.member.householdId) {
+      requesterHousehold =
+        activeHouseholds.find((h) => h.id === params.member.householdId) ?? null;
+    }
+
+    if (!requesterHousehold) {
+      return (
+        `⚠️ Non risulti collegato a nessun nucleo attivo del calendario.\n` +
+        `Scrivi ad esempio *"partecipo come <Tuo Nome>"* oppure *"<Tuo Nome> sono io"* per collegarti al tuo nucleo.`
+      );
+    }
+
+    const inGroupHouseholdIds = new Set(
+      allMembers
+        .filter(
+          (m) =>
+            Boolean(m.householdId) &&
+            m.participates !== false &&
+            m.censusStatus !== "exempt"
+        )
+        .map((m) => m.householdId!)
+    );
+
+    const reqNext = upcoming.find(
+      (s) => s.householdId === requesterHousehold!.id && s.status === "scheduled"
+    );
+
+    const isTakeover =
+      params.swapMode === "takeover" ||
+      /\b(al\s+posto\s+di|sostituisc\w*|faccio\s+io\s+il\s+turno\s+di|copro\s+il\s+turno\s+di)\b/i.test(
+        params.rawText
+      );
+
+    let targetShift = targetHousehold
+      ? upcoming.find(
+          (s) => s.householdId === targetHousehold.id && s.status === "scheduled"
+        )
+      : undefined;
+
+    if (targetHousehold && !targetShift) {
+      return `ℹ️ *${targetHousehold.label}* non ha turni futuri programmati in calendario da scambiare o sostituire.`;
+    }
+    if (!targetHousehold && params.targetHouseholdHint) {
+      return `ℹ️ Non ho trovato nessun nucleo attivo corrispondente a *${params.targetHouseholdHint}*.`;
+    }
+    if (!targetShift) {
+      if (reqNext && !linkMember && !isTakeover) {
+        return this.swaps.proposeSwap({
+          group: params.group,
+          requester: params.member,
+          targetHouseholdHint: null,
+          now: params.now,
+        });
+      }
+      return `ℹ️ Indica con quale condomino vuoi scambiare o quale turno vuoi sostituire (es. *"al posto di Gino Trentini"*).`;
+    }
+
+    if (targetShift.householdId === requesterHousehold.id) {
+      return `ℹ️ Quel turno è già assegnato al nucleo *${requesterHousehold.label}*.`;
+    }
+
+    // Case 1: Standard in-group peer swap (both have upcoming shifts, no takeover, no pending account link)
+    if (
+      reqNext &&
+      !isTakeover &&
+      inGroupHouseholdIds.has(targetShift.householdId) &&
+      !linkMember
+    ) {
+      return this.swaps.proposeSwap({
+        group: params.group,
+        requester: params.member,
+        targetHouseholdHint: targetShift.householdLabel,
+        now: params.now,
+      });
+    }
+
+    const targetWeekStart = getMondayOfWeek(targetShift.shiftDate);
+    const targetWeekEnd = formatIsoDate(addDays(parseIsoDate(targetWeekStart), 6));
+    const targetWeekShifts = upcoming.filter(
+      (s) =>
+        s.householdId === targetShift!.householdId &&
+        s.status === "scheduled" &&
+        s.shiftDate >= targetWeekStart &&
+        s.shiftDate <= targetWeekEnd
+    );
+    const targetSummary = this.formatWeekShiftSummary(
+      targetWeekShifts.length > 0 ? targetWeekShifts : [targetShift]
+    );
+    const linkWarning = linkMember
+      ? `\n🔗 Collegherò anche il tuo account (*${linkMember.displayName}*) al nucleo *${linkMember.householdLabel}* (senza duplicare turni).`
+      : "";
+
+    // Case 2: Confirmed two-way swap (external target household or simultaneous account link)
+    if (reqNext && !isTakeover) {
+      const reqWeekStart = getMondayOfWeek(reqNext.shiftDate);
+      const reqWeekEnd = formatIsoDate(addDays(parseIsoDate(reqWeekStart), 6));
+      const reqWeekShifts = upcoming.filter(
+        (s) =>
+          s.householdId === requesterHousehold!.id &&
+          s.status === "scheduled" &&
+          s.shiftDate >= reqWeekStart &&
+          s.shiftDate <= reqWeekEnd
+      );
+      const reqSummary = this.formatWeekShiftSummary(
+        reqWeekShifts.length > 0 ? reqWeekShifts : [reqNext]
+      );
+      const shiftSummary = `${requesterHousehold.label}: ${reqSummary} ⇄ ${targetShift.householdLabel}: ${targetSummary}`;
+
+      const pending: PendingAction = {
+        type: "modify_shift",
+        mode: "swap",
+        requesterHouseholdId: requesterHousehold.id,
+        requesterHouseholdLabel: requesterHousehold.label,
+        requesterWeekStart: reqWeekStart,
+        targetHouseholdId: targetShift.householdId,
+        targetHouseholdLabel: targetShift.householdLabel,
+        targetWeekStart,
+        shiftSummary,
+        linkMember,
+        requestedBy: params.member.displayName,
+        createdAtIso: params.now.toISOString(),
+      };
+      await this.repo.updateGroupOnboarding(params.group.id, {
+        pendingActionJson: JSON.stringify(pending),
+      });
+
+      const externalNote = !inGroupHouseholdIds.has(targetShift.householdId)
+        ? `\n_(*${targetShift.householdLabel}* è un nucleo esterno al gruppo: confermi tu lo scambio diretto.)_`
+        : "";
+      return (
+        `⚠️ *Conferma scambio turno*\n\n` +
+        `• *${requesterHousehold.label}* (sett. *${formatItalianDate(reqWeekStart)}*): ${reqSummary}\n` +
+        `⇄\n` +
+        `• *${targetShift.householdLabel}* (sett. *${formatItalianDate(targetWeekStart)}*): ${targetSummary}${externalNote}${linkWarning}\n\n` +
+        `✅ Rispondi *"confermo"* (o */confermo*) per applicare, oppure *"annulla"* (o */annulla*) per annullare.`
+      );
+    }
+
+    // Case 3: Confirmed one-way takeover / substitution (explicit takeover or requester has no upcoming shift)
+    const pending: PendingAction = {
+      type: "modify_shift",
+      mode: "reassign_week",
+      requesterHouseholdId: requesterHousehold.id,
+      requesterHouseholdLabel: requesterHousehold.label,
+      requesterWeekStart: null,
+      targetHouseholdId: targetShift.householdId,
+      targetHouseholdLabel: targetShift.householdLabel,
+      targetWeekStart,
+      shiftSummary: targetSummary,
+      linkMember,
+      requestedBy: params.member.displayName,
+      createdAtIso: params.now.toISOString(),
+    };
+    await this.repo.updateGroupOnboarding(params.group.id, {
+      pendingActionJson: JSON.stringify(pending),
+    });
+
+    const pastCycleNote =
+      !reqNext && !isTakeover
+        ? `\n_Nota: *${requesterHousehold.label}* non ha altri turni futuri nel calendario attuale, quindi riassegnerò a *${requesterHousehold.label}* la settimana di *${targetShift.householdLabel}*._`
+        : "";
+    return (
+      `⚠️ *Conferma modifica turno*\n\n` +
+      `• Settimana del *${formatItalianDate(targetWeekStart)}*: ${targetSummary}\n` +
+      `• 🏠 *${targetShift.householdLabel}* → *${requesterHousehold.label}*${pastCycleNote}${linkWarning}\n\n` +
+      `✅ Rispondi *"confermo"* (o */confermo*) per applicare, oppure *"annulla"* (o */annulla*) per annullare.`
+    );
   }
 
   private async handleManageExternalHousehold(

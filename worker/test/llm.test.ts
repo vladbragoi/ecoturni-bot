@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { FreeLLMRouter } from "../src/llm/router.js";
+import { FreeLLMRouter, parseProviderOrder } from "../src/llm/router.js";
 
 describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
   afterEach(() => {
@@ -49,6 +49,7 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
       geminiApiKey: "test-gemini-key",
       openRouterApiKey: "test-openrouter-key",
       openRouterModel: "openrouter/free",
+      providerOrder: ["gemini", "openrouter"],
     });
 
     const schedule = await router.extractMunicipalSchedule({
@@ -465,6 +466,7 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     const router2 = new FreeLLMRouter({
       workersAi: { run: failingRun },
       openRouterApiKey: "test-openrouter-key",
+      providerOrder: ["workers_ai", "openrouter"],
     });
 
     const answer2 = await router2.classifyWasteItem({
@@ -554,6 +556,7 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     const router = new FreeLLMRouter({
       workersAi: { run: runMock },
       openRouterApiKey: "test-openrouter-key",
+      providerOrder: ["workers_ai", "openrouter"],
     });
 
     const summary = await router.summarizeWasteRegulation({
@@ -625,6 +628,8 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     expect(parsed).toEqual({
       intent: "next_shift",
       targetHouseholdHint: null,
+      senderHouseholdHint: null,
+      swapMode: null,
       wasteItemQuery: null,
       binFilter: "carta",
       targetDateIso: "2026-12-29",
@@ -965,6 +970,7 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     const router = new FreeLLMRouter({
       workersAi: { run: runMock, toMarkdown: toMarkdownMock },
       openRouterApiKey: "test-or-key",
+      providerOrder: ["workers_ai", "openrouter"],
     });
 
     const extracted = await router.extractExistingCalendar({
@@ -1101,5 +1107,129 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
 
     expect(calls).toBe(2);
     expect(extracted.households).toEqual(["Famiglia Rossi"]);
+  });
+
+  it("uses OpenRouter as primary by default and falls back to Workers AI when OpenRouter fails", async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      new Response("rate limited", { status: 429 })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const runMock = vi.fn(async (_model: string, _input: Record<string, unknown>) => ({
+      response: "Plastica e metalli (da Workers AI fallback).",
+    }));
+
+    const router = new FreeLLMRouter({
+      openRouterApiKey: "test-or-key",
+      workersAi: { run: runMock },
+    });
+
+    const answer = await router.classifyWasteItem({
+      queryText: "dove butto il flacone?",
+      municipality: "Verona (AMIA)",
+      wasteRulesText: null,
+    });
+
+    expect(answer).toContain("Workers AI fallback");
+    expect(fetchMock).toHaveBeenCalledTimes(2); // attempt 1 + retry on 429
+    expect(runMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("converts PDF via toMarkdown, sends Markdown to OpenRouter first, and falls back to Workers AI on failure", async () => {
+    const capturedBodies: string[] = [];
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      capturedBodies.push(String(init?.body ?? ""));
+      return new Response("upstream error", { status: 500 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const toMarkdownMock = vi.fn(async () => [
+      {
+        format: "markdown",
+        data: "| Data | Frazione | Nucleo |\n| --- | --- | --- |\n| 11/01/2027 | Plastica | Gino Trentini |",
+      },
+    ]);
+    const runMock = vi.fn(async (_model: string, input: Record<string, unknown>) => {
+      const userText = JSON.stringify(input.messages);
+      expect(userText).toContain("Gino Trentini");
+      return {
+        response: JSON.stringify({
+          municipality: "Verona",
+          households: ["Gino Trentini"],
+          rules: [],
+          holidays: [],
+          explicitShifts: [
+            {
+              shiftDate: "2027-01-11",
+              binName: "Plastica",
+              householdLabel: "Gino Trentini",
+              note: null,
+            },
+          ],
+          weeklyAssignments: [],
+        }),
+      };
+    });
+
+    const router = new FreeLLMRouter({
+      openRouterApiKey: "test-or-key",
+      workersAi: { run: runMock, toMarkdown: toMarkdownMock },
+    });
+
+    const extracted = await router.extractExistingCalendar({
+      messageText: "Importa",
+      currentYear: 2026,
+      todayIso: "2026-12-26",
+      media: {
+        kind: "document",
+        mimeType: "application/pdf",
+        dataBase64: "JVBERi0xLjQK",
+        filename: "turni.pdf",
+      },
+    });
+
+    expect(toMarkdownMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalled();
+    expect(capturedBodies[0]).toContain("Gino Trentini");
+    expect(capturedBodies[0]).not.toContain("file-parser");
+    expect(runMock).toHaveBeenCalledTimes(1);
+    expect(extracted.households).toEqual(["Gino Trentini"]);
+  });
+
+  it("never calls Gemini when providerOrder is openrouter,workers_ai even if geminiApiKey is set", async () => {
+    const calledUrls: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+      calledUrls.push(String(input));
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: "Risposta OpenRouter" } }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const runMock = vi.fn(async () => ({ response: "Workers AI should not run" }));
+
+    const order = parseProviderOrder("openrouter,workers_ai");
+    expect(order).toEqual(["openrouter", "workers_ai"]);
+
+    const router = new FreeLLMRouter({
+      geminiApiKey: "legacy-gemini-key",
+      openRouterApiKey: "test-or-key",
+      workersAi: { run: runMock },
+      providerOrder: order,
+    });
+
+    const answer = await router.classifyWasteItem({
+      queryText: "dove va la carta?",
+      municipality: "Verona (AMIA)",
+      wasteRulesText: null,
+    });
+
+    expect(answer).toBe("Risposta OpenRouter");
+    expect(calledUrls).toEqual(["https://openrouter.ai/api/v1/chat/completions"]);
+    expect(calledUrls.some((u) => u.includes("googleapis.com"))).toBe(false);
+    expect(runMock).not.toHaveBeenCalled();
   });
 });

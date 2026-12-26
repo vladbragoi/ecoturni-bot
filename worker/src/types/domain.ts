@@ -63,6 +63,25 @@ export type PendingAction =
       calendar: ExtractedExistingCalendar;
       requestedBy: string;
       createdAtIso: string;
+    }
+  | {
+      type: "modify_shift";
+      mode: "swap" | "reassign_week";
+      requesterHouseholdId: string;
+      requesterHouseholdLabel: string;
+      requesterWeekStart: string | null;
+      targetHouseholdId: string;
+      targetHouseholdLabel: string;
+      targetWeekStart: string;
+      shiftSummary: string;
+      linkMember?: {
+        memberId: string;
+        displayName: string;
+        householdId: string;
+        householdLabel: string;
+      } | null;
+      requestedBy: string;
+      createdAtIso: string;
     };
 
 export interface CondoGroup {

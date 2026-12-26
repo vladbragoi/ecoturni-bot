@@ -843,6 +843,79 @@ export class CondoRepository {
     ]);
   }
 
+  async applyDirectSwap(params: {
+    groupId: string;
+    householdAId: string;
+    weekAStart: string;
+    householdBId: string;
+    weekBStart: string;
+    note?: string;
+  }): Promise<void> {
+    const aEnd = formatIsoDate(addDays(parseIsoDate(params.weekAStart), 6));
+    const bEnd = formatIsoDate(addDays(parseIsoDate(params.weekBStart), 6));
+    const noteText = params.note ?? "Scambio confermato";
+
+    await this.db.batch([
+      this.db
+        .prepare(
+          `UPDATE shifts
+           SET household_id = ?, note = CASE WHEN note IS NULL OR note = '' THEN ? ELSE note || ' | ' || ? END
+           WHERE group_id = ? AND household_id = ? AND shift_date BETWEEN ? AND ?`
+        )
+        .bind(
+          params.householdBId,
+          noteText,
+          noteText,
+          params.groupId,
+          params.householdAId,
+          params.weekAStart,
+          aEnd
+        ),
+      this.db
+        .prepare(
+          `UPDATE shifts
+           SET household_id = ?, note = CASE WHEN note IS NULL OR note = '' THEN ? ELSE note || ' | ' || ? END
+           WHERE group_id = ? AND household_id = ? AND shift_date BETWEEN ? AND ?`
+        )
+        .bind(
+          params.householdAId,
+          noteText,
+          noteText,
+          params.groupId,
+          params.householdBId,
+          params.weekBStart,
+          bEnd
+        ),
+    ]);
+  }
+
+  async reassignWeekShifts(params: {
+    groupId: string;
+    fromHouseholdId: string;
+    toHouseholdId: string;
+    weekStart: string;
+    note: string;
+  }): Promise<number> {
+    const weekEnd = formatIsoDate(addDays(parseIsoDate(params.weekStart), 6));
+    const res = await this.db
+      .prepare(
+        `UPDATE shifts
+         SET household_id = ?, note = CASE WHEN note IS NULL OR note = '' THEN ? ELSE note || ' | ' || ? END
+         WHERE group_id = ? AND household_id = ? AND shift_date BETWEEN ? AND ? AND status = 'scheduled'`
+      )
+      .bind(
+        params.toHouseholdId,
+        params.note,
+        params.note,
+        params.groupId,
+        params.fromHouseholdId,
+        params.weekStart,
+        weekEnd
+      )
+      .run();
+    return res.meta.changes ?? 0;
+  }
+
   async rejectSwap(swapId: string): Promise<void> {
     await this.db
       .prepare(

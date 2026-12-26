@@ -187,6 +187,8 @@ const INTENT_JSON_SCHEMA = {
       ],
     },
     targetHouseholdHint: { type: ["string", "null"] },
+    senderHouseholdHint: { type: ["string", "null"] },
+    swapMode: { type: ["string", "null"], enum: ["swap", "takeover", null] },
     wasteItemQuery: { type: ["string", "null"] },
     binFilter: { type: ["string", "null"] },
     targetDateIso: { type: ["string", "null"] },
@@ -276,6 +278,28 @@ export interface WorkersAiRunner {
   ): Promise<Array<{ format: string; data?: string; error?: string }>>;
 }
 
+export type LLMProviderName = "openrouter" | "workers_ai" | "gemini";
+
+const DEFAULT_PROVIDER_ORDER: readonly LLMProviderName[] = [
+  "openrouter",
+  "workers_ai",
+  "gemini",
+];
+
+const VALID_PROVIDERS = new Set<LLMProviderName>(DEFAULT_PROVIDER_ORDER);
+
+export function parseProviderOrder(raw?: string): LLMProviderName[] {
+  if (!raw || !raw.trim()) return [...DEFAULT_PROVIDER_ORDER];
+  const parsed: LLMProviderName[] = [];
+  for (const token of raw.split(",")) {
+    const normalized = token.trim().toLowerCase() as LLMProviderName;
+    if (VALID_PROVIDERS.has(normalized) && !parsed.includes(normalized)) {
+      parsed.push(normalized);
+    }
+  }
+  return parsed.length > 0 ? parsed : [...DEFAULT_PROVIDER_ORDER];
+}
+
 export interface LLMRouterConfig {
   geminiApiKey?: string;
   geminiModel?: string;
@@ -285,6 +309,7 @@ export interface LLMRouterConfig {
   workersAiFallbackModel?: string;
   openRouterApiKey?: string;
   openRouterModel?: string;
+  providerOrder?: LLMProviderName[];
 }
 
 interface GeminiInteractionResponse {
@@ -367,6 +392,7 @@ export class FreeLLMRouter implements LLMClient {
   private readonly workersAiFallbackModel: string;
   private readonly openRouterApiKey: string;
   private readonly openRouterModel: string;
+  private readonly providerOrder: LLMProviderName[];
 
   constructor(cfg: LLMRouterConfig) {
     this.geminiApiKey = (cfg.geminiApiKey ?? "").trim();
@@ -384,6 +410,10 @@ export class FreeLLMRouter implements LLMClient {
     this.openRouterApiKey = (cfg.openRouterApiKey ?? "").trim();
     this.openRouterModel =
       (cfg.openRouterModel ?? "openrouter/free").trim() || "openrouter/free";
+    this.providerOrder =
+      cfg.providerOrder && cfg.providerOrder.length > 0
+        ? cfg.providerOrder
+        : [...DEFAULT_PROVIDER_ORDER];
   }
 
   get isConfigured(): boolean {
@@ -450,6 +480,7 @@ export class FreeLLMRouter implements LLMClient {
     prompt: string;
     media?: MediaAttachment;
     jsonSchema?: Record<string, unknown>;
+    maxTokens?: number;
   }): Promise<string> {
     const userContent: Array<Record<string, unknown>> = [
       { type: "text", text: params.prompt },
@@ -524,9 +555,13 @@ export class FreeLLMRouter implements LLMClient {
           ? useEnhancedOptions
             ? 25_000
             : 20_000
-          : useEnhancedOptions
-            ? 10_000
-            : 8_000;
+          : (params.maxTokens ?? 2048) >= 3000
+            ? useEnhancedOptions
+              ? 18_000
+              : 14_000
+            : useEnhancedOptions
+              ? 10_000
+              : 8_000;
 
       let data: {
         model?: string;
@@ -794,80 +829,81 @@ export class FreeLLMRouter implements LLMClient {
   }): Promise<string> {
     if (!this.isConfigured) {
       throw new Error(
-        "No LLM provider configured (set GEMINI_API_KEY, Workers AI binding, or OPENROUTER_API_KEY)"
+        "No LLM provider configured (set OPENROUTER_API_KEY, Workers AI binding, or GEMINI_API_KEY)"
       );
     }
 
     const isDocument = params.media?.kind === "document";
-    const canUseWorkersAi = Boolean(
-      this.workersAi && (!isDocument || typeof this.workersAi.toMarkdown === "function")
-    );
-    const hasFallback = Boolean(canUseWorkersAi || this.openRouterApiKey);
-
-    if (this.geminiApiKey) {
-      try {
-        return await this.callGemini(params);
-      } catch (err) {
-        console.error(
-          JSON.stringify({
-            message: "gemini_call_failed",
-            error: err instanceof Error ? err.message : String(err),
-            fallbackAvailable: hasFallback,
-          })
-        );
-        if (!hasFallback) throw err;
-      }
-    }
+    let effectivePrompt = params.prompt;
+    let effectiveMedia = params.media;
 
     if (isDocument && params.media && this.workersAi?.toMarkdown) {
       const pdfMarkdown = await this.convertDocumentToMarkdown(params.media);
       if (pdfMarkdown) {
-        const enrichedPrompt = `${params.prompt}\n\nContenuto estratto dal documento PDF:\n${pdfMarkdown}`;
-        try {
-          return await this.callWorkersAi({
-            ...params,
-            prompt: enrichedPrompt,
-            media: undefined,
-          });
-        } catch (err) {
-          console.error(
-            JSON.stringify({
-              message: "workers_ai_call_failed",
-              error: err instanceof Error ? err.message : String(err),
-              fallbackAvailable: Boolean(this.openRouterApiKey),
-            })
-          );
-          if (!this.openRouterApiKey) throw err;
-          return this.callOpenRouter({
-            systemInstruction: params.systemInstruction,
-            prompt: enrichedPrompt,
-            media: undefined,
-            jsonSchema: params.jsonSchema,
-          });
-        }
-      }
-    } else if (canUseWorkersAi) {
-      try {
-        return await this.callWorkersAi(params);
-      } catch (err) {
-        console.error(
-          JSON.stringify({
-            message: "workers_ai_call_failed",
-            error: err instanceof Error ? err.message : String(err),
-            fallbackAvailable: Boolean(this.openRouterApiKey),
-          })
-        );
-        if (!this.openRouterApiKey) throw err;
+        effectivePrompt = `${params.prompt}\n\nContenuto estratto dal documento PDF:\n${pdfMarkdown}`;
+        effectiveMedia = undefined;
       }
     }
 
-    if (this.openRouterApiKey) {
-      return this.callOpenRouter({
-        systemInstruction: params.systemInstruction,
-        prompt: params.prompt,
-        media: params.media,
-        jsonSchema: params.jsonSchema,
-      });
+    const runnable: Array<{ name: LLMProviderName; run: () => Promise<string> }> = [];
+    for (const provider of this.providerOrder) {
+      if (provider === "openrouter" && this.openRouterApiKey) {
+        runnable.push({
+          name: "openrouter",
+          run: () =>
+            this.callOpenRouter({
+              systemInstruction: params.systemInstruction,
+              prompt: effectivePrompt,
+              media: effectiveMedia,
+              jsonSchema: params.jsonSchema,
+              maxTokens: params.maxTokens,
+            }),
+        });
+      } else if (
+        provider === "workers_ai" &&
+        this.workersAi &&
+        effectiveMedia?.kind !== "document"
+      ) {
+        runnable.push({
+          name: "workers_ai",
+          run: () =>
+            this.callWorkersAi({
+              systemInstruction: params.systemInstruction,
+              prompt: effectivePrompt,
+              media: effectiveMedia,
+              jsonSchema: params.jsonSchema,
+              maxTokens: params.maxTokens,
+            }),
+        });
+      } else if (provider === "gemini" && this.geminiApiKey) {
+        runnable.push({
+          name: "gemini",
+          run: () =>
+            this.callGemini({
+              systemInstruction: params.systemInstruction,
+              prompt: params.prompt,
+              media: params.media,
+              jsonSchema: params.jsonSchema,
+            }),
+        });
+      }
+    }
+
+    for (let i = 0; i < runnable.length; i++) {
+      const step = runnable[i]!;
+      const fallbackAvailable = i < runnable.length - 1;
+      try {
+        return await step.run();
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            message: `${step.name}_call_failed`,
+            error: err instanceof Error ? err.message : String(err),
+            fallbackAvailable,
+          })
+        );
+        if (!fallbackAvailable) throw err;
+      }
     }
 
     throw new Error("No LLM provider available for this request");
@@ -1064,9 +1100,10 @@ export class FreeLLMRouter implements LLMClient {
       "Sei EcoTurni, assistente condominiale naturale. " +
       "Classifica l'intento del messaggio scegliendo l'azione corretta in JSON. " +
       "Non inventare mai date o turni: per turni usa sempre gli intenti dedicati (today_shift, next_shift, my_next_shift, upcoming_shifts). " +
-      "Se l'utente chiede di essere rimosso, tolto, escluso dal calendario/turni o di aggiungersi/partecipare/cambiare il PROPRIO nucleo, usa SEMPRE census_update (anche se onboardingState='active'; NON rifiutare mai queste richieste in chat). " +
+      "Se l'utente chiede di essere rimosso, tolto, escluso dal calendario/turni o di aggiungersi/partecipare/cambiare/collegare il PROPRIO nucleo (es. 'vladislav bragoi sono io', 'partecipo come Vladislav Bragoi'), usa SEMPRE census_update (anche se onboardingState='active'; NON rifiutare mai queste richieste in chat) e imposta senderHouseholdHint se cita un nome di activeHouseholds. " +
       "Se chiede di aggiungere manualmente al calendario un ALTRO condomino o nucleo (anche non presente nel gruppo), usa SEMPRE add_external_household con il nome in targetHouseholdHint. " +
       "Se chiede di rimuovere/togliere dal calendario un ALTRO nucleo/condomino, usa SEMPRE remove_household con il nome in targetHouseholdHint. " +
+      "Se l'utente dice che si e scambiato con qualcuno o che fara il turno al posto di qualcuno (es. 'vladislav bragoi sono io. Mi sono scambiato con Gino Trentini' oppure 'tocchera a me (vladislav bragoi) al posto di Gino Trentini'), usa SEMPRE request_swap, imposta targetHouseholdHint all'altro nucleo, imposta senderHouseholdHint al proprio nucleo se nominato, e imposta swapMode='takeover' per sostituzioni a senso unico ('al posto di', 'faccio io il turno di', 'sostituisco') oppure 'swap' per scambi. " +
       "Se l'utente invia o chiede di importare/copiare un calendario condominiale esistente con nomi di condomini/nuclei e turni o settimane gia assegnate (da testo, foto o PDF), usa SEMPRE import_calendar (distinto da municipal_schedule, che riguarda solo i giorni/bidoni del Comune senza assegnazioni ai condomini). " +
       "Usa help SOLO se l'utente chiede esplicitamente cosa sai fare o l'elenco dei comandi. " +
       "Per saluti, ringraziamenti o domande su come funziona EcoTurni, durata del calendario attuale, aggiornamenti automatici, generazione turni o promemoria (es. orario promemoria, comune configurato), " +
@@ -1115,7 +1152,7 @@ export class FreeLLMRouter implements LLMClient {
       "- upcoming_shifts: chiede la lista dei prossimi turni, della settimana o del mese (opzionalmente con binFilter)",
       "- show_calendar_link: chiede il calendario completo, link web, PDF o feed .ics",
       "- mark_done: avvisa di aver gia portato fuori il bidone / completato il turno",
-      "- request_swap: chiede di scambiare/spostare il proprio turno (es. 'sono via settimana prossima, scambio con Mario'; estrai targetHouseholdHint se nominato)",
+      "- request_swap: chiede di scambiare/spostare il proprio turno o sostituire un altro nucleo (es. 'sono via settimana prossima, scambio con Mario', 'vladislav bragoi sono io. Mi sono scambiato con Gino Trentini', 'tocchera a me (vladislav bragoi) al posto di Gino Trentini'); estrai targetHouseholdHint (altro nucleo), senderHouseholdHint (proprio nucleo se citato), e swapMode ('takeover' per sostituzioni a senso unico o 'swap' per scambi)",
       "- accept_swap: accetta una proposta di scambio in attesa (solo se 'Utente ha una proposta di scambio turno in attesa' e 'si')",
       "- reject_swap: rifiuta una proposta di scambio in attesa (solo se 'Utente ha una proposta di scambio turno in attesa' e 'si')",
       "- confirm_action: conferma una modifica in attesa (calendario, regolamento, comune o riavvio censimento) quando 'Modifica in attesa di conferma' NON e 'nessuna' (es. 'si', 'confermo', 'ok procedi', 'salva', 'va bene')",
@@ -1127,7 +1164,7 @@ export class FreeLLMRouter implements LLMClient {
       "- update_municipality: chiede di impostare o cambiare il comune del condominio (estrai il nome in municipalityName)",
       "- census_status: chiede chi partecipa, l'elenco dei nuclei o lo stato del censimento",
       "- start_census: chiede di avviare o riprendere il censimento del gruppo",
-      "- census_update: chiede per SE STESSO di essere rimosso/tolto/escluso dal calendario o dai turni, non partecipare piu, dichiararsi esentato, partecipare ai turni, aggiungersi al calendario o cambiare il proprio nucleo/coinquilini (valido in QUALSIASI stato, anche se onboardingState='active'; NON usare chat per queste richieste)",
+      "- census_update: chiede per SE STESSO di essere rimosso/tolto/escluso dal calendario o dai turni, non partecipare piu, dichiararsi esentato, partecipare ai turni, aggiungersi al calendario, cambiare il proprio nucleo/coinquilini o collegare il proprio account a un nucleo esistente (es. 'vladislav bragoi sono io', 'partecipo come Vladislav Bragoi' -> imposta senderHouseholdHint; valido in QUALSIASI stato, anche se onboardingState='active'; NON usare chat per queste richieste)",
       "- add_external_household: chiede di aggiungere manualmente al calendario/rotazione un ALTRO condomino o nucleo familiare (anche non presente nel gruppo, es. 'aggiungi Famiglia Rossi al calendario', 'inserisci il Sig. Bianchi (Int. 3) nei turni'); estrai il nome/etichetta esatta in targetHouseholdHint",
       "- remove_household: chiede di rimuovere/togliere dal calendario o dai turni un ALTRO nucleo/condomino (es. 'rimuovi Famiglia Rossi dal calendario', 'togli Sig. Bianchi dai turni'); estrai il nome/etichetta in targetHouseholdHint",
       "- municipal_schedule: invia o aggiorna giorni/bidoni/volantino del calendario comunale (senza nomi di condomini)",
