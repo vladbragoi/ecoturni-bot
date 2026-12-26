@@ -698,5 +698,7 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     expect(firstMessages[1]?.content).toContain(
       'Modifica in attesa di conferma: cambio comune da "Verona (AMIA)" a "Milano (AMSA)"'
     );
+    expect(firstMessages[1]?.content).toContain("rimosso/tolto/escluso dal calendario");
+    expect(firstMessages[1]?.content).toContain("onboardingState='active'");
   });
 });

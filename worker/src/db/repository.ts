@@ -443,6 +443,16 @@ export class CondoRepository {
       .run();
   }
 
+  async setHouseholdParticipates(
+    householdId: string,
+    participates: boolean
+  ): Promise<void> {
+    await this.db
+      .prepare("UPDATE households SET participates = ? WHERE id = ?")
+      .bind(participates ? 1 : 0, householdId)
+      .run();
+  }
+
   async getHouseholdContacts(householdId: string): Promise<GroupMember[]> {
     const { results } = await this.db
       .prepare(

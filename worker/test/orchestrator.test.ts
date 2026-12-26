@@ -197,7 +197,15 @@ function createMockLLM(): LLMClient {
       if (lower.includes("prossimo turno")) {
         return { ...base, intent: "next_shift" };
       }
-      if (lower.includes("partecipo") || context?.onboardingState === "census_in_progress") {
+      if (
+        lower.includes("rimosso dal calendario") ||
+        lower.includes("toglimi dai turni") ||
+        lower.includes("non partecipo più") ||
+        lower.includes("aggiungimi al calendario") ||
+        lower.includes("partecipo di nuovo") ||
+        lower.includes("partecipo") ||
+        context?.onboardingState === "census_in_progress"
+      ) {
         return { ...base, intent: "census_update" };
       }
       if (lower.includes("comune di milano") && lower.includes("plastica")) {
@@ -1451,5 +1459,180 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(afterConfirm?.municipality).toBe("Milano");
     const shiftsAfterConfirm = await repo.listUpcomingShifts(group.id, "2026-12-28", 5);
     expect(shiftsAfterConfirm.some((s) => s.binName === "Plastica")).toBe(true);
+  });
+
+  it("handles removal and re-joining on an active calendar with confirmation and deterministic shift regeneration", async () => {
+    const adapter = new MockAdapter();
+    const fixedNow = new Date("2026-12-28T10:00:00Z"); // Monday (today = 2026-12-28)
+    const { group } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100995",
+      name: "EcoTurni OptOut",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+
+    await repo.upsertParticipants(group.id, [
+      { externalUserId: "9001", displayName: "Marco" },
+      { externalUserId: "9002", displayName: "Anna" },
+    ]);
+    const marco = await repo.getMemberByExternalUser(group.id, "9001");
+    const anna = await repo.getMemberByExternalUser(group.id, "9002");
+
+    const hhMarco = await repo.createHousehold({
+      groupId: group.id,
+      label: "Marco",
+      participates: true,
+    });
+    const hhAnna = await repo.createHousehold({
+      groupId: group.id,
+      label: "Anna",
+      participates: true,
+    });
+    await repo.assignMemberToHousehold({
+      memberId: marco!.id,
+      householdId: hhMarco.id,
+      participates: true,
+      isPrimaryContact: true,
+      censusStatus: "confirmed",
+    });
+    await repo.assignMemberToHousehold({
+      memberId: anna!.id,
+      householdId: hhAnna.id,
+      participates: true,
+      isPrimaryContact: true,
+      censusStatus: "confirmed",
+    });
+
+    await repo.replaceMunicipalSchedule(
+      group.id,
+      [
+        { weekday: 0, binName: "Plastica", frequency: "weekly" },
+        { weekday: 3, binName: "Carta", frequency: "weekly" },
+      ],
+      []
+    );
+    await repo.replaceFutureShifts(group.id, "2026-12-28", [
+      {
+        groupId: group.id,
+        shiftDate: "2026-12-28",
+        binName: "Plastica",
+        householdId: hhMarco.id,
+        status: "completed",
+        note: null,
+      },
+      {
+        groupId: group.id,
+        shiftDate: "2026-12-31",
+        binName: "Carta",
+        householdId: hhMarco.id,
+        status: "scheduled",
+        note: null,
+      },
+      {
+        groupId: group.id,
+        shiftDate: "2027-01-04",
+        binName: "Plastica",
+        householdId: hhAnna.id,
+        status: "scheduled",
+        note: null,
+      },
+    ]);
+    await repo.updateGroupOnboarding(group.id, {
+      onboardingState: "active",
+      municipality: "Verona",
+    });
+
+    const sendAs = (
+      id: string,
+      userId: string,
+      name: string,
+      text: string,
+      isMentioningBot = true
+    ) =>
+      orchestrator.handleEvent(
+        {
+          type: "message",
+          channel: "telegram",
+          eventId: id,
+          chatId: "-100995",
+          chatName: "EcoTurni OptOut",
+          isGroup: true,
+          senderId: userId,
+          senderName: name,
+          text,
+          isMentioningBot,
+          isReplyToBot: false,
+          timestampIso: fixedNow.toISOString(),
+        },
+        adapter,
+        fixedNow
+      );
+
+    // 1. Marco asks to be removed -> stages confirmation without mutating D1
+    await sendAs("rem-1", "9001", "Marco", "voglio essere rimosso dal calendario");
+    const stagedRem = await repo.getGroupById(group.id);
+    expect(stagedRem?.pendingActionJson).toContain("census_update");
+    expect((await repo.getMemberByExternalUser(group.id, "9001"))?.censusStatus).toBe(
+      "confirmed"
+    );
+    expect((await repo.listHouseholds(group.id)).filter((h) => h.participates)).toHaveLength(
+      2
+    );
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Conferma rimozione dal calendario");
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Marco");
+
+    // 2. Cancel via /annulla leaves everything untouched
+    await sendAs("rem-cancel", "9001", "Marco", "/annulla", false);
+    expect((await repo.getGroupById(group.id))?.pendingActionJson).toBeNull();
+    expect((await repo.listHouseholds(group.id)).filter((h) => h.participates)).toHaveLength(
+      2
+    );
+
+    // 3. Re-request and confirm -> Marco exempt, household deactivated (row preserved!), future shifts regenerated for Anna only, today's completed shift preserved!
+    await sendAs("rem-2", "9001", "Marco", "voglio essere rimosso dal calendario");
+    await sendAs("rem-yes", "9001", "Marco", "confermo", false);
+
+    const marcoAfter = await repo.getMemberByExternalUser(group.id, "9001");
+    expect(marcoAfter?.censusStatus).toBe("exempt");
+    expect(marcoAfter?.householdId).toBeNull();
+    const householdsAfter1 = await repo.listHouseholds(group.id);
+    expect(householdsAfter1).toHaveLength(2); // row preserved for historical shift FK
+    expect(householdsAfter1.find((h) => h.id === hhMarco.id)?.participates).toBe(false);
+    expect(householdsAfter1.find((h) => h.id === hhAnna.id)?.participates).toBe(true);
+
+    const todayShiftsAfter = await repo.getShiftsOnDate(group.id, "2026-12-28");
+    expect(todayShiftsAfter).toHaveLength(1);
+    expect(todayShiftsAfter[0]?.status).toBe("completed");
+    expect(todayShiftsAfter[0]?.householdId).toBe(hhMarco.id);
+
+    const futureShiftsAfter1 = await repo.listUpcomingShifts(group.id, "2026-12-29", 10);
+    expect(futureShiftsAfter1.length).toBeGreaterThan(0);
+    expect(futureShiftsAfter1.every((s) => s.householdId === hhAnna.id)).toBe(true);
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Calendario ricalcolato");
+
+    // 4. Last active member (Anna) removes herself -> 1 -> 0 clears future shifts
+    await sendAs("rem-anna", "9002", "Anna", "voglio essere rimosso dal calendario");
+    await sendAs("rem-anna-yes", "9002", "Anna", "/confermo", false);
+
+    expect((await repo.listHouseholds(group.id)).filter((h) => h.participates)).toHaveLength(
+      0
+    );
+    const futureShiftsAfter2 = await repo.listUpcomingShifts(group.id, "2026-12-29", 10);
+    expect(futureShiftsAfter2).toHaveLength(0);
+    expect(adapter.groupMessages.at(-1)?.text).toContain("non ci sono più nuclei attivi");
+
+    // 5. Marco re-joins -> 0 -> 1 reactivates his existing household (no duplicate) and regenerates shifts
+    await sendAs("rejoin-marco", "9001", "Marco", "partecipo di nuovo");
+    expect((await repo.getGroupById(group.id))?.pendingActionJson).toContain("census_update");
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Conferma aggiornamento partecipazione");
+    await sendAs("rejoin-marco-yes", "9001", "Marco", "/confermo", false);
+
+    const householdsAfterRejoin = await repo.listHouseholds(group.id);
+    expect(householdsAfterRejoin).toHaveLength(2); // reused existing household row!
+    expect(householdsAfterRejoin.find((h) => h.id === hhMarco.id)?.participates).toBe(true);
+    const futureShiftsAfterRejoin = await repo.listUpcomingShifts(group.id, "2026-12-29", 10);
+    expect(futureShiftsAfterRejoin.length).toBeGreaterThan(0);
+    expect(futureShiftsAfterRejoin.every((s) => s.householdId === hhMarco.id)).toBe(true);
   });
 });

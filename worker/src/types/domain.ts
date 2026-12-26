@@ -33,6 +33,22 @@ export type PendingAction =
       previousState: OnboardingState;
       requestedBy: string;
       createdAtIso: string;
+    }
+  | {
+      type: "census_update";
+      memberId: string;
+      externalUserId: string;
+      displayName: string;
+      parsed: {
+        participates: boolean;
+        householdLabel: string | null;
+        sharedWithNames: string[];
+        isPrimaryContact: boolean;
+        notifyAllMembers: boolean;
+      };
+      mentionedUserIds: string[];
+      requestedBy: string;
+      createdAtIso: string;
     };
 
 export interface CondoGroup {

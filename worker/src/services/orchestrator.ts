@@ -5,10 +5,13 @@
 
 import {
   ITALIAN_WEEKDAYS,
+  addDays,
+  formatIsoDate,
   formatItalianDate,
   generateDeterministicShifts,
   getIsoWeekday,
   getLocalDateTime,
+  getMondayOfWeek,
   getNextMonday,
   parseIsoDate,
 } from "../calendar/engine.js";
@@ -20,7 +23,7 @@ import type {
   IncomingMessageEvent,
   MediaAttachment,
 } from "../types/channel.js";
-import type { CondoGroup, PendingAction } from "../types/domain.js";
+import type { CondoGroup, GroupMember, PendingAction } from "../types/domain.js";
 import { CensusService } from "./census.js";
 import { OnboardingService } from "./onboarding.js";
 import { SwapService } from "./swaps.js";
@@ -99,6 +102,43 @@ function parsePendingAction(raw: string | null): PendingAction | null {
         createdAtIso: parsed.createdAtIso,
       };
     }
+    if (
+      parsed.type === "census_update" &&
+      typeof parsed.memberId === "string" &&
+      typeof parsed.externalUserId === "string" &&
+      typeof parsed.displayName === "string" &&
+      typeof parsed.requestedBy === "string" &&
+      typeof parsed.createdAtIso === "string" &&
+      parsed.parsed &&
+      typeof parsed.parsed === "object"
+    ) {
+      const p = parsed.parsed as Record<string, unknown>;
+      if (typeof p.participates === "boolean") {
+        return {
+          type: "census_update",
+          memberId: parsed.memberId,
+          externalUserId: parsed.externalUserId,
+          displayName: parsed.displayName,
+          parsed: {
+            participates: p.participates,
+            householdLabel:
+              typeof p.householdLabel === "string" ? p.householdLabel : null,
+            sharedWithNames: Array.isArray(p.sharedWithNames)
+              ? p.sharedWithNames.filter((x): x is string => typeof x === "string")
+              : [],
+            isPrimaryContact:
+              typeof p.isPrimaryContact === "boolean" ? p.isPrimaryContact : true,
+            notifyAllMembers:
+              typeof p.notifyAllMembers === "boolean" ? p.notifyAllMembers : false,
+          },
+          mentionedUserIds: Array.isArray(parsed.mentionedUserIds)
+            ? parsed.mentionedUserIds.filter((x): x is string => typeof x === "string")
+            : [],
+          requestedBy: parsed.requestedBy,
+          createdAtIso: parsed.createdAtIso,
+        };
+      }
+    }
     return null;
   } catch {
     return null;
@@ -116,6 +156,11 @@ function describePendingAction(group: CondoGroup): string | null {
     }
     if (action.type === "restart_census") {
       return "riavvio del censimento condominiale";
+    }
+    if (action.type === "census_update") {
+      return action.parsed.participates
+        ? `aggiunta/aggiornamento partecipazione di ${action.displayName} al calendario`
+        : `rimozione di ${action.displayName} dal calendario/turni`;
     }
   }
   if (group.pendingScheduleJson) {
@@ -689,27 +734,9 @@ export class BotOrchestrator {
         return this.formatCensusStatus(group);
       case "start_census":
         return this.handleRequestStartCensus(group, event.senderName, adapter, now);
-      case "census_update": {
+      case "census_update":
         if (!member) return "⚠️ Non trovato nel censimento.";
-        const { replyText, censusCompleted } = await this.census.handleCensusReply({
-          group,
-          member,
-          text: trimmed,
-          mentionedUserIds: event.mentionedUserIds,
-          media: event.media,
-        });
-        if (isDm && censusCompleted) {
-          const summary = await this.census.getCensusSummary(group.id);
-          await adapter.sendMessage({
-            chatId: group.externalChatId,
-            text:
-              `🎉 *Censimento completato per ${group.name}!*\n` +
-              `🏠 Nuclei attivi (${summary.activeHouseholds.length}): ${summary.activeHouseholds.map((h) => h.label).join(", ")}\n\n` +
-              `📅 Ora invia qui la *foto o il PDF del calendario comunale* (o scrivi giorni e bidoni) citandomi!`,
-          });
-        }
-        return replyText;
-      }
+        return this.handleCensusUpdateRequest(group, member, event, adapter, now, isDm);
       case "municipal_schedule":
         return this.onboarding.extractAndStageMunicipalSchedule({
           group,
@@ -956,6 +983,172 @@ export class BotOrchestrator {
     );
   }
 
+  private async regenerateActiveCalendarShifts(
+    group: CondoGroup,
+    now: Date
+  ): Promise<{
+    activeHouseholdsCount: number;
+    shiftsGenerated: number;
+    fromDateIso: string;
+  }> {
+    const { isoDate: todayIso } = getLocalDateTime(now, group.timezone);
+    const todayShifts = await this.repo.getShiftsOnDate(group.id, todayIso);
+    const hasCompletedToday = todayShifts.some((s) => s.status === "completed");
+    const fromDateIso = hasCompletedToday
+      ? formatIsoDate(addDays(parseIsoDate(todayIso), 1))
+      : todayIso;
+
+    const [allHouseholds, rules, holidays] = await Promise.all([
+      this.repo.listHouseholds(group.id),
+      this.repo.listCollectionRules(group.id),
+      this.repo.listHolidayOverrides(group.id),
+    ]);
+    const activeHouseholds = allHouseholds.filter((h) => h.participates);
+
+    if (activeHouseholds.length === 0 || rules.length === 0) {
+      await this.repo.replaceFutureShifts(group.id, fromDateIso, []);
+      return {
+        activeHouseholdsCount: activeHouseholds.length,
+        shiftsGenerated: 0,
+        fromDateIso,
+      };
+    }
+
+    const currentWeekMonday = getMondayOfWeek(fromDateIso);
+    const weeksCount = Math.max(16, activeHouseholds.length * 2);
+    const generated = generateDeterministicShifts({
+      groupId: group.id,
+      households: activeHouseholds,
+      rules,
+      holidays,
+      startMondayIso: currentWeekMonday,
+      weeksCount,
+    });
+    const futureShifts = generated.filter((s) => s.shiftDate >= fromDateIso);
+    await this.repo.replaceFutureShifts(group.id, fromDateIso, futureShifts);
+
+    return {
+      activeHouseholdsCount: activeHouseholds.length,
+      shiftsGenerated: futureShifts.length,
+      fromDateIso,
+    };
+  }
+
+  private async handleCensusUpdateRequest(
+    group: CondoGroup,
+    member: GroupMember,
+    event: IncomingMessageEvent,
+    adapter: ChannelAdapter,
+    now: Date,
+    isDm: boolean
+  ): Promise<string> {
+    const trimmed = event.text.trim();
+    const { parsed, errorReply } = await this.census.parseCensusReplyInput({
+      group,
+      member,
+      text: trimmed,
+      media: event.media,
+    });
+    if (!parsed || parsed.participates === null) {
+      return (
+        errorReply ??
+        "❓ Scusami, non sono sicuro di aver capito: vuoi partecipare o essere rimosso dal calendario?"
+      );
+    }
+
+    const participates: boolean = parsed.participates;
+
+    if (group.onboardingState === "census_in_progress") {
+      const { replyText, censusCompleted } = await this.census.applyParsedCensusReply({
+        group,
+        member,
+        parsed,
+        mentionedUserIds: event.mentionedUserIds,
+      });
+      if (isDm && censusCompleted) {
+        const summary = await this.census.getCensusSummary(group.id);
+        await adapter.sendMessage({
+          chatId: group.externalChatId,
+          text:
+            `🎉 *Censimento completato per ${group.name}!*\n` +
+            `🏠 Nuclei attivi (${summary.activeHouseholds.length}): ${summary.activeHouseholds.map((h) => h.label).join(", ")}\n\n` +
+            `📅 Ora invia qui la *foto o il PDF del calendario comunale* (o scrivi giorni e bidoni) citandomi!`,
+        });
+      }
+      return replyText;
+    }
+
+    if (!participates && member.censusStatus === "exempt" && !member.householdId) {
+      return `ℹ️ *${member.displayName}*, risulti già escluso dai turni del calendario.`;
+    }
+
+    const pending: PendingAction = {
+      type: "census_update",
+      memberId: member.id,
+      externalUserId: member.externalUserId,
+      displayName: member.displayName,
+      parsed: {
+        participates,
+        householdLabel: parsed.householdLabel,
+        sharedWithNames: parsed.sharedWithNames,
+        isPrimaryContact: parsed.isPrimaryContact,
+        notifyAllMembers: parsed.notifyAllMembers,
+      },
+      mentionedUserIds: event.mentionedUserIds ?? [],
+      requestedBy: event.senderName,
+      createdAtIso: now.toISOString(),
+    };
+    await this.repo.updateGroupOnboarding(group.id, {
+      pendingActionJson: JSON.stringify(pending),
+    });
+
+    if (!parsed.participates) {
+      let householdWarning = "";
+      if (member.householdId) {
+        const [households, contacts] = await Promise.all([
+          this.repo.listHouseholds(group.id),
+          this.repo.getHouseholdContacts(member.householdId),
+        ]);
+        const label =
+          households.find((h) => h.id === member.householdId)?.label ?? "il tuo nucleo";
+        const othersActive = contacts.filter(
+          (m) =>
+            m.id !== member.id &&
+            m.participates !== false &&
+            m.censusStatus !== "exempt"
+        );
+        householdWarning =
+          othersActive.length === 0
+            ? `• Il nucleo *${label}* verrà rimosso dalla rotazione e i turni futuri saranno ricalcolati.\n`
+            : `• Il nucleo *${label}* resterà attivo con: *${othersActive.map((m) => m.displayName).join(", ")}*.\n`;
+      }
+      return (
+        `⚠️ *Conferma rimozione dal calendario*\n\n` +
+        `• Membro: *${member.displayName}*\n` +
+        householdWarning +
+        `\n✅ Rispondi *"confermo"* (o */confermo*) per procedere, oppure *"annulla"* (o */annulla*) per annullare.`
+      );
+    }
+
+    const detailLines: string[] = [`• Membro: *${member.displayName}*`];
+    if (parsed.householdLabel) {
+      detailLines.push(`• Nucleo: *${parsed.householdLabel}*`);
+    }
+    if (parsed.sharedWithNames.length > 0) {
+      detailLines.push(`• Condiviso con: *${parsed.sharedWithNames.join(", ")}*`);
+    }
+    const regenNote =
+      group.onboardingState === "active"
+        ? "\n_Confermando i turni futuri saranno ricalcolati automaticamente._\n"
+        : "\n";
+    return (
+      `⚠️ *Conferma aggiornamento partecipazione*\n\n` +
+      detailLines.join("\n") +
+      regenNote +
+      `\n✅ Rispondi *"confermo"* (o */confermo*) per applicare, oppure *"annulla"* (o */annulla*) per annullare.`
+    );
+  }
+
   private async handleConfirmPending(
     group: CondoGroup,
     adapter: ChannelAdapter,
@@ -1003,6 +1196,53 @@ export class BotOrchestrator {
         await this.census.startGroupCensus({ group, adapter });
         return isDm ? "✅ Censimento riavviato nel gruppo!" : null;
       }
+
+      if (pendingAction.type === "census_update") {
+        await this.repo.updateGroupOnboarding(group.id, {
+          pendingActionJson: null,
+        });
+        const targetMember = await this.repo.getMemberByExternalUser(
+          group.id,
+          pendingAction.externalUserId
+        );
+        if (!targetMember) {
+          return "⚠️ Membro non trovato nel gruppo.";
+        }
+        const applied = await this.census.applyParsedCensusReply({
+          group,
+          member: targetMember,
+          parsed: {
+            understood: true,
+            participates: pendingAction.parsed.participates,
+            householdLabel: pendingAction.parsed.householdLabel,
+            sharedWithNames: pendingAction.parsed.sharedWithNames,
+            isPrimaryContact: pendingAction.parsed.isPrimaryContact,
+            notifyAllMembers: pendingAction.parsed.notifyAllMembers,
+            clarificationQuestion: null,
+          },
+          mentionedUserIds: pendingAction.mentionedUserIds,
+        });
+
+        let calendarNote = "";
+        if (group.onboardingState === "active") {
+          const regen = await this.regenerateActiveCalendarShifts(group, now);
+          if (regen.activeHouseholdsCount === 0) {
+            calendarNote =
+              `\n\n⚠️ Al momento non ci sono più nuclei attivi in rotazione: i turni futuri sono stati rimossi finché qualcuno non parteciperà di nuovo (es. scrivendo *"partecipo"*).`;
+          } else if (regen.shiftsGenerated > 0) {
+            const base = this.cfg.publicBaseUrl.replace(/\/+$/, "");
+            calendarNote =
+              `\n\n📅 Calendario ricalcolato dal *${formatItalianDate(regen.fromDateIso)}* su *${regen.activeHouseholdsCount}* nuclei attivi (*${regen.shiftsGenerated}* turni futuri).\n` +
+              `🌐 ${base}/c/${group.publicToken}`;
+          }
+        }
+
+        const reply = applied.replyText + calendarNote;
+        if (isDm) {
+          await adapter.sendMessage({ chatId: group.externalChatId, text: reply });
+        }
+        return reply;
+      }
     }
 
     if (group.pendingScheduleJson) {
@@ -1034,6 +1274,9 @@ export class BotOrchestrator {
       }
       if (pendingAction.type === "update_municipality") {
         return `❌ Cambio comune annullato. Il comune rimane *${group.municipality ?? "Non specificato"}*.`;
+      }
+      if (pendingAction.type === "census_update") {
+        return "❌ Modifica alla partecipazione annullata. Il calendario e i nuclei non sono stati modificati.";
       }
       return "❌ Riavvio del censimento annullato. Configurazione e turni non sono stati modificati.";
     }
@@ -1280,6 +1523,7 @@ export class BotOrchestrator {
       `• _"Dove butto il cartone della pizza sporco?"_\n` +
       `• _"Fammi vedere il regolamento"_ / _"mostrami il regolamento completo"_\n` +
       `• _"Imposta il comune a Verona (AMIA)"_\n` +
+      `• _"Toglimi dal calendario"_ / _"Voglio partecipare ai turni"_\n` +
       `• _"Quanti nuclei siamo in rotazione?"_\n\n` +
       `*Comandi rapidi deterministici:*\n` +
       `/oggi · /prossimi · /calendario · /dove · /regolamento · /comune · /scambio · /fatto · /nuclei · /inizia · /confermo · /annulla`

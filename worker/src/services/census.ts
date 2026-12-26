@@ -27,7 +27,13 @@ function tryDeterministicCensusParse(text: string): ParsedCensusReply | null {
   if (!cleaned) return null;
 
   if (
-    /^(no|non partecipo|esentato|esente|non ci abito|escludimi|salta)$/.test(cleaned)
+    /^(?:no|non partecipo(?:\s+piu)?|esentat[oa]|esente|non ci abito|escludimi|salta)$/.test(
+      cleaned
+    ) ||
+    /\b(?:rimoss[oa]|rimuovimi|toglimi|togliti|escludimi|cancellami)\b.*\b(?:calendario|turni|rotazione)\b/.test(
+      cleaned
+    ) ||
+    /\bnon\s+voglio\s+(?:piu\s+)?partecipare\b/.test(cleaned)
   ) {
     return {
       understood: true,
@@ -40,7 +46,11 @@ function tryDeterministicCensusParse(text: string): ParsedCensusReply | null {
     };
   }
 
-  if (/^(si|sì|partecipo|ci sono|ok|presente|da solo|partecipo da solo)$/.test(cleaned)) {
+  if (
+    /^(?:si|sì|partecipo(?:\s+di\s+nuovo)?|ci sono|ok|presente|da solo|partecipo da solo|aggiungimi(?:\s+al\s+calendario|\s+ai\s+turni)?)$/.test(
+      cleaned
+    )
+  ) {
     return {
       understood: true,
       participates: true,
@@ -134,16 +144,14 @@ export class CensusService {
   }
 
   /**
-   * Process a resident's census response (either from private DM or @mention in group).
-   * Supports automatic couple/family household merging.
+   * Parse a resident's participation / household message without mutating D1.
    */
-  async handleCensusReply(params: {
+  async parseCensusReplyInput(params: {
     group: CondoGroup;
     member: GroupMember;
     text: string;
-    mentionedUserIds?: string[];
     media?: MediaAttachment;
-  }): Promise<{ replyText: string; censusCompleted: boolean }> {
+  }): Promise<{ parsed: ParsedCensusReply | null; errorReply?: string }> {
     const allMembers = await this.repo.listMembers(params.group.id);
     const otherMembers = allMembers.filter((m) => m.id !== params.member.id);
 
@@ -151,9 +159,9 @@ export class CensusService {
     if (!parsed) {
       if (!this.llm.isConfigured) {
         return {
-          replyText:
+          parsed: null,
+          errorReply:
             "❓ Non ho capito bene. Rispondi semplicemente *Sì* (partecipo da solo), *No* (esentato), oppure attiva una chiave LLM gratuita per risposte in linguaggio naturale.",
-          censusCompleted: false,
         };
       }
       parsed = await this.llm.parseCensusReply({
@@ -166,14 +174,37 @@ export class CensusService {
 
     if (!parsed.understood || parsed.participates === null) {
       return {
-        replyText:
+        parsed: null,
+        errorReply:
           parsed.clarificationQuestion ??
           "❓ Scusami, non sono sicuro di aver capito: partecipi ai turni dei bidoni? Se condividi l'appartamento con qualcuno nel gruppo dimmi pure il nome!",
-        censusCompleted: false,
       };
     }
 
-    // Case 1: Resident is exempt / does not participate
+    return { parsed };
+  }
+
+  /**
+   * Apply a previously parsed participation / household update to D1.
+   * Deactivates (never deletes) households that have no remaining active members so shift history stays intact.
+   */
+  async applyParsedCensusReply(params: {
+    group: CondoGroup;
+    member: GroupMember;
+    parsed: ParsedCensusReply;
+    mentionedUserIds?: string[];
+  }): Promise<{
+    replyText: string;
+    censusCompleted: boolean;
+    householdDeactivated: boolean;
+    householdLabel: string | null;
+  }> {
+    const allMembers = await this.repo.listMembers(params.group.id);
+    const otherMembers = allMembers.filter((m) => m.id !== params.member.id);
+    const previousHouseholdId = params.member.householdId;
+    const { parsed } = params;
+
+    // Case 1: Resident is exempt / opts out from the calendar
     if (!parsed.participates) {
       await this.repo.assignMemberToHousehold({
         memberId: params.member.id,
@@ -183,12 +214,42 @@ export class CensusService {
         censusStatus: "exempt",
       });
 
+      let householdDeactivated = false;
+      let previousLabel: string | null = null;
+      if (previousHouseholdId) {
+        const existingHouseholds = await this.repo.listHouseholds(params.group.id);
+        previousLabel =
+          existingHouseholds.find((h) => h.id === previousHouseholdId)?.label ?? null;
+        const remaining = (
+          await this.repo.getHouseholdContacts(previousHouseholdId)
+        ).filter(
+          (m) =>
+            m.id !== params.member.id &&
+            m.participates !== false &&
+            m.censusStatus !== "exempt"
+        );
+        if (remaining.length === 0) {
+          await this.repo.setHouseholdParticipates(previousHouseholdId, false);
+          householdDeactivated = true;
+        }
+      }
+
       const completion = await this.checkAndAdvanceCensus(params.group);
+      const householdNote =
+        householdDeactivated && previousLabel
+          ? `\n🏠 Il nucleo *${previousLabel}* è stato rimosso dalla rotazione.`
+          : "";
+      const suffix =
+        params.group.onboardingState === "active" ? "" : completion.summarySuffix;
+
       return {
         replyText:
           `✅ Perfetto *${params.member.displayName}*, ti ho segnato come *esentato* dai turni di *${params.group.name}*.` +
-          completion.summarySuffix,
+          householdNote +
+          suffix,
         censusCompleted: completion.completed,
+        householdDeactivated,
+        householdLabel: previousLabel,
       };
     }
 
@@ -224,7 +285,16 @@ export class CensusService {
         existingHouseholds.find((h) => normalizeName(h.label) === normLabel) ?? null;
     }
 
-    // 2d. Otherwise create a brand new Household
+    // 2d. Reuse member's previously deactivated solo household when re-joining
+    if (!targetHousehold && matchedCohabitants.length === 0) {
+      const normDisplay = normalizeName(params.member.displayName);
+      targetHousehold =
+        existingHouseholds.find(
+          (h) => !h.participates && normalizeName(h.label) === normDisplay
+        ) ?? null;
+    }
+
+    // 2e. Otherwise create a brand new Household
     if (!targetHousehold) {
       const label =
         parsed.householdLabel?.trim() ||
@@ -240,6 +310,9 @@ export class CensusService {
         participates: true,
         notifyAllMembers: parsed.notifyAllMembers,
       });
+    } else if (!targetHousehold.participates) {
+      await this.repo.setHouseholdParticipates(targetHousehold.id, true);
+      targetHousehold = { ...targetHousehold, participates: true };
     }
 
     // Assign sender to the household
@@ -264,18 +337,77 @@ export class CensusService {
       }
     }
 
+    // Deactivate previous household if the member moved out and nobody active remains
+    let householdDeactivated = false;
+    if (previousHouseholdId && previousHouseholdId !== targetHousehold.id) {
+      const remaining = (
+        await this.repo.getHouseholdContacts(previousHouseholdId)
+      ).filter(
+        (m) =>
+          m.id !== params.member.id &&
+          m.participates !== false &&
+          m.censusStatus !== "exempt"
+      );
+      if (remaining.length === 0) {
+        await this.repo.setHouseholdParticipates(previousHouseholdId, false);
+        householdDeactivated = true;
+      }
+    }
+
     const completion = await this.checkAndAdvanceCensus(params.group);
     const sharedNote =
       matchedCohabitants.length > 0
         ? `\n👥 Nucleo unico condiviso con: *${matchedCohabitants.map((c) => c.displayName).join(", ")}* (1 solo turno a rotazione).`
         : "";
+    const suffix =
+      params.group.onboardingState === "active" ? "" : completion.summarySuffix;
 
     return {
       replyText:
         `✅ Registrato nel nucleo *${targetHousehold.label}* per *${params.group.name}*!` +
         sharedNote +
-        completion.summarySuffix,
+        suffix,
       censusCompleted: completion.completed,
+      householdDeactivated,
+      householdLabel: targetHousehold.label,
+    };
+  }
+
+  /**
+   * Process a resident's census response (either from private DM or @mention in group).
+   * Supports automatic couple/family household merging.
+   */
+  async handleCensusReply(params: {
+    group: CondoGroup;
+    member: GroupMember;
+    text: string;
+    mentionedUserIds?: string[];
+    media?: MediaAttachment;
+  }): Promise<{ replyText: string; censusCompleted: boolean }> {
+    const { parsed, errorReply } = await this.parseCensusReplyInput({
+      group: params.group,
+      member: params.member,
+      text: params.text,
+      media: params.media,
+    });
+    if (!parsed) {
+      return {
+        replyText:
+          errorReply ??
+          "❓ Scusami, non sono sicuro di aver capito: partecipi ai turni dei bidoni?",
+        censusCompleted: false,
+      };
+    }
+
+    const result = await this.applyParsedCensusReply({
+      group: params.group,
+      member: params.member,
+      parsed,
+      mentionedUserIds: params.mentionedUserIds,
+    });
+    return {
+      replyText: result.replyText,
+      censusCompleted: result.censusCompleted,
     };
   }
 

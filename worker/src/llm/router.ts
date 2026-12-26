@@ -700,7 +700,7 @@ export class FreeLLMRouter implements LLMClient {
       `Altri membri noti del gruppo: ${params.otherMemberNames.join(", ") || "(nessuno)"}`,
       `Messaggio del condomino: "${params.messageText}"`,
       "Regole:",
-      "- Se dice che non abita li, e anziano/esentato o non partecipa: participates=false, understood=true.",
+      "- Se dice che non abita li, e anziano/esentato, non partecipa piu o vuole essere rimosso/tolto/escluso dal calendario o dai turni: participates=false, understood=true.",
       "- Se dice che partecipa da solo: participates=true, sharedWithNames=[], understood=true.",
       "- Se nomina un familiare/partner/coinquilino con cui condivide un unico turno: participates=true, sharedWithNames=[...], isPrimaryContact=true salvo che indichi esplicitamente che se ne occupa solo l'altro.",
       "- Se il messaggio e ambiguo, imposta understood=false e scrivi una breve clarificationQuestion in italiano.",
@@ -833,6 +833,7 @@ export class FreeLLMRouter implements LLMClient {
       "Sei EcoTurni, assistente condominiale naturale. " +
       "Classifica l'intento del messaggio scegliendo l'azione corretta in JSON. " +
       "Non inventare mai date o turni: per turni usa sempre gli intenti dedicati (today_shift, next_shift, my_next_shift, upcoming_shifts). " +
+      "Se l'utente chiede di essere rimosso, tolto, escluso dal calendario/turni o di aggiungersi/partecipare/cambiare nucleo, usa SEMPRE census_update (anche se onboardingState='active'; NON rifiutare mai queste richieste in chat). " +
       "Usa help SOLO se l'utente chiede esplicitamente cosa sai fare o l'elenco dei comandi. " +
       "Per saluti, ringraziamenti o domande informative generiche sul gruppo (es. orario promemoria, comune configurato), " +
       "usa chat e scrivi una conversationalReply breve, cordiale e basata solo sui dati di contesto forniti.";
@@ -878,7 +879,7 @@ export class FreeLLMRouter implements LLMClient {
       "- update_municipality: chiede di impostare o cambiare il comune del condominio (estrai il nome in municipalityName)",
       "- census_status: chiede chi partecipa, l'elenco dei nuclei o lo stato del censimento",
       "- start_census: chiede di avviare o riprendere il censimento del gruppo",
-      "- census_update: aggiorna la propria partecipazione, esenzione o coinquilini (soprattutto se onboardingState='census_in_progress')",
+      "- census_update: chiede di essere rimosso/tolto/escluso dal calendario o dai turni, non partecipare piu, dichiararsi esentato, partecipare ai turni, aggiungersi al calendario o cambiare nucleo/coinquilini (valido in QUALSIASI stato, anche se onboardingState='active'; NON usare chat per queste richieste)",
       "- municipal_schedule: invia o aggiorna giorni/bidoni/volantino del calendario comunale",
       "- confirm_schedule: alias di confirm_action per confermare il calendario comunale proposto",
       "- help: SOLO se chiede esplicitamente cosa sa fare il bot o la lista comandi",
