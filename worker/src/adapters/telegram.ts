@@ -64,6 +64,18 @@ export function splitTelegramMessage(text: string, maxLen = 3900): string[] {
   return chunks;
 }
 
+export function normalizeTelegramMarkdown(text: string): string {
+  return text
+    .split(/\r?\n/)
+    .map((line) => {
+      const heading = line.match(/^\s*#{1,6}\s+(.+?)\s*$/);
+      if (heading) return `*${heading[1]}*`;
+      return line.replace(/^([ \t]*)\*[ \t]+/, "$1• ");
+    })
+    .join("\n")
+    .replace(/\*\*([^*\n]+)\*\*/g, "*$1*");
+}
+
 export class TelegramAdapter implements ChannelAdapter {
   readonly channel = "telegram" as const;
 
@@ -98,7 +110,8 @@ export class TelegramAdapter implements ChannelAdapter {
   }
 
   async sendMessage(msg: OutgoingMessage): Promise<boolean> {
-    const chunks = splitTelegramMessage(msg.text);
+    const normalized = normalizeTelegramMarkdown(msg.text);
+    const chunks = splitTelegramMessage(normalized);
     let allOk = true;
     for (const chunk of chunks) {
       const res = await this.callTelegram("sendMessage", {
@@ -390,9 +403,12 @@ export function parseTelegramUpdate(
   const isReplyToBot = Boolean(msg.reply_to_message?.from?.is_bot);
 
   let cleanText = text;
-  if (isMentioningBot && botUsername && !text.startsWith("/")) {
+  if (isMentioningBot && botUsername) {
     const escaped = botUsername.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    cleanText = text.replace(new RegExp(`@${escaped}`, "gi"), "").trim();
+    cleanText = text
+      .replace(new RegExp(`@${escaped}\\b`, "gi"), "")
+      .replace(/[ \t]{2,}/g, " ")
+      .trim();
   }
 
   return {

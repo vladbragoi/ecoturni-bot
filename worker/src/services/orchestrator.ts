@@ -37,10 +37,10 @@ const WASTE_QUESTION_RE =
   /\b(dove\s+(si\s+|posso\s+|lo\s+|la\s+|li\s+|le\s+)?(butt|gett|mett)|dove\s+va\b|che\s+bidone|quale\s+bidone|come\s+(si\s+)?(smalt|differenzi)|cos['’]?è\b)/i;
 const REGULATION_KEYWORD_RE =
   /\b(regolamento|dizionario|guida\s+(alla\s+)?differenziata|dove\s+lo\s+butto|regole\s+(di\s+)?conferimento)\b/i;
+const REGULATION_FULL_REQUEST_RE =
+  /\b(tutto\s+il|complet[oa]|integrale|estes[oa]|per\s+intero|leggi\s+tutto)\b.*\b(regolamento|regole|differenziata|dizionario)\b|\b(regolamento|regole|differenziata|dizionario)\b.*\b(tutto|complet[oa]|integrale|estes[oa]|per\s+intero)\b/i;
 const REGULATION_SUMMARY_REQUEST_RE =
-  /\b(riassum\w*|sintes[ii]|sintetic\w*|breve|in\s+breve|schema)\b.*\b(regolamento|regole|differenziata|dizionario)\b|\b(regolamento|regole|differenziata|dizionario)\b.*\b(riassum\w*|sintes[ii]|sintetic\w*|breve|in\s+breve|schema)\b/i;
-const REGULATION_READ_REQUEST_RE =
-  /\b(leggi|mostra|elenca|scrivi|dammi|ved(?:ere|iamo)|qual\s*[eè]|tutto\s+il)\b.*\b(regolamento|regole\s+(?:dei\s+|di\s+)?(?:rifiuti|conferimento|differenziata)|dizionario)\b|^(?:il\s+)?regolamento\s*\??$/i;
+  /\b(riassum\w*|sintes[ii]|sintetic\w*|breve|in\s+breve|schema|leggi|mostra|elenca|scrivi|dammi|ved(?:ere|iamo)|qual\s*[eè])\b.*\b(regolamento|regole\s+(?:dei\s+|di\s+)?(?:rifiuti|conferimento|differenziata)|dizionario)\b|\b(regolamento|regole\s+(?:dei\s+|di\s+)?(?:rifiuti|conferimento|differenziata)|dizionario)\b.*\b(riassum\w*|sintes[ii]|sintetic\w*|breve|in\s+breve|schema)\b|^(?:il\s+)?regolamento\s*\??$/i;
 
 function shouldExtractScheduleDirectly(
   group: CondoGroup,
@@ -186,9 +186,10 @@ export class BotOrchestrator {
       });
       return;
     }
-    const dmParts = trimmedDm.split(/\s+/);
-    const dmCmd = (dmParts[0] ?? "").toLowerCase().split("@")[0] ?? "";
-    const dmRest = dmParts.slice(1).join(" ").trim();
+    const dmFirstWs = trimmedDm.search(/\s/);
+    const dmCmdToken = dmFirstWs === -1 ? trimmedDm : trimmedDm.slice(0, dmFirstWs);
+    const dmCmd = dmCmdToken.toLowerCase().split("@")[0] ?? "";
+    const dmRest = dmFirstWs === -1 ? "" : trimmedDm.slice(dmFirstWs).trim();
     if (dmCmd === "/comune") {
       await adapter.sendDirectMessage(
         event.senderId,
@@ -296,9 +297,10 @@ export class BotOrchestrator {
     now: Date
   ): Promise<string | null> {
     const trimmed = event.text.trim();
-    const parts = trimmed.split(/\s+/);
-    const cmd = (parts[0] ?? "").toLowerCase().split("@")[0] ?? "";
-    const restText = parts.slice(1).join(" ").trim();
+    const firstWs = trimmed.search(/\s/);
+    const cmdToken = firstWs === -1 ? trimmed : trimmed.slice(0, firstWs);
+    const cmd = cmdToken.toLowerCase().split("@")[0] ?? "";
+    const restText = firstWs === -1 ? "" : trimmed.slice(firstWs).trim();
 
     // --- EXPLICIT DETERMINISTIC COMMANDS ---
     if (cmd === "/inizia" || cmd === "/start") {
@@ -441,11 +443,11 @@ export class BotOrchestrator {
     }
 
     if (!event.media) {
+      if (REGULATION_FULL_REQUEST_RE.test(trimmed)) {
+        return this.formatFullWasteRegulation(group);
+      }
       if (REGULATION_SUMMARY_REQUEST_RE.test(trimmed)) {
         return this.handleSummarizeWasteRegulation(group);
-      }
-      if (REGULATION_READ_REQUEST_RE.test(trimmed)) {
-        return this.formatFullWasteRegulation(group);
       }
     }
 
@@ -669,9 +671,9 @@ export class BotOrchestrator {
     return (
       `📘 *Regolamento rifiuti completo (${group.municipality ?? "Non specificato"})*\n\n` +
       `${group.wasteRulesText}\n\n` +
-      `📋 Per una scheda sintetica scrivi */regolamento sintesi*.\n` +
+      `📋 Per la scheda sintetica scrivi */regolamento*.\n` +
       `📄 Versione web/stampabile: ${webUrl}\n` +
-      `Per aggiornarlo invia */regolamento <testo>* oppure allega/cita un PDF o una foto con */regolamento*.`
+      `Per aggiornarlo invia */regolamento aggiorna <testo>* oppure allega/cita un PDF o una foto con */regolamento*.`
     );
   }
 
@@ -683,8 +685,8 @@ export class BotOrchestrator {
       );
     }
 
-    let summary = "";
-    if (this.llm.isConfigured) {
+    let summary = group.wasteRulesSummary?.trim() ?? "";
+    if (!summary && this.llm.isConfigured) {
       try {
         summary = (
           await this.llm.summarizeWasteRegulation({
@@ -692,6 +694,11 @@ export class BotOrchestrator {
             wasteRulesText: group.wasteRulesText,
           })
         ).trim();
+        if (summary) {
+          await this.repo.updateGroupOnboarding(group.id, {
+            wasteRulesSummary: summary,
+          });
+        }
       } catch (err) {
         console.warn(
           JSON.stringify({
@@ -717,10 +724,13 @@ export class BotOrchestrator {
       summary = compactLines.join("\n");
     }
 
+    const base = this.cfg.publicBaseUrl.replace(/\/+$/, "");
+    const webUrl = `${base}/c/${group.publicToken}`;
     return (
-      `📋 *Sintesi regolamento rifiuti (${group.municipality ?? "Non specificato"})*\n\n` +
+      `📋 *Regolamento rifiuti — Sintesi (${group.municipality ?? "Non specificato"})*\n\n` +
       `${summary}\n\n` +
-      `_Scrivi */regolamento* per leggere il testo completo._`
+      `📘 Per il testo completo scrivi */regolamento completo*\n` +
+      `📄 Versione web/stampabile: ${webUrl}`
     );
   }
 
@@ -731,11 +741,24 @@ export class BotOrchestrator {
   ): Promise<string> {
     const cleaned = text.trim();
     if (!media) {
-      if (!cleaned || /^(tutto|completo|leggi|mostra)$/i.test(cleaned)) {
-        return this.formatFullWasteRegulation(group);
-      }
-      if (/^(sintesi|breve|riassunto|schema|sintetic[oa])$/i.test(cleaned)) {
+      const modeToken = cleaned
+        .replace(/@[a-z0-9_]+/gi, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (
+        !modeToken ||
+        (cleaned.length < 80 &&
+          /^(?:sintesi|breve|riassunto|schema|sintetic[oa])(?:\s+.*)?$/i.test(modeToken))
+      ) {
         return this.handleSummarizeWasteRegulation(group);
+      }
+      if (
+        cleaned.length < 80 &&
+        /^(?:tutto|complet[oa]|integrale|estes[oa]|full|leggi|mostra)(?:\s+.*)?$/i.test(
+          modeToken
+        )
+      ) {
+        return this.formatFullWasteRegulation(group);
       }
     }
 
@@ -760,7 +783,17 @@ export class BotOrchestrator {
       );
     }
 
-    const summary = cleaned.slice(0, 6000);
+    const explicitUpdate = cleaned.match(/^(?:aggiorna|imposta|carica|salva)\s+([\s\S]+)$/i);
+    if (!explicitUpdate && group.wasteRulesText && cleaned.length < 80) {
+      return (
+        `ℹ️ Per evitare di sovrascrivere accidentalmente il regolamento salvato, non ho modificato nulla.\n\n` +
+        `• */regolamento* — Mostra la sintesi\n` +
+        `• */regolamento completo* — Mostra il testo completo\n` +
+        `• */regolamento aggiorna <testo>* (oppure allega/cita un PDF) — Aggiorna il regolamento`
+      );
+    }
+
+    const summary = (explicitUpdate ? explicitUpdate[1]!.trim() : cleaned).slice(0, 6000);
     await this.repo.updateGroupOnboarding(group.id, {
       wasteRulesText: summary,
     });
@@ -779,7 +812,7 @@ export class BotOrchestrator {
       `• */prossimi* — Prossimi 10 turni\n` +
       `• */calendario* — Link Web, stampa PDF e feed .ics\n` +
       `• */dove* \`<oggetto>\` — Chiedi dove buttare un rifiuto (anche con foto!)\n` +
-      `• */regolamento* \`[sintesi|testo/PDF]\` — Leggi, sintetizza o carica il regolamento rifiuti\n` +
+      `• */regolamento* \`[completo|aggiorna <testo>|PDF]\` — Mostra la sintesi (o il testo completo) del regolamento rifiuti\n` +
       `• */comune* \`<nome>\` — Imposta il Comune del condominio\n` +
       `• */scambio* \`[nucleo]\` — Proponi uno scambio turno\n` +
       `• */fatto* — Segna il tuo turno di oggi come completato\n` +

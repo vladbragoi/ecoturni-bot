@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS groups (
     onboarding_state TEXT NOT NULL DEFAULT 'census_in_progress',
     pending_schedule_json TEXT,
     waste_rules_text TEXT,
+    waste_rules_summary TEXT,
     last_reminder_date TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now')),

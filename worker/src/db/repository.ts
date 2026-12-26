@@ -42,6 +42,7 @@ function mapGroup(row: Record<string, unknown>): CondoGroup {
       ? String(row.pending_schedule_json)
       : null,
     wasteRulesText: row.waste_rules_text ? String(row.waste_rules_text) : null,
+    wasteRulesSummary: row.waste_rules_summary ? String(row.waste_rules_summary) : null,
     lastReminderDate: row.last_reminder_date ? String(row.last_reminder_date) : null,
   };
 }
@@ -196,6 +197,7 @@ export class CondoRepository {
       municipality?: string | null;
       pendingScheduleJson?: string | null;
       wasteRulesText?: string | null;
+      wasteRulesSummary?: string | null;
       lastReminderDate?: string | null;
     }
   ): Promise<void> {
@@ -217,6 +219,13 @@ export class CondoRepository {
     if (patch.wasteRulesText !== undefined) {
       fields.push("waste_rules_text = ?");
       values.push(patch.wasteRulesText);
+    }
+    if (patch.wasteRulesSummary !== undefined) {
+      fields.push("waste_rules_summary = ?");
+      values.push(patch.wasteRulesSummary);
+    } else if (patch.wasteRulesText !== undefined) {
+      fields.push("waste_rules_summary = ?");
+      values.push(null);
     }
     if (patch.lastReminderDate !== undefined) {
       fields.push("last_reminder_date = ?");
@@ -291,6 +300,7 @@ export class CondoRepository {
                 g.name as g_name, g.public_token as g_token, g.municipality as g_muni,
                 g.timezone as g_tz, g.reminder_time as g_rem, g.onboarding_state as g_state,
                 g.pending_schedule_json as g_pending, g.waste_rules_text as g_rules,
+                g.waste_rules_summary as g_rules_summary,
                 g.last_reminder_date as g_last_rem
          FROM members m
          JOIN groups g ON g.id = m.group_id
@@ -314,6 +324,7 @@ export class CondoRepository {
         onboardingState: String(row.g_state) as OnboardingState,
         pendingScheduleJson: row.g_pending ? String(row.g_pending) : null,
         wasteRulesText: row.g_rules ? String(row.g_rules) : null,
+        wasteRulesSummary: row.g_rules_summary ? String(row.g_rules_summary) : null,
         lastReminderDate: row.g_last_rem ? String(row.g_last_rem) : null,
       },
     }));

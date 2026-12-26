@@ -430,6 +430,7 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
         onboardingState: "active",
         pendingScheduleJson: null,
         wasteRulesText: null,
+        wasteRulesSummary: null,
         lastReminderDate: null,
       },
       households: [],
@@ -817,15 +818,20 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(capturedIntentCalls[0]?.media).toBeUndefined();
   });
 
-  it("returns full untruncated regulation for /regolamento, /regolamento tutto, and 'leggi tutto il regolamento' without calling parseUserIntent or overwriting D1", async () => {
+  it("returns full untruncated regulation for /regolamento completo, /regolamento tutto, and 'leggi tutto il regolamento' without calling LLM or overwriting D1", async () => {
     const adapter = new MockAdapter();
     let parseIntentCalls = 0;
+    let summarizeCalls = 0;
     const baseLlm = createMockLLM();
     const spyLlm: LLMClient = {
       ...baseLlm,
       async parseUserIntent(params) {
         parseIntentCalls += 1;
         return baseLlm.parseUserIntent(params);
+      },
+      async summarizeWasteRegulation(params) {
+        summarizeCalls += 1;
+        return baseLlm.summarizeWasteRegulation(params);
       },
     };
     const spyOrchestrator = new BotOrchestrator(repo, spyLlm, {
@@ -856,7 +862,7 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     });
 
     for (const [idx, text] of [
-      "/regolamento",
+      "/regolamento completo",
       "/regolamento tutto",
       "leggi tutto il regolamento",
     ].entries()) {
@@ -879,17 +885,18 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     }
 
     expect(parseIntentCalls).toBe(0);
+    expect(summarizeCalls).toBe(0);
     expect(adapter.groupMessages).toHaveLength(3);
     for (const msg of adapter.groupMessages) {
       expect(msg.text).toContain("SECCO_FINALE: bicchieri di vetro e scontrini termici.");
-      expect(msg.text).toContain("/regolamento sintesi");
+      expect(msg.text).toContain("*/regolamento*");
       expect(msg.text).toContain(`https://ecoturni.example.com/c/${group.publicToken}`);
     }
     const stored = await repo.getGroupById(group.id);
     expect(stored?.wasteRulesText).toBe(longRules);
   });
 
-  it("summarizes regulation via /regolamento sintesi and 'riassumi il regolamento' without overwriting D1", async () => {
+  it("defaults /regolamento to cached summary, guards accidental overwrites, and invalidates cache on /regolamento aggiorna", async () => {
     const adapter = new MockAdapter();
     let summarizeCalls = 0;
     const baseLlm = createMockLLM();
@@ -921,45 +928,96 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
       wasteRulesText: originalRules,
     });
 
-    await spyOrchestrator.handleEvent(
-      {
-        type: "message",
-        channel: "telegram",
-        eventId: "evt-sum-1",
-        chatId: "-100992",
-        isGroup: true,
-        senderId: "6002",
-        senderName: "V",
-        text: "/regolamento sintesi",
-        isMentioningBot: false,
-        isReplyToBot: false,
-        timestampIso: "2026-12-26T07:41:00.000Z",
-      },
-      adapter
-    );
+    for (const [idx, text] of [
+      "/regolamento",
+      "/regolamento sintesi",
+      "mostra il regolamento",
+      "riassumi il regolamento",
+    ].entries()) {
+      await spyOrchestrator.handleEvent(
+        {
+          type: "message",
+          channel: "telegram",
+          eventId: `evt-sum-${idx}`,
+          chatId: "-100992",
+          isGroup: true,
+          senderId: "6002",
+          senderName: "V",
+          text,
+          isMentioningBot: idx >= 2,
+          isReplyToBot: false,
+          timestampIso: `2026-12-26T07:4${idx}:00.000Z`,
+        },
+        adapter
+      );
+    }
 
+    expect(summarizeCalls).toBe(1);
+    expect(adapter.groupMessages).toHaveLength(4);
+    for (const msg of adapter.groupMessages) {
+      expect(msg.text).toContain("Sintesi compatta per Verona (AMIA)");
+      expect(msg.text).toContain("/regolamento completo");
+    }
+
+    // Accidental short text or leftover @botUsername must NOT overwrite D1
     await spyOrchestrator.handleEvent(
       {
         type: "message",
         channel: "telegram",
-        eventId: "evt-sum-2",
+        eventId: "evt-sum-mention",
         chatId: "-100992",
         isGroup: true,
         senderId: "6002",
         senderName: "V",
-        text: "riassumi il regolamento",
+        text: "/regolamento sintesi @ecoturni_bot",
         isMentioningBot: true,
         isReplyToBot: false,
-        timestampIso: "2026-12-26T07:42:00.000Z",
+        timestampIso: "2026-12-26T07:46:00.000Z",
+      },
+      adapter
+    );
+    await spyOrchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "evt-guard-short",
+        chatId: "-100992",
+        isGroup: true,
+        senderId: "6002",
+        senderName: "V",
+        text: "/regolamento prova breve",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: "2026-12-26T07:46:30.000Z",
       },
       adapter
     );
 
-    expect(summarizeCalls).toBe(2);
-    expect(adapter.groupMessages).toHaveLength(2);
-    expect(adapter.groupMessages[0]?.text).toContain("Sintesi compatta per Verona (AMIA)");
-    expect(adapter.groupMessages[1]?.text).toContain("Sintesi regolamento rifiuti");
-    const stored = await repo.getGroupById(group.id);
-    expect(stored?.wasteRulesText).toBe(originalRules);
+    expect(summarizeCalls).toBe(1);
+    expect((await repo.getGroupById(group.id))?.wasteRulesText).toBe(originalRules);
+    expect(adapter.groupMessages[5]?.text).toContain("/regolamento aggiorna");
+
+    // Explicit aggiorna updates wasteRulesText and clears cached summary
+    const updatedRules = "CARTA: solo cartone pulito.\nPLASTICA: solo bottiglie.";
+    await spyOrchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "evt-explicit-update",
+        chatId: "-100992",
+        isGroup: true,
+        senderId: "6002",
+        senderName: "V",
+        text: `/regolamento aggiorna ${updatedRules}`,
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: "2026-12-26T07:47:00.000Z",
+      },
+      adapter
+    );
+
+    const afterUpdate = await repo.getGroupById(group.id);
+    expect(afterUpdate?.wasteRulesText).toBe(updatedRules);
+    expect(afterUpdate?.wasteRulesSummary).toBeNull();
   });
 });

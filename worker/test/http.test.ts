@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { signHmacSha256 } from "../src/adapters/crypto.js";
 import {
   extractTelegramMediaRef,
+  normalizeTelegramMarkdown,
   parseTelegramUpdate,
   splitTelegramMessage,
 } from "../src/adapters/telegram.js";
@@ -315,5 +316,60 @@ describe("Cloudflare Worker HTTP Routes", () => {
       expect(chunk.length).toBeLessThanOrEqual(3900);
     }
     expect(chunks.join("\n")).toBe(fullText);
+  });
+
+  it("strips @botUsername from slash commands regardless of position", () => {
+    const trailing = parseTelegramUpdate(
+      {
+        update_id: 907,
+        message: {
+          message_id: 60,
+          date: 1766670600,
+          text: "/regolamento sintesi @ecoturni_bot",
+          chat: { id: -100123456, type: "supergroup", title: "EcoTurni" },
+          from: { id: 42, first_name: "Mario" },
+        },
+      },
+      "ecoturni_bot"
+    );
+    expect(trailing?.type).toBe("message");
+    if (trailing?.type === "message") {
+      expect(trailing.text).toBe("/regolamento sintesi");
+      expect(trailing.isMentioningBot).toBe(true);
+    }
+
+    const attached = parseTelegramUpdate(
+      {
+        update_id: 908,
+        message: {
+          message_id: 61,
+          date: 1766670601,
+          text: "/regolamento@ecoturni_bot completo",
+          chat: { id: -100123456, type: "supergroup", title: "EcoTurni" },
+          from: { id: 42, first_name: "Mario" },
+        },
+      },
+      "ecoturni_bot"
+    );
+    expect(attached?.type).toBe("message");
+    if (attached?.type === "message") {
+      expect(attached.text).toBe("/regolamento completo");
+      expect(attached.isMentioningBot).toBe(true);
+    }
+  });
+
+  it("normalizes CommonMark headings, bullets, and bold syntax to Telegram Markdown", () => {
+    const raw = [
+      "### Scheda Pratica",
+      "* **Carta e Cartone**: giornali e scatole",
+      "  * **Non conferire**: scontrini",
+    ].join("\n");
+    expect(normalizeTelegramMarkdown(raw)).toBe(
+      [
+        "*Scheda Pratica*",
+        "• *Carta e Cartone*: giornali e scatole",
+        "  • *Non conferire*: scontrini",
+      ].join("\n")
+    );
   });
 });

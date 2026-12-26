@@ -25,6 +25,7 @@ export interface CondoGroup {
   onboardingState: OnboardingState;
   pendingScheduleJson: string | null;
   wasteRulesText: string | null;
+  wasteRulesSummary: string | null;
   lastReminderDate: string | null;
 }
 

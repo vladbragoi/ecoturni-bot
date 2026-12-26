@@ -507,7 +507,10 @@ export class FreeLLMRouter implements LLMClient {
       ? `${params.systemInstruction}\n\nRispondi ESCLUSIVAMENTE con un singolo oggetto JSON valido conforme a questo JSON Schema (nessun testo extra fuori dal JSON):\n${JSON.stringify(params.jsonSchema)}`
       : params.systemInstruction;
 
-    const models = [...new Set([this.workersAiModel, this.workersAiFallbackModel])];
+    const models =
+      params.media?.kind === "image"
+        ? [...new Set([this.workersAiModel, this.workersAiFallbackModel])]
+        : [...new Set([this.workersAiFallbackModel, this.workersAiModel])];
     let lastError: unknown;
 
     for (const model of models) {
@@ -523,8 +526,17 @@ export class FreeLLMRouter implements LLMClient {
         input.reasoning_effort = "low";
       }
 
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
       try {
-        const res = await this.workersAi!.run(model, input);
+        const res = await Promise.race([
+          this.workersAi!.run(model, input),
+          new Promise<never>((_, reject) => {
+            timeoutHandle = setTimeout(
+              () => reject(new Error(`Workers AI (${model}) timed out after 25s`)),
+              25_000
+            );
+          }),
+        ]);
         const content = extractWorkersAiContent(res);
         if (content) {
           console.log(
@@ -554,6 +566,10 @@ export class FreeLLMRouter implements LLMClient {
             error: err instanceof Error ? err.message : String(err),
           })
         );
+      } finally {
+        if (timeoutHandle !== undefined) {
+          clearTimeout(timeoutHandle);
+        }
       }
     }
 
@@ -714,7 +730,9 @@ export class FreeLLMRouter implements LLMClient {
     const systemInstruction =
       "Sei EcoTurni, assistente AI per la raccolta differenziata condominiale in Italia. " +
       "Sintetizza il regolamento comunale fornito in una scheda pratica, completa di tutte le frazioni presenti " +
-      "e delle principali eccezioni locali, in italiano, usando elenchi puntati compatti (massimo 1400 caratteri totali). " +
+      "e delle principali eccezioni locali, in italiano (massimo 1400 caratteri totali). " +
+      "Usa esattamente una riga compatta per frazione nel formato '• *Nome frazione*: ...'. " +
+      "NON usare doppi asterischi (**), NON usare titoli con #, NON usare elenchi con '* ' e NON usare underscore (_). " +
       "Non inventare regole non presenti nel testo.";
 
     const prompt = [

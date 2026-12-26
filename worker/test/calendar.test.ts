@@ -133,6 +133,7 @@ describe("Deterministic Calendar Engine", () => {
       onboardingState: "active",
       pendingScheduleJson: null,
       wasteRulesText: null,
+      wasteRulesSummary: null,
       lastReminderDate: null,
     };
 
