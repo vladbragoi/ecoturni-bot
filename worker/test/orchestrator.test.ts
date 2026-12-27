@@ -2633,4 +2633,360 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(shifts.find((s) => s.shiftDate === "2027-01-04")?.householdId).toBe(hhBianchi.id);
     expect(shifts.find((s) => s.shiftDate === "2027-01-11")?.householdId).toBe(hhAnna.id);
   });
+
+  it("re-asks pending confirmation on intermediate group messages (NL and slash) only for the requester, and uses dedicated modify_shift cancel message", async () => {
+    const adapter = new MockAdapter();
+    const { group } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "reask-group-1",
+      name: "Condominio Conferma",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+
+    await repo.upsertParticipants(group.id, [
+      { externalUserId: "tg-a", displayName: "Anna" },
+      { externalUserId: "tg-b", displayName: "Marco" },
+    ]);
+    const memberA = (await repo.getMemberByExternalUser(group.id, "tg-a"))!;
+    const hhAnna = await repo.createHousehold({
+      groupId: group.id,
+      label: "Anna",
+      participates: true,
+      rotationOrder: 0,
+    });
+    await repo.assignMemberToHousehold({
+      memberId: memberA.id,
+      householdId: hhAnna.id,
+      participates: true,
+      isPrimaryContact: true,
+      censusStatus: "confirmed",
+    });
+    const hhBianchi = await repo.createHousehold({
+      groupId: group.id,
+      label: "Sig. Bianchi",
+      participates: true,
+      rotationOrder: 1,
+    });
+    await repo.replaceFutureShifts(group.id, "2026-12-26", [
+      {
+        groupId: group.id,
+        shiftDate: "2026-12-26",
+        binName: "umido",
+        householdId: hhAnna.id,
+        status: "scheduled",
+        note: null,
+      },
+      {
+        groupId: group.id,
+        shiftDate: "2027-01-04",
+        binName: "plastica",
+        householdId: hhAnna.id,
+        status: "scheduled",
+        note: null,
+      },
+      {
+        groupId: group.id,
+        shiftDate: "2027-01-11",
+        binName: "plastica",
+        householdId: hhBianchi.id,
+        status: "scheduled",
+        note: null,
+      },
+    ]);
+    await repo.updateGroupOnboarding(group.id, { onboardingState: "active" });
+
+    const now = new Date("2026-12-26T10:00:00.000Z");
+    const send = (id: string, userId: string, name: string, text: string) =>
+      orchestrator.handleEvent(
+        {
+          type: "message",
+          channel: "telegram",
+          eventId: id,
+          chatId: group.externalChatId,
+          chatName: group.name,
+          isGroup: true,
+          senderId: userId,
+          senderName: name,
+          text,
+          isMentioningBot: !text.startsWith("/"),
+          isReplyToBot: false,
+          timestampIso: now.toISOString(),
+        },
+        adapter,
+        now
+      );
+
+    // 1. User A triggers modify_shift pending confirmation
+    await send("rg-1", "tg-a", "Anna", "mi sono scambiata con Sig. Bianchi");
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Conferma scambio turno");
+    expect(adapter.groupMessages.at(-1)?.text).not.toContain("Conferma ancora in attesa");
+
+    // 2. User A sends intermediate natural language question
+    await send("rg-2", "tg-a", "Anna", "chi è di turno oggi?");
+    const nlReply = adapter.groupMessages.at(-1)?.text ?? "";
+    expect(nlReply).toContain("umido");
+    expect(nlReply).toContain("⏳ *Conferma ancora in attesa:*");
+    expect(nlReply).toContain("/confermo");
+    expect(nlReply).toContain("/annulla");
+
+    // 3. User A sends intermediate slash command
+    await send("rg-3", "tg-a", "Anna", "/oggi");
+    const slashReply = adapter.groupMessages.at(-1)?.text ?? "";
+    expect(slashReply).toContain("umido");
+    expect(slashReply).toContain("⏳ *Conferma ancora in attesa:*");
+    expect(slashReply).toContain("/confermo");
+    expect(slashReply).toContain("/annulla");
+
+    // 4. User B sends /oggi — must NOT be nagged for User A's pending action
+    await send("rg-4", "tg-b", "Marco", "/oggi");
+    const otherReply = adapter.groupMessages.at(-1)?.text ?? "";
+    expect(otherReply).toContain("umido");
+    expect(otherReply).not.toContain("Conferma ancora in attesa");
+
+    // 5. User A cancels — uses dedicated modify_shift cancel message and no reminder
+    await send("rg-5", "tg-a", "Anna", "/annulla");
+    const cancelReply = adapter.groupMessages.at(-1)?.text ?? "";
+    expect(cancelReply).toContain("Scambio turno tra *Anna* e *Sig. Bianchi* annullato");
+    expect(cancelReply).not.toContain("Riavvio del censimento annullato");
+    expect(cancelReply).not.toContain("Conferma ancora in attesa");
+
+    // 6. User A sends /oggi after cancel — no reminder anymore
+    await send("rg-6", "tg-a", "Anna", "/oggi");
+    expect(adapter.groupMessages.at(-1)?.text).not.toContain("Conferma ancora in attesa");
+  });
+
+  it("re-asks pending confirmation in DM for intermediate messages and stops after /confermo", async () => {
+    const adapter = new MockAdapter();
+    const { group } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "reask-dm-1",
+      name: "Condominio DM",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+
+    await repo.upsertParticipants(group.id, [
+      { externalUserId: "tg-dm", displayName: "Elena" },
+    ]);
+    const member = (await repo.getMemberByExternalUser(group.id, "tg-dm"))!;
+    const hh = await repo.createHousehold({
+      groupId: group.id,
+      label: "Elena",
+      participates: true,
+      rotationOrder: 0,
+    });
+    await repo.assignMemberToHousehold({
+      memberId: member.id,
+      householdId: hh.id,
+      participates: true,
+      isPrimaryContact: true,
+      censusStatus: "confirmed",
+    });
+    await repo.replaceFutureShifts(group.id, "2026-12-26", [
+      {
+        groupId: group.id,
+        shiftDate: "2026-12-26",
+        binName: "carta",
+        householdId: hh.id,
+        status: "scheduled",
+        note: null,
+      },
+    ]);
+    await repo.updateGroupOnboarding(group.id, {
+      onboardingState: "active",
+      municipality: "Verona",
+    });
+
+    const now = new Date("2026-12-26T10:00:00.000Z");
+    const sendDm = (id: string, text: string) =>
+      orchestrator.handleEvent(
+        {
+          type: "message",
+          channel: "telegram",
+          eventId: id,
+          chatId: "tg-dm",
+          isGroup: false,
+          senderId: "tg-dm",
+          senderName: "Elena",
+          text,
+          isMentioningBot: false,
+          isReplyToBot: false,
+          timestampIso: now.toISOString(),
+        },
+        adapter,
+        now
+      );
+
+    await sendDm("dm-1", "/comune Vicenza");
+    expect(adapter.directMessages.at(-1)?.text).toContain("Conferma cambio comune");
+
+    await sendDm("dm-2", "/oggi");
+    const midDm = adapter.directMessages.at(-1)?.text ?? "";
+    expect(midDm).toContain("carta");
+    expect(midDm).toContain("⏳ *Conferma ancora in attesa:*");
+    expect(midDm).toContain("Vicenza");
+
+    await sendDm("dm-3", "/confermo");
+    const confirmDm = adapter.directMessages.at(-1)?.text ?? "";
+    expect(confirmDm).toContain("Vicenza");
+    expect(confirmDm).not.toContain("Conferma ancora in attesa");
+
+    await sendDm("dm-4", "/oggi");
+    expect(adapter.directMessages.at(-1)?.text).not.toContain("Conferma ancora in attesa");
+  });
+
+  it("re-asks pending peer swap confirmation when target asks another question before accepting", async () => {
+    const adapter = new MockAdapter();
+    const { group } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "reask-swap-1",
+      name: "Condominio Swap",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+
+    await repo.upsertParticipants(group.id, [
+      { externalUserId: "tg-1", displayName: "Paolo" },
+      { externalUserId: "tg-2", displayName: "Sara" },
+    ]);
+    const m1 = (await repo.getMemberByExternalUser(group.id, "tg-1"))!;
+    const m2 = (await repo.getMemberByExternalUser(group.id, "tg-2"))!;
+    const hh1 = await repo.createHousehold({
+      groupId: group.id,
+      label: "Paolo",
+      participates: true,
+      rotationOrder: 0,
+    });
+    const hh2 = await repo.createHousehold({
+      groupId: group.id,
+      label: "Sara",
+      participates: true,
+      rotationOrder: 1,
+    });
+    await repo.assignMemberToHousehold({
+      memberId: m1.id,
+      householdId: hh1.id,
+      participates: true,
+      isPrimaryContact: true,
+      censusStatus: "confirmed",
+    });
+    await repo.assignMemberToHousehold({
+      memberId: m2.id,
+      householdId: hh2.id,
+      participates: true,
+      isPrimaryContact: true,
+      censusStatus: "confirmed",
+    });
+    await repo.replaceFutureShifts(group.id, "2026-12-26", [
+      {
+        groupId: group.id,
+        shiftDate: "2026-12-26",
+        binName: "vetro",
+        householdId: hh1.id,
+        status: "scheduled",
+        note: null,
+      },
+      {
+        groupId: group.id,
+        shiftDate: "2027-01-04",
+        binName: "umido",
+        householdId: hh1.id,
+        status: "scheduled",
+        note: null,
+      },
+      {
+        groupId: group.id,
+        shiftDate: "2027-01-11",
+        binName: "umido",
+        householdId: hh2.id,
+        status: "scheduled",
+        note: null,
+      },
+    ]);
+    await repo.updateGroupOnboarding(group.id, { onboardingState: "active" });
+
+    const now = new Date("2026-12-26T10:00:00.000Z");
+    const send = (id: string, userId: string, name: string, text: string) =>
+      orchestrator.handleEvent(
+        {
+          type: "message",
+          channel: "telegram",
+          eventId: id,
+          chatId: group.externalChatId,
+          chatName: group.name,
+          isGroup: true,
+          senderId: userId,
+          senderName: name,
+          text,
+          isMentioningBot: !text.startsWith("/"),
+          isReplyToBot: false,
+          timestampIso: now.toISOString(),
+        },
+        adapter,
+        now
+      );
+
+    await send("rs-1", "tg-1", "Paolo", "/scambio Sara");
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Proposta di Scambio Turno");
+
+    await send("rs-2", "tg-2", "Sara", "/oggi");
+    const saraReply = adapter.groupMessages.at(-1)?.text ?? "";
+    expect(saraReply).toContain("vetro");
+    expect(saraReply).toContain("⏳ *Scambio ancora in attesa:*");
+    expect(saraReply).toContain("accetto");
+    expect(saraReply).toContain("rifiuto");
+
+    await send("rs-3", "tg-2", "Sara", "accetto");
+    const acceptReply = adapter.groupMessages.at(-1)?.text ?? "";
+    expect(acceptReply).toContain("Scambio Confermato");
+    expect(acceptReply).not.toContain("Scambio ancora in attesa");
+  });
+
+  it("re-asks pending municipal schedule confirmation when user sends an intermediate question", async () => {
+    const adapter = new MockAdapter();
+    const { group } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "reask-sched-1",
+      name: "Condominio Calendario",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+
+    await repo.updateGroupOnboarding(group.id, {
+      onboardingState: "awaiting_schedule_confirm",
+      pendingScheduleJson: JSON.stringify({
+        municipality: "Verona (AMIA)",
+        rules: [{ weekday: 0, binName: "umido", frequency: "weekly", notes: null }],
+        holidays: [],
+        wasteRulesSummary: "Umido il lunedì",
+      }),
+    });
+
+    const now = new Date("2026-12-26T10:00:00.000Z");
+    await orchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "rsc-1",
+        chatId: group.externalChatId,
+        chatName: group.name,
+        isGroup: true,
+        senderId: "tg-u",
+        senderName: "Luca",
+        text: "/oggi",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      adapter,
+      now
+    );
+
+    const reply = adapter.groupMessages.at(-1)?.text ?? "";
+    expect(reply).toContain("⏳ *Conferma ancora in attesa:*");
+    expect(reply).toContain("Verona (AMIA)");
+    expect(reply).toContain("/confermo");
+    expect(reply).toContain("/annulla");
+  });
 });

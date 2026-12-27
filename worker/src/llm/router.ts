@@ -1155,7 +1155,7 @@ export class FreeLLMRouter implements LLMClient {
       "- request_swap: chiede di scambiare/spostare il proprio turno o sostituire un altro nucleo (es. 'sono via settimana prossima, scambio con Mario', 'vladislav bragoi sono io. Mi sono scambiato con Gino Trentini', 'tocchera a me (vladislav bragoi) al posto di Gino Trentini'); estrai targetHouseholdHint (altro nucleo), senderHouseholdHint (proprio nucleo se citato), e swapMode ('takeover' per sostituzioni a senso unico o 'swap' per scambi)",
       "- accept_swap: accetta una proposta di scambio in attesa (solo se 'Utente ha una proposta di scambio turno in attesa' e 'si')",
       "- reject_swap: rifiuta una proposta di scambio in attesa (solo se 'Utente ha una proposta di scambio turno in attesa' e 'si')",
-      "- confirm_action: conferma una modifica in attesa (calendario, regolamento, comune o riavvio censimento) quando 'Modifica in attesa di conferma' NON e 'nessuna' (es. 'si', 'confermo', 'ok procedi', 'salva', 'va bene')",
+      "- confirm_action: conferma una modifica in attesa (calendario, scambio/sostituzione turno, aggiunta/rimozione nucleo, importazione, regolamento, comune o riavvio censimento) quando 'Modifica in attesa di conferma' NON e 'nessuna' (es. 'si', 'confermo', 'ok procedi', 'salva', 'va bene')",
       "- cancel_action: annulla/scarta una modifica in attesa quando 'Modifica in attesa di conferma' NON e 'nessuna' (es. 'annulla', 'no lascia stare', 'non modificare', 'ferma')",
       "- waste_question: chiede dove buttare un oggetto specifico o invia foto di un rifiuto (imposta wasteItemQuery; NON usare regulation_summary per oggetti singoli)",
       "- regulation_summary: chiede di vedere o riassumere il regolamento rifiuti del comune",

@@ -96,6 +96,10 @@ function parsePendingAction(raw: string | null): PendingAction | null {
         municipality: typeof parsed.municipality === "string" ? parsed.municipality : null,
         wasteRulesText: parsed.wasteRulesText,
         requestedBy: parsed.requestedBy,
+        requestedByUserId:
+          typeof parsed.requestedByUserId === "string"
+            ? parsed.requestedByUserId
+            : undefined,
         createdAtIso: parsed.createdAtIso,
       };
     }
@@ -113,6 +117,10 @@ function parsePendingAction(raw: string | null): PendingAction | null {
             ? parsed.previousMunicipality
             : null,
         requestedBy: parsed.requestedBy,
+        requestedByUserId:
+          typeof parsed.requestedByUserId === "string"
+            ? parsed.requestedByUserId
+            : undefined,
         createdAtIso: parsed.createdAtIso,
       };
     }
@@ -126,6 +134,10 @@ function parsePendingAction(raw: string | null): PendingAction | null {
         type: "restart_census",
         previousState: parsed.previousState as CondoGroup["onboardingState"],
         requestedBy: parsed.requestedBy,
+        requestedByUserId:
+          typeof parsed.requestedByUserId === "string"
+            ? parsed.requestedByUserId
+            : undefined,
         createdAtIso: parsed.createdAtIso,
       };
     }
@@ -162,6 +174,10 @@ function parsePendingAction(raw: string | null): PendingAction | null {
             ? parsed.mentionedUserIds.filter((x): x is string => typeof x === "string")
             : [],
           requestedBy: parsed.requestedBy,
+          requestedByUserId:
+            typeof parsed.requestedByUserId === "string"
+              ? parsed.requestedByUserId
+              : undefined,
           createdAtIso: parsed.createdAtIso,
         };
       }
@@ -180,6 +196,10 @@ function parsePendingAction(raw: string | null): PendingAction | null {
         label: parsed.label.trim(),
         householdId: typeof parsed.householdId === "string" ? parsed.householdId : null,
         requestedBy: parsed.requestedBy,
+        requestedByUserId:
+          typeof parsed.requestedByUserId === "string"
+            ? parsed.requestedByUserId
+            : undefined,
         createdAtIso: parsed.createdAtIso,
       };
     }
@@ -194,6 +214,10 @@ function parsePendingAction(raw: string | null): PendingAction | null {
         type: "import_calendar",
         calendar: validateExistingCalendar(parsed.calendar),
         requestedBy: parsed.requestedBy,
+        requestedByUserId:
+          typeof parsed.requestedByUserId === "string"
+            ? parsed.requestedByUserId
+            : undefined,
         createdAtIso: parsed.createdAtIso,
       };
     }
@@ -239,6 +263,10 @@ function parsePendingAction(raw: string | null): PendingAction | null {
         shiftSummary: parsed.shiftSummary,
         linkMember,
         requestedBy: parsed.requestedBy,
+        requestedByUserId:
+          typeof parsed.requestedByUserId === "string"
+            ? parsed.requestedByUserId
+            : undefined,
         createdAtIso: parsed.createdAtIso,
       };
     }
@@ -428,8 +456,30 @@ export class BotOrchestrator {
     const { member, group } = target;
     const trimmedDm = event.text.trim();
 
+    const beforePendingActionJson = group.pendingActionJson;
+    const beforePendingScheduleJson = group.pendingScheduleJson;
+    const beforeOnboardingState = group.onboardingState;
+    const beforePendingSwap = member.householdId
+      ? await this.repo.findPendingSwapForTarget(group.id, member.householdId)
+      : null;
+
     if (trimmedDm.startsWith("/")) {
-      const slashReply = await this.tryExecuteSlashCommand(group, event, adapter, now, true);
+      const rawSlashReply = await this.tryExecuteSlashCommand(
+        group,
+        event,
+        adapter,
+        now,
+        true
+      );
+      const slashReply = await this.appendPendingConfirmationReminderIfNeeded({
+        groupId: group.id,
+        event,
+        reply: rawSlashReply,
+        beforePendingActionJson,
+        beforePendingScheduleJson,
+        beforeOnboardingState,
+        beforePendingSwapId: beforePendingSwap?.id ?? null,
+      });
       if (slashReply) {
         await adapter.sendDirectMessage(event.senderId, slashReply);
       }
@@ -459,7 +509,16 @@ export class BotOrchestrator {
       return;
     }
 
-    const reply = await this.dispatchNaturalLanguage(group, event, adapter, now, true);
+    const rawReply = await this.dispatchNaturalLanguage(group, event, adapter, now, true);
+    const reply = await this.appendPendingConfirmationReminderIfNeeded({
+      groupId: group.id,
+      event,
+      reply: rawReply,
+      beforePendingActionJson,
+      beforePendingScheduleJson,
+      beforeOnboardingState,
+      beforePendingSwapId: beforePendingSwap?.id ?? null,
+    });
     if (reply) {
       await adapter.sendDirectMessage(event.senderId, reply);
     }
@@ -517,9 +576,30 @@ export class BotOrchestrator {
       },
     ]);
 
-    const reply = isCommand
+    const beforePendingActionJson = group.pendingActionJson;
+    const beforePendingScheduleJson = group.pendingScheduleJson;
+    const beforeOnboardingState = group.onboardingState;
+    const memberBefore = await this.repo.getMemberByExternalUser(
+      group.id,
+      event.senderId
+    );
+    const beforePendingSwap = memberBefore?.householdId
+      ? await this.repo.findPendingSwapForTarget(group.id, memberBefore.householdId)
+      : null;
+
+    const rawReply = isCommand
       ? await this.tryExecuteSlashCommand(group, event, adapter, now, false)
       : await this.dispatchNaturalLanguage(group, event, adapter, now, false);
+
+    const reply = await this.appendPendingConfirmationReminderIfNeeded({
+      groupId: group.id,
+      event,
+      reply: rawReply,
+      beforePendingActionJson,
+      beforePendingScheduleJson,
+      beforeOnboardingState,
+      beforePendingSwapId: beforePendingSwap?.id ?? null,
+    });
 
     if (reply) {
       await adapter.sendMessage({
@@ -528,6 +608,97 @@ export class BotOrchestrator {
         replyToEventId: event.eventId,
       });
     }
+  }
+
+  private async appendPendingConfirmationReminderIfNeeded(params: {
+    groupId: string;
+    event: IncomingMessageEvent;
+    reply: string | null;
+    beforePendingActionJson: string | null;
+    beforePendingScheduleJson: string | null;
+    beforeOnboardingState: CondoGroup["onboardingState"];
+    beforePendingSwapId: string | null;
+  }): Promise<string | null> {
+    if (!params.reply) return null;
+
+    const hadPendingAction = Boolean(params.beforePendingActionJson);
+    const hadPendingSchedule = Boolean(
+      params.beforePendingScheduleJson ||
+        params.beforeOnboardingState === "awaiting_schedule_confirm"
+    );
+    const hadPendingSwap = Boolean(params.beforePendingSwapId);
+    if (!hadPendingAction && !hadPendingSchedule && !hadPendingSwap) {
+      return params.reply;
+    }
+
+    let result = params.reply;
+    const refreshedGroup = await this.repo.getGroupById(params.groupId);
+    if (!refreshedGroup) return result;
+
+    const stillSamePendingAction =
+      hadPendingAction &&
+      refreshedGroup.pendingActionJson === params.beforePendingActionJson;
+    const stillSamePendingSchedule =
+      hadPendingSchedule &&
+      refreshedGroup.pendingScheduleJson === params.beforePendingScheduleJson &&
+      (Boolean(refreshedGroup.pendingScheduleJson) ||
+        refreshedGroup.onboardingState === "awaiting_schedule_confirm");
+
+    if (stillSamePendingAction) {
+      const action = parsePendingAction(refreshedGroup.pendingActionJson);
+      const isRequester = action
+        ? action.requestedByUserId
+          ? action.requestedByUserId === params.event.senderId
+          : action.requestedBy === params.event.senderName
+        : true;
+      if (isRequester && !/\/confermo\b/i.test(result)) {
+        const summary = describePendingAction(refreshedGroup) ?? "modifica in attesa";
+        result +=
+          `\n\n───────────────\n` +
+          `⏳ *Conferma ancora in attesa:* ${summary}.\n` +
+          `Vuoi confermare? Rispondi *"confermo"* (o */confermo*) per applicare, oppure *"annulla"* (o */annulla*) per annullare.`;
+      }
+    } else if (stillSamePendingSchedule && !/\/confermo\b/i.test(result)) {
+      const summary =
+        describePendingAction(refreshedGroup) ??
+        "riconfigurazione/attivazione calendario comunale";
+      result +=
+        `\n\n───────────────\n` +
+        `⏳ *Conferma ancora in attesa:* ${summary}.\n` +
+        `Vuoi confermare? Rispondi *"confermo"* (o */confermo*) per applicare, oppure *"annulla"* (o */annulla*) per annullare.`;
+    }
+
+    if (hadPendingSwap) {
+      const freshMember = await this.repo.getMemberByExternalUser(
+        params.groupId,
+        params.event.senderId
+      );
+      if (freshMember?.householdId) {
+        const afterSwap = await this.repo.findPendingSwapForTarget(
+          params.groupId,
+          freshMember.householdId
+        );
+        if (
+          afterSwap &&
+          afterSwap.id === params.beforePendingSwapId &&
+          !/\baccetto\b[\s\S]*\brifiuto\b/i.test(result)
+        ) {
+          const households = await this.repo.listHouseholds(params.groupId);
+          const reqLabel =
+            households.find((h) => h.id === afterSwap.requesterHouseholdId)?.label ??
+            "Altro nucleo";
+          const targetLabel =
+            households.find((h) => h.id === afterSwap.targetHouseholdId)?.label ??
+            "Il tuo nucleo";
+          result +=
+            `\n\n───────────────\n` +
+            `⏳ *Scambio ancora in attesa:* *${reqLabel}* (sett. *${formatItalianDate(afterSwap.requesterWeekStart)}*) ⇄ *${targetLabel}* (sett. *${formatItalianDate(afterSwap.targetWeekStart)}*).\n` +
+            `Vuoi accettare? Rispondi citandomi con *"accetto"* oppure *"rifiuto"*.`;
+        }
+      }
+    }
+
+    return result;
   }
 
   /**
@@ -548,7 +719,13 @@ export class BotOrchestrator {
     const restText = firstWs === -1 ? "" : trimmed.slice(firstWs).trim();
 
     if (cmd === "/inizia" || cmd === "/start") {
-      return this.handleRequestStartCensus(group, event.senderName, adapter, now);
+      return this.handleRequestStartCensus(
+        group,
+        event.senderName,
+        adapter,
+        now,
+        event.senderId
+      );
     }
 
     if (cmd === "/censimento" || cmd === "/nuclei") {
@@ -559,7 +736,8 @@ export class BotOrchestrator {
           "add",
           addMatch[1]!,
           event.senderName,
-          now
+          now,
+          event.senderId
         );
       }
       if (/^(?:aggiungi|add)$/i.test(restText)) {
@@ -568,7 +746,8 @@ export class BotOrchestrator {
           "add",
           "",
           event.senderName,
-          now
+          now,
+          event.senderId
         );
       }
       const removeMatch = restText.match(/^(?:rimuovi|togli|elimina|remove)\s+([\s\S]+)$/i);
@@ -578,7 +757,8 @@ export class BotOrchestrator {
           "remove",
           removeMatch[1]!,
           event.senderName,
-          now
+          now,
+          event.senderId
         );
       }
       if (/^(?:rimuovi|togli|elimina|remove)$/i.test(restText)) {
@@ -587,7 +767,8 @@ export class BotOrchestrator {
           "remove",
           "",
           event.senderName,
-          now
+          now,
+          event.senderId
         );
       }
       return this.formatCensusStatus(group);
@@ -599,7 +780,8 @@ export class BotOrchestrator {
         "add",
         restText,
         event.senderName,
-        now
+        now,
+        event.senderId
       );
     }
 
@@ -609,7 +791,8 @@ export class BotOrchestrator {
         "remove",
         restText,
         event.senderName,
-        now
+        now,
+        event.senderId
       );
     }
 
@@ -619,7 +802,8 @@ export class BotOrchestrator {
         combineWithReplyContext(restText, event.replyToText),
         event.senderName,
         now,
-        event.media
+        event.media,
+        event.senderId
       );
     }
 
@@ -673,7 +857,13 @@ export class BotOrchestrator {
     }
 
     if (cmd === "/comune") {
-      return this.handleUpdateMunicipality(group, restText, event.senderName, now);
+      return this.handleUpdateMunicipality(
+        group,
+        restText,
+        event.senderName,
+        now,
+        event.senderId
+      );
     }
 
     if (cmd === "/regolamento") {
@@ -682,7 +872,8 @@ export class BotOrchestrator {
         restText,
         event.senderName,
         now,
-        event.media
+        event.media,
+        event.senderId
       );
     }
 
@@ -721,7 +912,8 @@ export class BotOrchestrator {
           combinedText,
           event.senderName,
           now,
-          event.media
+          event.media,
+          event.senderId
         );
       }
       if (IMPORT_CALENDAR_RE.test(combinedText)) {
@@ -730,7 +922,8 @@ export class BotOrchestrator {
           combinedText,
           event.senderName,
           now,
-          event.media
+          event.media,
+          event.senderId
         );
       }
       return this.onboarding.extractAndStageMunicipalSchedule({
@@ -762,7 +955,8 @@ export class BotOrchestrator {
           combinedText,
           event.senderName,
           now,
-          event.media
+          event.media,
+          event.senderId
         );
       }
       if (
@@ -782,7 +976,8 @@ export class BotOrchestrator {
           combinedText,
           event.senderName,
           now,
-          event.media
+          event.media,
+          event.senderId
         );
       }
     }
@@ -953,19 +1148,27 @@ export class BotOrchestrator {
           intent.regulationText ?? combinedText,
           event.senderName,
           now,
-          event.media
+          event.media,
+          event.senderId
         );
       case "update_municipality":
         return this.handleUpdateMunicipality(
           group,
           intent.municipalityName ?? "",
           event.senderName,
-          now
+          now,
+          event.senderId
         );
       case "census_status":
         return this.formatCensusStatus(group);
       case "start_census":
-        return this.handleRequestStartCensus(group, event.senderName, adapter, now);
+        return this.handleRequestStartCensus(
+          group,
+          event.senderName,
+          adapter,
+          now,
+          event.senderId
+        );
       case "census_update":
         if (!member) return "⚠️ Non trovato nel censimento.";
         return this.handleCensusUpdateRequest(
@@ -983,7 +1186,8 @@ export class BotOrchestrator {
           "add",
           intent.targetHouseholdHint ?? "",
           event.senderName,
-          now
+          now,
+          event.senderId
         );
       case "remove_household":
         return this.handleManageExternalHousehold(
@@ -991,7 +1195,8 @@ export class BotOrchestrator {
           "remove",
           intent.targetHouseholdHint ?? "",
           event.senderName,
-          now
+          now,
+          event.senderId
         );
       case "municipal_schedule":
         return this.onboarding.extractAndStageMunicipalSchedule({
@@ -1006,7 +1211,8 @@ export class BotOrchestrator {
           combinedText,
           event.senderName,
           now,
-          event.media
+          event.media,
+          event.senderId
         );
       case "confirm_action":
       case "confirm_schedule":
@@ -1235,7 +1441,8 @@ export class BotOrchestrator {
     group: CondoGroup,
     senderName: string,
     adapter: ChannelAdapter,
-    now: Date
+    now: Date,
+    senderId?: string
   ): Promise<string | null> {
     const households = await this.repo.listHouseholds(group.id);
     const hasActiveConfig =
@@ -1251,6 +1458,7 @@ export class BotOrchestrator {
       type: "restart_census",
       previousState: group.onboardingState,
       requestedBy: senderName,
+      requestedByUserId: senderId,
       createdAtIso: now.toISOString(),
     };
     await this.repo.updateGroupOnboarding(group.id, {
@@ -1398,6 +1606,7 @@ export class BotOrchestrator {
       },
       mentionedUserIds: event.mentionedUserIds ?? [],
       requestedBy: event.senderName,
+      requestedByUserId: event.senderId,
       createdAtIso: now.toISOString(),
     };
     await this.repo.updateGroupOnboarding(group.id, {
@@ -2086,6 +2295,7 @@ export class BotOrchestrator {
         shiftSummary,
         linkMember,
         requestedBy: params.member.displayName,
+        requestedByUserId: params.member.externalUserId,
         createdAtIso: params.now.toISOString(),
       };
       await this.repo.updateGroupOnboarding(params.group.id, {
@@ -2117,6 +2327,7 @@ export class BotOrchestrator {
       shiftSummary: targetSummary,
       linkMember,
       requestedBy: params.member.displayName,
+      requestedByUserId: params.member.externalUserId,
       createdAtIso: params.now.toISOString(),
     };
     await this.repo.updateGroupOnboarding(params.group.id, {
@@ -2140,7 +2351,8 @@ export class BotOrchestrator {
     action: "add" | "remove",
     rawLabel: string,
     senderName: string,
-    now: Date
+    now: Date,
+    senderId?: string
   ): Promise<string> {
     const cleaned = rawLabel
       .replace(/^["'“”«»]+|["'“”«»]+$/g, "")
@@ -2171,6 +2383,7 @@ export class BotOrchestrator {
         label: existing ? existing.label : cleaned,
         householdId: existing ? existing.id : null,
         requestedBy: senderName,
+        requestedByUserId: senderId,
         createdAtIso: now.toISOString(),
       };
       await this.repo.updateGroupOnboarding(group.id, {
@@ -2228,6 +2441,7 @@ export class BotOrchestrator {
       label: target.label,
       householdId: target.id,
       requestedBy: senderName,
+      requestedByUserId: senderId,
       createdAtIso: now.toISOString(),
     };
     await this.repo.updateGroupOnboarding(group.id, {
@@ -2254,7 +2468,8 @@ export class BotOrchestrator {
     text: string,
     senderName: string,
     now: Date,
-    media?: MediaAttachment
+    media?: MediaAttachment,
+    senderId?: string
   ): Promise<string> {
     const trimmed = text.trim();
     if (!trimmed && !media) {
@@ -2368,6 +2583,7 @@ export class BotOrchestrator {
       type: "import_calendar",
       calendar: extracted,
       requestedBy: senderName,
+      requestedByUserId: senderId,
       createdAtIso: now.toISOString(),
     };
     await this.repo.updateGroupOnboarding(group.id, {
@@ -2425,6 +2641,11 @@ export class BotOrchestrator {
       if (pendingAction.type === "import_calendar") {
         return "❌ Importazione del calendario esistente annullata. Il calendario e i nuclei attuali non sono stati modificati.";
       }
+      if (pendingAction.type === "modify_shift") {
+        return pendingAction.mode === "swap"
+          ? `❌ Scambio turno tra *${pendingAction.requesterHouseholdLabel}* e *${pendingAction.targetHouseholdLabel}* annullato. Il calendario non è stato modificato.`
+          : `❌ Sostituzione turno (*${pendingAction.requesterHouseholdLabel}* al posto di *${pendingAction.targetHouseholdLabel}*) annullata. Il calendario non è stato modificato.`;
+      }
       return "❌ Riavvio del censimento annullato. Configurazione e turni non sono stati modificati.";
     }
 
@@ -2448,7 +2669,8 @@ export class BotOrchestrator {
     group: CondoGroup,
     rawName: string,
     senderName: string,
-    now: Date
+    now: Date,
+    senderId?: string
   ): Promise<string> {
     const cleaned = rawName.trim();
     if (!cleaned) {
@@ -2467,6 +2689,7 @@ export class BotOrchestrator {
       municipality,
       previousMunicipality: group.municipality,
       requestedBy: senderName,
+      requestedByUserId: senderId,
       createdAtIso: now.toISOString(),
     };
     await this.repo.updateGroupOnboarding(group.id, {
@@ -2561,7 +2784,8 @@ export class BotOrchestrator {
     text: string,
     senderName: string,
     now: Date,
-    media?: MediaAttachment
+    media?: MediaAttachment,
+    senderId?: string
   ): Promise<string> {
     const cleaned = text.trim();
     if (!media) {
@@ -2600,6 +2824,7 @@ export class BotOrchestrator {
         municipality: nextMunicipality,
         wasteRulesText: parsed.wasteRulesSummary,
         requestedBy: senderName,
+        requestedByUserId: senderId,
         createdAtIso: now.toISOString(),
       };
       await this.repo.updateGroupOnboarding(group.id, {
@@ -2641,6 +2866,7 @@ export class BotOrchestrator {
       municipality: null,
       wasteRulesText: summary,
       requestedBy: senderName,
+      requestedByUserId: senderId,
       createdAtIso: now.toISOString(),
     };
     await this.repo.updateGroupOnboarding(group.id, {

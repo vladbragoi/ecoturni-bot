@@ -19,6 +19,7 @@ export type PendingAction =
       municipality: string | null;
       wasteRulesText: string;
       requestedBy: string;
+      requestedByUserId?: string;
       createdAtIso: string;
     }
   | {
@@ -26,12 +27,14 @@ export type PendingAction =
       municipality: string;
       previousMunicipality: string | null;
       requestedBy: string;
+      requestedByUserId?: string;
       createdAtIso: string;
     }
   | {
       type: "restart_census";
       previousState: OnboardingState;
       requestedBy: string;
+      requestedByUserId?: string;
       createdAtIso: string;
     }
   | {
@@ -48,6 +51,7 @@ export type PendingAction =
       };
       mentionedUserIds: string[];
       requestedBy: string;
+      requestedByUserId?: string;
       createdAtIso: string;
     }
   | {
@@ -56,12 +60,14 @@ export type PendingAction =
       label: string;
       householdId: string | null;
       requestedBy: string;
+      requestedByUserId?: string;
       createdAtIso: string;
     }
   | {
       type: "import_calendar";
       calendar: ExtractedExistingCalendar;
       requestedBy: string;
+      requestedByUserId?: string;
       createdAtIso: string;
     }
   | {
@@ -81,6 +87,7 @@ export type PendingAction =
         householdLabel: string;
       } | null;
       requestedBy: string;
+      requestedByUserId?: string;
       createdAtIso: string;
     };
 

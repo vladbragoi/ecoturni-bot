@@ -25,7 +25,25 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Check deploy credentials
+        id: check_creds
+        env:
+          HAS_CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
+        run: |
+          if [ "$HAS_CF_TOKEN" != "true" ]; then
+            if [ "${{ github.event_name }}" = "push" ]; then
+              echo "::notice::CLOUDFLARE_API_TOKEN is not configured in GitHub Secrets. Skipping automatic deploy on push (deploys via Cloudflare MCP or local scripts/deploy.sh continue to work)."
+              echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            else
+              echo "::error::CLOUDFLARE_API_TOKEN secret is required for manual workflow_dispatch deploy."
+              exit 1
+            fi
+          fi
+          echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+
       - name: Setup Node.js 22
+        if: ${{ steps.check_creds.outputs.should_deploy == 'true' }}
         uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -33,11 +51,11 @@ jobs:
           cache-dependency-path: worker/package-lock.json
 
       - name: Setup OpenTofu
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.apply_opentofu }}
+        if: ${{ steps.check_creds.outputs.should_deploy == 'true' && github.event_name == 'workflow_dispatch' && inputs.apply_opentofu }}
         uses: opentofu/setup-opentofu@v1
 
       - name: Provision Cloudflare Infrastructure (Optional via workflow_dispatch)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.apply_opentofu }}
+        if: ${{ steps.check_creds.outputs.should_deploy == 'true' && github.event_name == 'workflow_dispatch' && inputs.apply_opentofu }}
         working-directory: infra/cloudflare
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -52,6 +70,7 @@ jobs:
           echo "D1_DATABASE_ID=$(tofu output -raw d1_database_id)" >> "$GITHUB_ENV"
 
       - name: Direct Deploy (D1 Migrations + Worker + Secrets)
+        if: ${{ steps.check_creds.outputs.should_deploy == 'true' }}
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
