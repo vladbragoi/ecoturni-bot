@@ -46,6 +46,7 @@ BRIDGE_SHARED_SECRET="${BRIDGE_SHARED_SECRET:-}"
 TELEGRAM_WEBHOOK_SECRET="${TELEGRAM_WEBHOOK_SECRET:-}"
 WHATSAPP_BRIDGE_URL="${WHATSAPP_BRIDGE_URL:-}"
 PUBLIC_BASE_URL="${PUBLIC_BASE_URL:-}"
+TELEGRAM_BOT_USERNAME="${TELEGRAM_BOT_USERNAME:-}"
 
 # 1. Provision or sync Cloudflare infrastructure with OpenTofu / Terraform
 if [ "$SKIP_INFRA" = false ]; then
@@ -102,8 +103,11 @@ cfg.d1_databases[0].database_name = process.argv[3];
 if (process.argv[4]) {
   cfg.vars.PUBLIC_BASE_URL = process.argv[4];
 }
-fs.writeFileSync(process.argv[5], JSON.stringify(cfg, null, 2));
-' "${WORKER_DIR}/wrangler.jsonc" "$D1_DATABASE_ID" "$D1_DATABASE_NAME" "$PUBLIC_BASE_URL" "$DEPLOY_CONFIG"
+if (process.argv[5]) {
+  cfg.vars.TELEGRAM_BOT_USERNAME = process.argv[5];
+}
+fs.writeFileSync(process.argv[6], JSON.stringify(cfg, null, 2));
+' "${WORKER_DIR}/wrangler.jsonc" "$D1_DATABASE_ID" "$D1_DATABASE_NAME" "$PUBLIC_BASE_URL" "$TELEGRAM_BOT_USERNAME" "$DEPLOY_CONFIG"
 
 # 3. Install deps, typecheck, and run tests before touching production
 echo "[deploy] Step 2/5: Verifying Worker build & tests..."
@@ -131,7 +135,6 @@ const keys = [
   "WHATSAPP_BRIDGE_URL",
   "TELEGRAM_BOT_TOKEN",
   "TELEGRAM_WEBHOOK_SECRET",
-  "TELEGRAM_BOT_USERNAME",
 ];
 const out = {};
 for (const k of keys) {
