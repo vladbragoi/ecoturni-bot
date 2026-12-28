@@ -4,9 +4,9 @@ variable "gcp_project_id" {
 }
 
 variable "gcp_region" {
-  description = "GCP Always Free eligible US region (us-west1, us-central1, or us-east1)."
+  description = "GCP Always Free eligible US region (us-east1 has the lowest latency to Europe)."
   type        = string
-  default     = "us-west1"
+  default     = "us-east1"
 
   validation {
     condition     = contains(["us-west1", "us-central1", "us-east1"], var.gcp_region)
@@ -17,7 +17,7 @@ variable "gcp_region" {
 variable "gcp_zone" {
   description = "Compute Engine zone inside gcp_region."
   type        = string
-  default     = "us-west1-b"
+  default     = "us-east1-b"
 }
 
 variable "instance_name" {
@@ -32,6 +32,23 @@ variable "repo_url" {
   default     = "https://github.com/vladbragoi/ecoturni-bot.git"
 }
 
+variable "exposure_mode" {
+  description = "HTTPS exposure mode: caddy (Let's Encrypt + sslip.io or custom domain), tunnel (Cloudflare Named Tunnel), or quick-tunnel (temporary trycloudflare.com)."
+  type        = string
+  default     = "caddy"
+
+  validation {
+    condition     = contains(["caddy", "tunnel", "quick-tunnel"], var.exposure_mode)
+    error_message = "exposure_mode must be one of: caddy, tunnel, quick-tunnel."
+  }
+}
+
+variable "bridge_domain" {
+  description = "Domain for Caddy automatic HTTPS (leave empty to auto-use wa-<public-ip-dashed>.sslip.io)."
+  type        = string
+  default     = ""
+}
+
 variable "worker_webhook_url" {
   description = "Public HTTPS URL of your Cloudflare Worker (e.g., https://ecoturni-bot.example.workers.dev)."
   type        = string
@@ -44,7 +61,7 @@ variable "bridge_shared_secret" {
 }
 
 variable "cloudflare_tunnel_token" {
-  description = "Optional Cloudflare Tunnel token (from infra/cloudflare output) to expose the bridge via HTTPS with zero open firewall ports."
+  description = "Optional Cloudflare Tunnel token (required only when exposure_mode is 'tunnel')."
   type        = string
   default     = ""
   sensitive   = true

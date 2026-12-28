@@ -2,13 +2,17 @@
 # Authenticate first with: gcloud auth application-default login
 
 gcp_project_id = "REPLACE_WITH_YOUR_GCP_PROJECT_ID"
-gcp_region     = "us-west1"
-gcp_zone       = "us-west1-b"
+gcp_region     = "us-east1"
+gcp_zone       = "us-east1-b"
 instance_name  = "ecoturni-wa-bridge"
+
+# Exposure mode: "caddy" (free Let's Encrypt HTTPS), "tunnel" (Cloudflare Named Tunnel), or "quick-tunnel"
+exposure_mode = "caddy"
+bridge_domain = "" # Leave empty to auto-use wa-<public-ip>.sslip.io
 
 # URL of your deployed Cloudflare Worker
 worker_webhook_url = "https://ecoturni-bot.YOUR-SUBDOMAIN.workers.dev"
 
-# Pull both secrets from `tofu -chdir=infra/cloudflare output -raw ...`
+# Match BRIDGE_SHARED_SECRET configured on GitHub Secrets / Cloudflare Worker
 bridge_shared_secret    = "REPLACE_WITH_BRIDGE_SHARED_SECRET"
-cloudflare_tunnel_token = ""
+cloudflare_tunnel_token = "" # Only when exposure_mode = "tunnel"

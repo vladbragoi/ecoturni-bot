@@ -1,0 +1,60 @@
+name: OCI Provision Retry
+
+on:
+  schedule:
+    # Twice daily: 02:00 and 14:00 UTC (03:00 and 15:00 CET)
+    - cron: "0 2,14 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: oci-provision-retry
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  try-provision:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check OCI credentials
+        id: check_oci
+        env:
+          HAS_OCI_KEY: ${{ secrets.OCI_PRIVATE_KEY != '' }}
+          HAS_OCI_SUBNET: ${{ secrets.OCI_SUBNET_OCID != '' }}
+          HAS_BRIDGE_SECRET: ${{ secrets.BRIDGE_SHARED_SECRET != '' }}
+        run: |
+          if [ "$HAS_OCI_KEY" != "true" ] || [ "$HAS_OCI_SUBNET" != "true" ] || [ "$HAS_BRIDGE_SECRET" != "true" ]; then
+            echo "::notice::OCI secrets not configured; skipping scheduled OCI Always Free capacity retry."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "should_run=true" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Python 3.12
+        if: ${{ steps.check_oci.outputs.should_run == 'true' }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install OCI SDK
+        if: ${{ steps.check_oci.outputs.should_run == 'true' }}
+        run: pip install --quiet oci
+
+      - name: Attempt Always Free VM launch (A1.Flex then E2.1.Micro)
+        if: ${{ steps.check_oci.outputs.should_run == 'true' }}
+        env:
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          OCI_SUBNET_OCID: ${{ secrets.OCI_SUBNET_OCID }}
+          OCI_SSH_PUBLIC_KEY: ${{ secrets.OCI_SSH_PUBLIC_KEY }}
+          BRIDGE_SHARED_SECRET: ${{ secrets.BRIDGE_SHARED_SECRET }}
+          WORKER_WEBHOOK_URL: ${{ vars.PUBLIC_BASE_URL }}
+          REPO_URL: https://github.com/${{ github.repository }}.git
+        run: python3 scripts/oci-try-provision.py
