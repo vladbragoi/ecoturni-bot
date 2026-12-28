@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -13,10 +14,10 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
-	"github.com/mdp/qrterminal/v3"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -34,6 +35,7 @@ type Config struct {
 	WorkerWebhookURL string
 	SharedSecret     string
 	SessionDBPath    string
+	LogQRToStdout    bool
 }
 
 type MediaAttachment struct {
@@ -78,10 +80,21 @@ type OutboundGroupJoined struct {
 	TimestampIso string             `json:"timestampIso"`
 }
 
+type OutboundBridgeEvent struct {
+	Type         string `json:"type"`
+	Channel      string `json:"channel"`
+	EventID      string `json:"eventId"`
+	Reason       string `json:"reason,omitempty"`
+	TimestampIso string `json:"timestampIso"`
+}
+
 type Bridge struct {
 	cfg        Config
 	client     *whatsmeow.Client
 	httpClient *http.Client
+	pairMu     sync.Mutex
+	pairOpMu   sync.Mutex
+	pairing    pairingState
 }
 
 func loadConfig() Config {
@@ -93,11 +106,14 @@ func loadConfig() Config {
 	if listen == "" {
 		listen = ":8090"
 	}
+	logQR := strings.EqualFold(strings.TrimSpace(os.Getenv("LOG_QR_TO_STDOUT")), "true") ||
+		strings.TrimSpace(os.Getenv("LOG_QR_TO_STDOUT")) == "1"
 	return Config{
 		ListenAddr:       listen,
 		WorkerWebhookURL: strings.TrimRight(os.Getenv("WORKER_WEBHOOK_URL"), "/"),
 		SharedSecret:     os.Getenv("BRIDGE_SHARED_SECRET"),
 		SessionDBPath:    filepath.Join(dataDir, "whatsapp_session.db"),
+		LogQRToStdout:    logQR,
 	}
 }
 
@@ -165,6 +181,27 @@ func (b *Bridge) extractParticipants(groupInfo *types.GroupInfo) []GroupParticip
 
 func (b *Bridge) handleWhatsAppEvent(rawEvt any) {
 	switch evt := rawEvt.(type) {
+	case *events.PairSuccess:
+		b.markPaired()
+		log.Println("[bridge] WhatsApp device paired")
+
+	case *events.Connected:
+		if b.client.Store.ID != nil {
+			b.markPaired()
+		}
+
+	case *events.LoggedOut:
+		reason := evt.Reason.String()
+		b.markLoggedOut(reason)
+		log.Printf("[bridge] WhatsApp session logged out: %s", reason)
+		go b.postToWorker(OutboundBridgeEvent{
+			Type:         "bridge_disconnected",
+			Channel:      "whatsapp",
+			EventID:      fmt.Sprintf("logout-%d", time.Now().UnixNano()),
+			Reason:       reason,
+			TimestampIso: time.Now().UTC().Format(time.RFC3339),
+		})
+
 	case *events.JoinedGroup:
 		groupInfo, err := b.client.GetGroupInfo(context.Background(), evt.JID)
 		if err != nil {
@@ -428,6 +465,74 @@ func (b *Bridge) buildHTTPServer() *http.Server {
 		})
 	})
 
+	mux.HandleFunc("/api/pairing/status", func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := b.verifyRequest(r); !ok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(b.getPairingSnapshot())
+	})
+
+	mux.HandleFunc("/api/pairing/start", func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := b.verifyRequest(r); !ok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		defer cancel()
+		snap, err := b.startQRSession(ctx)
+		if err != nil {
+			http.Error(w, "pairing_start_failed", http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(snap)
+	})
+
+	mux.HandleFunc("/api/pairing/code", func(w http.ResponseWriter, r *http.Request) {
+		body, ok := b.verifyRequest(r)
+		if !ok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		var req struct {
+			Phone string `json:"phone"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil {
+			http.Error(w, "bad_request", http.StatusBadRequest)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+		defer cancel()
+		snap, err := b.requestPairCode(ctx, req.Phone)
+		if err != nil {
+			switch {
+			case errors.Is(err, errInvalidPhone):
+				http.Error(w, "invalid_phone", http.StatusBadRequest)
+			case errors.Is(err, errAlreadyPaired):
+				http.Error(w, "already_paired", http.StatusConflict)
+			default:
+				http.Error(w, "pairing_code_failed", http.StatusBadGateway)
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(snap)
+	})
+
+	mux.HandleFunc("/api/pairing/logout", func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := b.verifyRequest(r); !ok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancel()
+		snap, _ := b.logoutSession(ctx)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(snap)
+	})
+
 	return &http.Server{
 		Addr:              b.cfg.ListenAddr,
 		Handler:           mux,
@@ -469,21 +574,17 @@ func main() {
 	client.AddEventHandler(bridge.handleWhatsAppEvent)
 
 	if client.Store.ID == nil {
-		qrChan, _ := client.GetQRChannel(context.Background())
-		if err := client.Connect(); err != nil {
-			log.Fatalf("[bridge] connect failed: %v", err)
-		}
-		go func() {
-			for evt := range qrChan {
-				if evt.Event == "code" {
-					log.Println("[bridge] Scan this WhatsApp QR code from Linked Devices:")
-					qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
-				} else {
-					log.Printf("[bridge] QR pairing status: %s", evt.Event)
+		if cfg.LogQRToStdout {
+			go func() {
+				if _, err := bridge.startQRSession(context.Background()); err != nil {
+					log.Printf("[bridge] initial QR session failed: %v", err)
 				}
-			}
-		}()
+			}()
+		} else {
+			log.Println("[bridge] WhatsApp not paired yet. Open /admin/whatsapp in EcoTurni Admin Dashboard (or /wa_code in Telegram DM) to pair.")
+		}
 	} else {
+		bridge.markPaired()
 		if err := client.Connect(); err != nil {
 			log.Fatalf("[bridge] reconnect failed: %v", err)
 		}

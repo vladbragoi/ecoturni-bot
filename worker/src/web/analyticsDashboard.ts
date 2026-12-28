@@ -705,6 +705,7 @@ export function renderAnalyticsDashboardHtml(params: {
         <a class="pill${statusFilter === "blocked" ? " active" : ""}" href="${escapeHtml(filterHref({ status: "blocked" }))}">Solo blocchi privacy</a>
         <span class="pill-sep">|</span>
         <a class="pill" href="${escapeHtml(apiUrl)}">JSON API</a>
+        <a class="pill" href="/admin/whatsapp">📱 WhatsApp Bridge</a>
         ${activeChips.join("")}
         <form method="post" action="/admin/logout" style="display:inline;margin-inline-start:auto;">
           <button type="submit" class="pill" style="cursor:pointer;">Esci</button>
@@ -991,7 +992,19 @@ export function renderAnalyticsUnauthorizedHtml(customMessage?: string): string 
 </html>`;
 }
 
-export function renderAdminMagicLoginConfirmHtml(token: string): string {
+export function renderAdminMagicLoginConfirmHtml(
+  token: string,
+  nextPath?: "/admin/analytics" | "/admin/whatsapp"
+): string {
+  const safeNext = nextPath === "/admin/whatsapp" ? "/admin/whatsapp" : "/admin/analytics";
+  const targetLabel =
+    safeNext === "/admin/whatsapp"
+      ? "la Dashboard WhatsApp Bridge"
+      : "la Dashboard Analytics";
+  const hiddenNext =
+    safeNext === "/admin/whatsapp"
+      ? `<input type="hidden" name="next" value="/admin/whatsapp" />`
+      : "";
   return `<!DOCTYPE html>
 <html lang="it">
 <head>
@@ -1011,12 +1024,13 @@ export function renderAdminMagicLoginConfirmHtml(token: string): string {
       <p class="eyebrow">🔐 Accesso Admin Monouso</p>
       <h1>Conferma accesso Admin</h1>
       <p class="meta" style="margin-top:0.75rem;font-size:0.92rem;color:var(--text);">
-        Clicca il pulsante qui sotto per aprire la Dashboard Analytics (sessione sicura valida 8 ore).
+        Clicca il pulsante qui sotto per aprire ${targetLabel} (sessione sicura valida 8 ore).
       </p>
       <form method="post" action="/admin/login" style="margin-top:1rem;">
         <input type="hidden" name="m" value="${escapeHtml(token)}" />
+        ${hiddenNext}
         <button type="submit" class="pill active" style="cursor:pointer;width:100%;justify-content:center;padding:0.7rem 1rem;font-size:0.95rem;">
-          🔓 Accedi alla Dashboard Analytics
+          🔓 Accedi a ${targetLabel}
         </button>
       </form>
       <p class="meta" style="margin-top:0.75rem;font-size:0.8rem;">

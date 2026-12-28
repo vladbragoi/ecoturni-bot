@@ -24,6 +24,7 @@ import {
   ADMIN_SESSION_TTL_SECONDS,
   AdminAuthService,
   parseAdminAllowlist,
+  sanitizeAdminRedirectPath,
 } from "./services/adminAuth.js";
 import {
   AnalyticsService,
@@ -45,6 +46,7 @@ import {
   verifyCalendarWebAccess,
 } from "./web/calendarAuth.js";
 import { renderCalendarHtml } from "./web/calendarPage.js";
+import { renderWhatsappAdminPageHtml } from "./web/whatsappAdminPage.js";
 
 /** Runtime secrets and optional bindings configured via Wrangler (never stored in plain text for secrets). */
 export interface WorkerSecrets {
@@ -220,6 +222,7 @@ function buildOrchestrator(env: AppEnv): {
         errorCode: ev.errorCode,
       }),
   });
+  const whatsappBridge = resolveWhatsappBridge(env);
   const orchestrator = new BotOrchestrator(
     repo,
     llm,
@@ -231,9 +234,21 @@ function buildOrchestrator(env: AppEnv): {
       calendarSigningSecret: resolveCalendarSigningSecret(env),
     },
     analytics,
-    adminAuth
+    adminAuth,
+    whatsappBridge
   );
   return { repo, analytics, adminAuth, orchestrator };
+}
+
+function resolveWhatsappBridge(env: AppEnv): HttpBridgeAdapter | null {
+  if (!env.WHATSAPP_BRIDGE_URL || !env.BRIDGE_SHARED_SECRET) {
+    return null;
+  }
+  return new HttpBridgeAdapter({
+    channel: "whatsapp",
+    bridgeUrl: env.WHATSAPP_BRIDGE_URL,
+    sharedSecret: env.BRIDGE_SHARED_SECRET,
+  });
 }
 
 function resolveAdapter(channel: string, env: AppEnv): ChannelAdapter | null {
@@ -241,13 +256,7 @@ function resolveAdapter(channel: string, env: AppEnv): ChannelAdapter | null {
     return env.TELEGRAM_BOT_TOKEN ? new TelegramAdapter(env.TELEGRAM_BOT_TOKEN) : null;
   }
   if (channel === "whatsapp") {
-    return env.WHATSAPP_BRIDGE_URL && env.BRIDGE_SHARED_SECRET
-      ? new HttpBridgeAdapter({
-          channel: "whatsapp",
-          bridgeUrl: env.WHATSAPP_BRIDGE_URL,
-          sharedSecret: env.BRIDGE_SHARED_SECRET,
-        })
-      : null;
+    return resolveWhatsappBridge(env);
   }
   return null;
 }
@@ -284,6 +293,7 @@ app.get("/admin/login", async (c) => {
   }
 
   const token = c.req.query("m")?.trim() ?? "";
+  const safeNext = sanitizeAdminRedirectPath(c.req.query("next"));
   const result = await adminAuth.peekMagicLink(token);
 
   if (!result.ok) {
@@ -298,7 +308,7 @@ app.get("/admin/login", async (c) => {
     );
   }
 
-  return new Response(renderAdminMagicLoginConfirmHtml(token.toLowerCase()), {
+  return new Response(renderAdminMagicLoginConfirmHtml(token.toLowerCase(), safeNext), {
     status: 200,
     headers: applyPrivacyHeaders(new Headers({ "Content-Type": "text/html; charset=utf-8" })),
   });
@@ -319,8 +329,12 @@ app.post("/admin/login", async (c) => {
 
   const analytics = new AnalyticsService(c.env.DB, resolveAnalyticsSalt(c.env));
   const rawBody = await c.req.text();
-  const bodyToken = new URLSearchParams(rawBody).get("m")?.trim() ?? "";
+  const formParams = new URLSearchParams(rawBody);
+  const bodyToken = formParams.get("m")?.trim() ?? "";
   const token = bodyToken || c.req.query("m")?.trim() || "";
+  const safeNext = sanitizeAdminRedirectPath(
+    formParams.get("next") ?? c.req.query("next")
+  );
   const result = await adminAuth.redeemMagicLink(token);
 
   if (!result.ok) {
@@ -354,7 +368,7 @@ app.post("/admin/login", async (c) => {
 
   const headers = applyPrivacyHeaders(
     new Headers({
-      Location: "/admin/analytics",
+      Location: safeNext,
       "Set-Cookie": `${ADMIN_SESSION_COOKIE_NAME}=${encodeURIComponent(result.sessionCookieValue)}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${ADMIN_SESSION_TTL_SECONDS}`,
     })
   );
@@ -372,6 +386,171 @@ app.post("/admin/logout", async () => {
     "ecoturni_analytics_token=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0"
   );
   return new Response(null, { status: 302, headers });
+});
+
+app.get("/admin/whatsapp", async (c) => {
+  const adminAuth = buildAdminAuth(c.env);
+  const auth = await authenticateAnalyticsRequest({
+    env: c.env,
+    adminAuth,
+    authHeader: c.req.header("Authorization"),
+    tokenHeader: c.req.header("X-Analytics-Token"),
+    cookieHeader: c.req.header("Cookie"),
+    queryToken: c.req.query("token"),
+  });
+
+  if (auth.status === 503) {
+    return new Response(
+      "Accesso amministrativo non configurato: imposta ADMIN_TELEGRAM_USER_IDS oppure ANALYTICS_DASHBOARD_TOKEN.",
+      {
+        status: 503,
+        headers: applyPrivacyHeaders(new Headers({ "Content-Type": "text/plain; charset=utf-8" })),
+      }
+    );
+  }
+  if (auth.status === 401) {
+    return new Response(renderAnalyticsUnauthorizedHtml(), {
+      status: 401,
+      headers: applyPrivacyHeaders(new Headers({ "Content-Type": "text/html; charset=utf-8" })),
+    });
+  }
+
+  const bridge = resolveWhatsappBridge(c.env);
+  let snapshot = null;
+  let bridgeError: string | undefined;
+  if (bridge) {
+    const res = await bridge.getPairingStatus();
+    if (res.ok) {
+      snapshot = res.data;
+    } else {
+      bridgeError = "Bridge WhatsApp non raggiungibile o firma non valida.";
+    }
+  }
+
+  const html = renderWhatsappAdminPageHtml({
+    snapshot,
+    bridgeConfigured: Boolean(bridge),
+    bridgeError,
+    notice: c.req.query("notice") ?? undefined,
+    errorCode: c.req.query("err") ?? undefined,
+  });
+
+  return new Response(html, {
+    status: 200,
+    headers: applyPrivacyHeaders(new Headers({ "Content-Type": "text/html; charset=utf-8" })),
+  });
+});
+
+app.post("/admin/whatsapp/qr", async (c) => {
+  const adminAuth = buildAdminAuth(c.env);
+  const auth = await authenticateAnalyticsRequest({
+    env: c.env,
+    adminAuth,
+    authHeader: c.req.header("Authorization"),
+    tokenHeader: c.req.header("X-Analytics-Token"),
+    cookieHeader: c.req.header("Cookie"),
+  });
+  if (auth.status !== 200) {
+    return new Response(null, { status: auth.status });
+  }
+  const bridge = resolveWhatsappBridge(c.env);
+  if (!bridge) {
+    return new Response(null, {
+      status: 303,
+      headers: applyPrivacyHeaders(
+        new Headers({ Location: "/admin/whatsapp?err=bridge_not_configured" })
+      ),
+    });
+  }
+  const res = await bridge.startQrPairing();
+  const target = res.ok
+    ? "/admin/whatsapp?notice=qr_ready"
+    : res.error === "bridge_unreachable"
+      ? "/admin/whatsapp?err=bridge_unreachable"
+      : "/admin/whatsapp?err=pairing_failed";
+  return new Response(null, {
+    status: 303,
+    headers: applyPrivacyHeaders(new Headers({ Location: target })),
+  });
+});
+
+app.post("/admin/whatsapp/pair-code", async (c) => {
+  const adminAuth = buildAdminAuth(c.env);
+  const auth = await authenticateAnalyticsRequest({
+    env: c.env,
+    adminAuth,
+    authHeader: c.req.header("Authorization"),
+    tokenHeader: c.req.header("X-Analytics-Token"),
+    cookieHeader: c.req.header("Cookie"),
+  });
+  if (auth.status !== 200) {
+    return new Response(null, { status: auth.status });
+  }
+  const bridge = resolveWhatsappBridge(c.env);
+  if (!bridge) {
+    return new Response(null, {
+      status: 303,
+      headers: applyPrivacyHeaders(
+        new Headers({ Location: "/admin/whatsapp?err=bridge_not_configured" })
+      ),
+    });
+  }
+  const form = new URLSearchParams(await c.req.text());
+  const phone = (form.get("phone") ?? "").trim();
+  const digits = phone.replace(/\D/g, "");
+  if (digits.length < 8 || digits.length > 15) {
+    return new Response(null, {
+      status: 303,
+      headers: applyPrivacyHeaders(
+        new Headers({ Location: "/admin/whatsapp?err=invalid_phone" })
+      ),
+    });
+  }
+  const res = await bridge.requestPairingCode(phone);
+  const target = res.ok
+    ? "/admin/whatsapp?notice=code_ready"
+    : res.status === 409
+      ? "/admin/whatsapp?err=already_paired"
+      : res.status === 400
+        ? "/admin/whatsapp?err=invalid_phone"
+        : res.error === "bridge_unreachable"
+          ? "/admin/whatsapp?err=bridge_unreachable"
+          : "/admin/whatsapp?err=pairing_failed";
+  return new Response(null, {
+    status: 303,
+    headers: applyPrivacyHeaders(new Headers({ Location: target })),
+  });
+});
+
+app.post("/admin/whatsapp/logout", async (c) => {
+  const adminAuth = buildAdminAuth(c.env);
+  const auth = await authenticateAnalyticsRequest({
+    env: c.env,
+    adminAuth,
+    authHeader: c.req.header("Authorization"),
+    tokenHeader: c.req.header("X-Analytics-Token"),
+    cookieHeader: c.req.header("Cookie"),
+  });
+  if (auth.status !== 200) {
+    return new Response(null, { status: auth.status });
+  }
+  const bridge = resolveWhatsappBridge(c.env);
+  if (!bridge) {
+    return new Response(null, {
+      status: 303,
+      headers: applyPrivacyHeaders(
+        new Headers({ Location: "/admin/whatsapp?err=bridge_not_configured" })
+      ),
+    });
+  }
+  const res = await bridge.logoutPairing();
+  const target = res.ok
+    ? "/admin/whatsapp?notice=logged_out"
+    : "/admin/whatsapp?err=logout_failed";
+  return new Response(null, {
+    status: 303,
+    headers: applyPrivacyHeaders(new Headers({ Location: target })),
+  });
 });
 
 // Separate authenticated anonymous analytics & debugging dashboard
@@ -765,6 +944,46 @@ app.post("/webhook/bridge/:channel", async (c) => {
       { error: "invalid_payload", detail: err instanceof Error ? err.message : String(err) },
       400
     );
+  }
+
+  if (parsedEvent.type === "bridge_disconnected") {
+    const analytics = new AnalyticsService(c.env.DB, resolveAnalyticsSalt(c.env));
+    const adminAuth = buildAdminAuth(c.env);
+    await analytics.record({
+      eventType: "webhook_error",
+      channel,
+      chatScope: "webhook",
+      action: "bridge_logged_out",
+      status: "error",
+      errorCode: parsedEvent.reason?.slice(0, 40) || "logged_out",
+    });
+
+    const tgToken = c.env.TELEGRAM_BOT_TOKEN?.trim();
+    const adminTgIds = adminAuth.getTelegramAdminIds();
+    if (tgToken && adminAuth.isConfigured() && adminTgIds.length > 0) {
+      const tgAdapter = new TelegramAdapter(tgToken);
+      c.executionCtx.waitUntil(
+        (async () => {
+          for (const adminId of adminTgIds) {
+            const link = await adminAuth.issueMagicLink({
+              channel: "telegram",
+              senderId: adminId,
+              redirectPath: "/admin/whatsapp",
+            });
+            await tgAdapter.sendDirectMessage(
+              adminId,
+              `⚠️ *WhatsApp Bridge disconnesso*\n\n` +
+                `La sessione WhatsApp si è scollegata${parsedEvent.reason ? ` (\`${parsedEvent.reason}\`)` : ""}.\n\n` +
+                `Apri questo link monouso entro *${link.expiresInMinutes} minuti* per ri-abbinarlo in sicurezza (QR SVG o codice 8 cifre, zero log):\n${link.url}`
+            );
+          }
+        })().catch(() => {
+          console.error(JSON.stringify({ message: "bridge_disconnect_alert_failed", channel }));
+        })
+      );
+    }
+
+    return c.json({ ok: true, alertQueued: Boolean(tgToken && adminTgIds.length > 0) }, 202);
   }
 
   const adapter = resolveAdapter(channel, c.env);

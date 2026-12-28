@@ -146,6 +146,14 @@ export interface AdminAuthConfig {
   sessionTtlSeconds?: number;
 }
 
+export type AdminRedirectPath = "/admin/analytics" | "/admin/whatsapp";
+
+export function sanitizeAdminRedirectPath(raw?: string | null): AdminRedirectPath {
+  const trimmed = (raw ?? "").trim();
+  if (trimmed === "/admin/whatsapp") return "/admin/whatsapp";
+  return "/admin/analytics";
+}
+
 export class AdminAuthService {
   private readonly magicLinkTtlSeconds: number;
   private readonly sessionTtlSeconds: number;
@@ -184,10 +192,15 @@ export class AdminAuthService {
     });
   }
 
+  getTelegramAdminIds(): string[] {
+    return [...this.cfg.allowlist.telegramUserIds];
+  }
+
   async issueMagicLink(params: {
     channel: string;
     senderId: string;
     nowMs?: number;
+    redirectPath?: AdminRedirectPath;
   }): Promise<{ url: string; expiresInMinutes: number; anonAdminId: string }> {
     const nowMs = params.nowMs ?? Date.now();
     const rawToken = randomHex(32); // 64 lowercase hex chars
@@ -208,8 +221,11 @@ export class AdminAuthService {
       .run();
 
     const base = this.cfg.publicBaseUrl.replace(/\/+$/, "");
+    const safeNext = sanitizeAdminRedirectPath(params.redirectPath);
+    const nextSuffix =
+      safeNext === "/admin/analytics" ? "" : `&next=${encodeURIComponent(safeNext)}`;
     return {
-      url: `${base}/admin/login?m=${rawToken}`,
+      url: `${base}/admin/login?m=${rawToken}${nextSuffix}`,
       expiresInMinutes: Math.max(1, Math.round(this.magicLinkTtlSeconds / 60)),
       anonAdminId,
     };

@@ -42,6 +42,7 @@ import {
   sanitizeErrorCode,
   type AnalyticsMetadata,
 } from "./analytics.js";
+import type { HttpBridgeAdapter } from "../adapters/bridge.js";
 import { YearRecapService } from "./yearRecap.js";
 import { buildSignedCalendarUrls } from "../web/calendarAuth.js";
 
@@ -422,7 +423,8 @@ export class BotOrchestrator {
     private readonly llm: LLMClient,
     private readonly cfg: OrchestratorConfig,
     private readonly analytics?: AnalyticsService,
-    private readonly adminAuth?: AdminAuthService
+    private readonly adminAuth?: AdminAuthService,
+    private readonly whatsappBridge?: HttpBridgeAdapter | null
   ) {
     this.census = new CensusService(repo, llm);
     this.onboarding = new OnboardingService(repo, llm);
@@ -562,6 +564,10 @@ export class BotOrchestrator {
       return;
     }
 
+    if (event.type === "bridge_disconnected") {
+      return;
+    }
+
     if (!event.isGroup) {
       await this.handleDirectMessage(event, adapter, now);
       return;
@@ -645,10 +651,181 @@ export class BotOrchestrator {
       await adapter.sendDirectMessage(
         event.senderId,
         `🔐 *Accesso Admin EcoTurni (Magic Link)*\n\n` +
-          `Apri questo link *monouso* entro *${link.expiresInMinutes} minuti* per accedere alla dashboard analytics (sessione sicura valida 8 ore):\n\n` +
+          `Apri questo link *monouso* entro *${link.expiresInMinutes} minuti* per accedere a Analytics e WhatsApp Bridge (sessione sicura valida 8 ore):\n\n` +
           `${link.url}\n\n` +
           `Non condividere questo link con nessuno.` +
           idTip
+      );
+      return;
+    }
+
+    if (/^\/(wa|whatsapp)(?:@\w+)?(?:\s|$)/i.test(trimmedDm)) {
+      if (!this.adminAuth || !this.adminAuth.isConfigured()) {
+        await this.recordAnalytics({
+          eventType: "privacy_blocked",
+          channel: event.channel,
+          chatScope: "dm",
+          rawUserId: event.senderId,
+          action: "cmd_wa_unconfigured",
+          status: "blocked",
+          latencyMs: Date.now() - startedAt,
+        });
+        await adapter.sendDirectMessage(
+          event.senderId,
+          "⛔ Accesso amministrativo non configurato."
+        );
+        return;
+      }
+
+      const authCheck = this.adminAuth.authorize(
+        event.channel,
+        event.senderId,
+        event.senderHandle
+      );
+      if (!authCheck.authorized) {
+        await this.recordAnalytics({
+          eventType: "privacy_blocked",
+          channel: event.channel,
+          chatScope: "dm",
+          rawUserId: event.senderId,
+          action: "cmd_wa_unauthorized",
+          status: "blocked",
+          latencyMs: Date.now() - startedAt,
+        });
+        await adapter.sendDirectMessage(
+          event.senderId,
+          "⛔ Accesso non autorizzato."
+        );
+        return;
+      }
+
+      const link = await this.adminAuth.issueMagicLink({
+        channel: event.channel,
+        senderId: event.senderId,
+        nowMs: now.getTime(),
+        redirectPath: "/admin/whatsapp",
+      });
+      await this.recordAnalytics({
+        eventType: "admin_auth",
+        channel: event.channel,
+        chatScope: "dm",
+        rawUserId: event.senderId,
+        action: "wa_magic_link_issued",
+        status: "ok",
+        latencyMs: Date.now() - startedAt,
+        metadata: { matched_by: authCheck.matchedBy },
+      });
+
+      await adapter.sendDirectMessage(
+        event.senderId,
+        `📱 *Gestione WhatsApp Bridge (Magic Link)*\n\n` +
+          `Apri questo link *monouso* entro *${link.expiresInMinutes} minuti* per abbinare WhatsApp (QR Code SVG in memoria o codice a 8 cifre, zero log):\n\n` +
+          `${link.url}\n\n` +
+          `Non condividere questo link con nessuno.`
+      );
+      return;
+    }
+
+    if (/^\/wa_code(?:@\w+)?(?:\s|$)/i.test(trimmedDm)) {
+      if (!this.adminAuth || !this.adminAuth.isConfigured()) {
+        await adapter.sendDirectMessage(
+          event.senderId,
+          "⛔ Accesso amministrativo non configurato."
+        );
+        return;
+      }
+
+      const authCheck = this.adminAuth.authorize(
+        event.channel,
+        event.senderId,
+        event.senderHandle
+      );
+      if (!authCheck.authorized) {
+        await this.recordAnalytics({
+          eventType: "privacy_blocked",
+          channel: event.channel,
+          chatScope: "dm",
+          rawUserId: event.senderId,
+          action: "cmd_wa_code_unauthorized",
+          status: "blocked",
+          latencyMs: Date.now() - startedAt,
+        });
+        await adapter.sendDirectMessage(
+          event.senderId,
+          "⛔ Accesso non autorizzato."
+        );
+        return;
+      }
+
+      const rawPhone = trimmedDm.replace(/^\/wa_code(?:@\w+)?\s*/i, "").trim();
+      const digits = rawPhone.replace(/\D/g, "");
+      if (digits.length < 8 || digits.length > 15) {
+        await adapter.sendDirectMessage(
+          event.senderId,
+          `ℹ️ *Uso:* \`/wa_code +39 3XX XXXXXXX\`\n\nInserisci il numero WhatsApp dedicato al bot con prefisso internazionale per ricevere il codice a 8 cifre (nessun QR nei log).`
+        );
+        return;
+      }
+
+      if (!this.whatsappBridge) {
+        await adapter.sendDirectMessage(
+          event.senderId,
+          "⚠️ Bridge WhatsApp non configurato (verifica `WHATSAPP_BRIDGE_URL` e `BRIDGE_SHARED_SECRET`)."
+        );
+        return;
+      }
+
+      const res = await this.whatsappBridge.requestPairingCode(rawPhone);
+      if (!res.ok) {
+        await this.recordAnalytics({
+          eventType: "admin_auth",
+          channel: event.channel,
+          chatScope: "dm",
+          rawUserId: event.senderId,
+          action: "wa_pair_code_failed",
+          status: "error",
+          errorCode: res.error.slice(0, 40),
+          latencyMs: Date.now() - startedAt,
+        });
+        if (res.status === 409) {
+          await adapter.sendDirectMessage(
+            event.senderId,
+            "ℹ️ Il bridge ha già un numero WhatsApp collegato. Usa `/wa` se vuoi scollegarlo prima."
+          );
+          return;
+        }
+        if (res.status === 400) {
+          await adapter.sendDirectMessage(
+            event.senderId,
+            "⚠️ Numero non valido. Usa il formato internazionale completo, es. `/wa_code +39 3XX XXXXXXX`."
+          );
+          return;
+        }
+        await adapter.sendDirectMessage(
+          event.senderId,
+          "⚠️ Impossibile generare il codice in questo momento. Riprova tra qualche secondo oppure usa `/wa`."
+        );
+        return;
+      }
+
+      await this.recordAnalytics({
+        eventType: "admin_auth",
+        channel: event.channel,
+        chatScope: "dm",
+        rawUserId: event.senderId,
+        action: "wa_pair_code_issued",
+        status: "ok",
+        latencyMs: Date.now() - startedAt,
+      });
+
+      await adapter.sendDirectMessage(
+        event.senderId,
+        `🔢 *Codice di abbinamento WhatsApp*\n\n` +
+          `\`${res.data.pairCode ?? "—"}\`\n\n` +
+          `1. Apri WhatsApp sul telefono dedicato al bot.\n` +
+          `2. Vai su *Dispositivi collegati → Collega un dispositivo*.\n` +
+          `3. Tocca *Collega con il numero di telefono invece* e inserisci il codice sopra.\n\n` +
+          `_Il codice resta solo in RAM temporanea (mai nei log) e scade in ~2 minuti._`
       );
       return;
     }

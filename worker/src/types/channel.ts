@@ -58,10 +58,19 @@ export interface ChatMigratedEvent {
   timestampIso: string;
 }
 
+export interface BridgeDisconnectedEvent {
+  type: "bridge_disconnected";
+  channel: ChannelName;
+  eventId: string;
+  reason?: string;
+  timestampIso: string;
+}
+
 export type ChannelWebhookEvent =
   | IncomingMessageEvent
   | GroupJoinedEvent
-  | ChatMigratedEvent;
+  | ChatMigratedEvent
+  | BridgeDisconnectedEvent;
 
 export interface OutgoingMessage {
   chatId: string;

@@ -1369,6 +1369,324 @@ describe("Passwordless Admin Magic Link Auth (Telegram & WhatsApp)", () => {
     expect(logoutRes.headers.get("Set-Cookie") ?? "").toContain("Max-Age=0");
     expect(logoutRes.headers.get("Set-Cookie") ?? "").toContain("SameSite=Lax");
   });
+
+  it("protects /admin/whatsapp, sanitizes redirects, proxies HMAC pairing actions, and alerts on bridge_disconnected", async () => {
+    const { env, waitPromises } = createTestEnv();
+    const { HttpBridgeAdapter } = await import("../src/adapters/bridge.js");
+    const { AdminAuthService, parseAdminAllowlist } = await import(
+      "../src/services/adminAuth.js"
+    );
+    const { BotOrchestrator } = await import("../src/services/orchestrator.js");
+    const { FreeLLMRouter } = await import("../src/llm/router.js");
+    const { isSafeInlineQrSvg } = await import("../src/web/whatsappAdminPage.js");
+
+    expect(isSafeInlineQrSvg('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path fill="#111827" d="M1 1h2v1h-2z"/></svg>')).toBe(true);
+    expect(isSafeInlineQrSvg('<svg onload="alert(1)"></svg>')).toBe(false);
+    expect(isSafeInlineQrSvg('<svg><script>alert(1)</script></svg>')).toBe(false);
+
+    const waSecrets = {
+      PUBLIC_BASE_URL: "https://ecoturni.example.com",
+      ADMIN_TELEGRAM_USER_IDS: "555001",
+      ADMIN_SESSION_SECRET: "session-signing-secret-wa",
+      ANALYTICS_SALT: "wa-test-salt",
+      WHATSAPP_BRIDGE_URL: "https://bridge.example.test",
+      BRIDGE_SHARED_SECRET: "bridge-hmac-secret-test",
+      TELEGRAM_BOT_TOKEN: "tg-test-token",
+    };
+    const waEnv = {
+      ...env,
+      ...waSecrets,
+    } as unknown as Env;
+
+    const bridgeCalls: Array<{ url: string; sig: string | null; body: string }> = [];
+    const tgCalls: Array<{ url: string; body: string }> = [];
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const bodyStr = typeof init?.body === "string" ? init.body : "";
+      if (url.startsWith("https://bridge.example.test/")) {
+        const hdrs = new Headers(init?.headers);
+        bridgeCalls.push({ url, sig: hdrs.get("X-EcoTurni-Signature"), body: bodyStr });
+        if (url.endsWith("/api/pairing/status")) {
+          return new Response(
+            JSON.stringify({
+              status: "awaiting_qr",
+              paired: false,
+              connected: false,
+              qrSvg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path fill="#111827" d="M4 4h2v1h-2z"/></svg>',
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        if (url.endsWith("/api/pairing/code")) {
+          return new Response(
+            JSON.stringify({ status: "awaiting_code", paired: false, connected: false, pairCode: "AB12-CD34" }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return new Response(
+          JSON.stringify({ status: "idle", paired: false, connected: false }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url.startsWith("https://api.telegram.org/")) {
+        tgCalls.push({ url, body: bodyStr });
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("unexpected", { status: 500 });
+    });
+
+    try {
+      // 1. Unauthenticated /admin/whatsapp returns 401
+      const unauth = await worker.fetch(
+        new Request("https://ecoturni.example.com/admin/whatsapp"),
+        waEnv,
+        makeCtx(waitPromises)
+      );
+      expect(unauth.status).toBe(401);
+
+      // 2. Magic link with next=/admin/whatsapp redirects safely; malicious next falls back to /admin/analytics
+      const adminAuth = new AdminAuthService(env.DB, {
+        publicBaseUrl: waSecrets.PUBLIC_BASE_URL,
+        sessionSecret: waSecrets.ADMIN_SESSION_SECRET,
+        analyticsSalt: waSecrets.ANALYTICS_SALT,
+        allowlist: parseAdminAllowlist({ ADMIN_TELEGRAM_USER_IDS: waSecrets.ADMIN_TELEGRAM_USER_IDS }),
+      });
+      const waLink = await adminAuth.issueMagicLink({
+        channel: "telegram",
+        senderId: "555001",
+        redirectPath: "/admin/whatsapp",
+      });
+      expect(waLink.url).toContain("next=%2Fadmin%2Fwhatsapp");
+      const parsedWaUrl = new URL(waLink.url);
+      const waToken = parsedWaUrl.searchParams.get("m")!;
+
+      const confirmGet = await worker.fetch(
+        new Request(waLink.url),
+        waEnv,
+        makeCtx(waitPromises)
+      );
+      expect(confirmGet.status).toBe(200);
+      expect(await confirmGet.text()).toContain('name="next" value="/admin/whatsapp"');
+
+      const loginRes = await worker.fetch(
+        new Request("https://ecoturni.example.com/admin/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: `m=${waToken}&next=%2Fadmin%2Fwhatsapp`,
+        }),
+        waEnv,
+        makeCtx(waitPromises)
+      );
+      expect(loginRes.status).toBe(303);
+      expect(loginRes.headers.get("Location")).toBe("/admin/whatsapp");
+      const sessionCookie = (loginRes.headers.get("Set-Cookie") ?? "").split(";")[0]!;
+
+      const evilLink = await adminAuth.issueMagicLink({
+        channel: "telegram",
+        senderId: "555001",
+      });
+      const evilToken = new URL(evilLink.url).searchParams.get("m")!;
+      const evilRedeem = await worker.fetch(
+        new Request("https://ecoturni.example.com/admin/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: `m=${evilToken}&next=${encodeURIComponent("https://evil.example/steal")}`,
+        }),
+        waEnv,
+        makeCtx(waitPromises)
+      );
+      expect(evilRedeem.status).toBe(303);
+      expect(evilRedeem.headers.get("Location")).toBe("/admin/analytics");
+
+      // 3. Authenticated GET /admin/whatsapp renders inline QR SVG with strict CSP and zero <script>
+      const pageRes = await worker.fetch(
+        new Request("https://ecoturni.example.com/admin/whatsapp", {
+          headers: { Cookie: sessionCookie },
+        }),
+        waEnv,
+        makeCtx(waitPromises)
+      );
+      expect(pageRes.status).toBe(200);
+      expect(pageRes.headers.get("Cache-Control")).toContain("no-store");
+      expect(pageRes.headers.get("Content-Security-Policy")).toContain("default-src 'none'");
+      const pageHtml = await pageRes.text();
+      expect(pageHtml).toContain("<svg ");
+      expect(pageHtml).not.toContain("<script");
+      expect(bridgeCalls.at(-1)?.sig).toMatch(/^sha256=[0-9a-f]{64}$/);
+
+      // 4. POST /admin/whatsapp/qr, pair-code, and logout issue HMAC-signed calls and PRG 303 redirects
+      const qrPost = await worker.fetch(
+        new Request("https://ecoturni.example.com/admin/whatsapp/qr", {
+          method: "POST",
+          headers: { Cookie: sessionCookie },
+        }),
+        waEnv,
+        makeCtx(waitPromises)
+      );
+      expect(qrPost.status).toBe(303);
+      expect(qrPost.headers.get("Location")).toBe("/admin/whatsapp?notice=qr_ready");
+
+      const badCodePost = await worker.fetch(
+        new Request("https://ecoturni.example.com/admin/whatsapp/pair-code", {
+          method: "POST",
+          headers: { Cookie: sessionCookie, "Content-Type": "application/x-www-form-urlencoded" },
+          body: "phone=123",
+        }),
+        waEnv,
+        makeCtx(waitPromises)
+      );
+      expect(badCodePost.status).toBe(303);
+      expect(badCodePost.headers.get("Location")).toBe("/admin/whatsapp?err=invalid_phone");
+
+      const okCodePost = await worker.fetch(
+        new Request("https://ecoturni.example.com/admin/whatsapp/pair-code", {
+          method: "POST",
+          headers: { Cookie: sessionCookie, "Content-Type": "application/x-www-form-urlencoded" },
+          body: "phone=%2B390001234567",
+        }),
+        waEnv,
+        makeCtx(waitPromises)
+      );
+      expect(okCodePost.status).toBe(303);
+      expect(okCodePost.headers.get("Location")).toBe("/admin/whatsapp?notice=code_ready");
+
+      const logoutWaPost = await worker.fetch(
+        new Request("https://ecoturni.example.com/admin/whatsapp/logout", {
+          method: "POST",
+          headers: { Cookie: sessionCookie },
+        }),
+        waEnv,
+        makeCtx(waitPromises)
+      );
+      expect(logoutWaPost.status).toBe(303);
+      expect(logoutWaPost.headers.get("Location")).toBe("/admin/whatsapp?notice=logged_out");
+
+      // 5. Signed bridge_disconnected webhook sends Telegram DM alert with /admin/whatsapp magic link
+      const discPayload = JSON.stringify({
+        type: "bridge_disconnected",
+        channel: "whatsapp",
+        eventId: "logout-1",
+        reason: "logged_out_by_user",
+        timestampIso: new Date().toISOString(),
+      });
+      const discSig = await signHmacSha256(waSecrets.BRIDGE_SHARED_SECRET, discPayload);
+      const discRes = await worker.fetch(
+        new Request("https://ecoturni.example.com/webhook/bridge/whatsapp", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-EcoTurni-Signature": discSig,
+          },
+          body: discPayload,
+        }),
+        waEnv,
+        makeCtx(waitPromises)
+      );
+      expect(discRes.status).toBe(202);
+      await Promise.all(waitPromises);
+      expect(tgCalls.length).toBeGreaterThanOrEqual(1);
+      expect(tgCalls.at(-1)?.body).toContain("555001");
+      expect(tgCalls.at(-1)?.body).toContain("next=%2Fadmin%2Fwhatsapp");
+
+      // 6. DM /wa and /wa_code enforce admin authorization
+      const repo = new CondoRepository(env.DB);
+      const analytics = new AnalyticsService(env.DB, waSecrets.ANALYTICS_SALT);
+      const bridgeAdapter = new HttpBridgeAdapter({
+        channel: "whatsapp",
+        bridgeUrl: waSecrets.WHATSAPP_BRIDGE_URL,
+        sharedSecret: waSecrets.BRIDGE_SHARED_SECRET,
+      });
+      const orch = new BotOrchestrator(
+        repo,
+        new FreeLLMRouter({}),
+        {
+          defaultTimezone: "Europe/Rome",
+          defaultReminderTime: "09:00",
+          publicBaseUrl: waSecrets.PUBLIC_BASE_URL,
+          censusDmsPerTick: 2,
+        },
+        analytics,
+        adminAuth,
+        bridgeAdapter
+      );
+      const dms: string[] = [];
+      const mockAdapter = {
+        channel: "telegram" as const,
+        async sendMessage() {
+          return true;
+        },
+        async sendDirectMessage(_userId: string, text: string) {
+          dms.push(text);
+          return true;
+        },
+        async fetchGroupParticipants() {
+          return [];
+        },
+      };
+      const now = new Date();
+      await orch.handleEvent(
+        {
+          type: "message",
+          channel: "telegram",
+          eventId: "u1",
+          chatId: "999000",
+          isGroup: false,
+          senderId: "999000",
+          senderName: "Stranger",
+          text: "/wa_code +390001234567",
+          isMentioningBot: false,
+          isReplyToBot: false,
+          timestampIso: now.toISOString(),
+        },
+        mockAdapter,
+        now
+      );
+      expect(dms.at(-1)).toContain("Accesso non autorizzato");
+
+      await orch.handleEvent(
+        {
+          type: "message",
+          channel: "telegram",
+          eventId: "a1",
+          chatId: "555001",
+          isGroup: false,
+          senderId: "555001",
+          senderName: "Admin",
+          text: "/wa",
+          isMentioningBot: false,
+          isReplyToBot: false,
+          timestampIso: now.toISOString(),
+        },
+        mockAdapter,
+        now
+      );
+      expect(dms.at(-1)).toContain("next=%2Fadmin%2Fwhatsapp");
+
+      await orch.handleEvent(
+        {
+          type: "message",
+          channel: "telegram",
+          eventId: "a2",
+          chatId: "555001",
+          isGroup: false,
+          senderId: "555001",
+          senderName: "Admin",
+          text: "/wa_code +390001234567",
+          isMentioningBot: false,
+          isReplyToBot: false,
+          timestampIso: now.toISOString(),
+        },
+        mockAdapter,
+        now
+      );
+      expect(dms.at(-1)).toContain("AB12-CD34");
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
 });
 
 

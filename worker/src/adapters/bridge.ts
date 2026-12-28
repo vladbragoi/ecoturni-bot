@@ -12,6 +12,22 @@ import type {
 } from "../types/channel.js";
 import { signHmacSha256 } from "./crypto.js";
 
+export interface BridgePairingSnapshot {
+  status: string;
+  paired: boolean;
+  connected: boolean;
+  jid?: string;
+  qrSvg?: string;
+  qrExpiresAt?: string;
+  pairCode?: string;
+  pairCodeExpiresAt?: string;
+  lastError?: string;
+}
+
+export type BridgeCallResult<T> =
+  | { ok: true; data: T }
+  | { ok: false; status: number; error: string };
+
 export class HttpBridgeAdapter implements ChannelAdapter {
   readonly channel: ChannelName;
   private readonly baseUrl: string;
@@ -27,7 +43,10 @@ export class HttpBridgeAdapter implements ChannelAdapter {
     this.sharedSecret = params.sharedSecret;
   }
 
-  private async postJson<T>(path: string, body: Record<string, unknown>): Promise<T | null> {
+  private async postJsonDetailed<T>(
+    path: string,
+    body: Record<string, unknown>
+  ): Promise<BridgeCallResult<T>> {
     if (!this.baseUrl) {
       console.error(
         JSON.stringify({
@@ -36,36 +55,57 @@ export class HttpBridgeAdapter implements ChannelAdapter {
           path,
         })
       );
-      return null;
+      return { ok: false, status: 503, error: "bridge_not_configured" };
     }
 
     const rawBody = JSON.stringify(body);
     const signature = await signHmacSha256(this.sharedSecret, rawBody);
 
-    const resp = await fetch(`${this.baseUrl}${path}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-EcoTurni-Signature": signature,
-      },
-      body: rawBody,
-    });
+    let resp: Response;
+    try {
+      resp = await fetch(`${this.baseUrl}${path}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-EcoTurni-Signature": signature,
+        },
+        body: rawBody,
+      });
+    } catch {
+      console.error(
+        JSON.stringify({
+          message: "bridge_network_error",
+          channel: this.channel,
+          path,
+        })
+      );
+      return { ok: false, status: 502, error: "bridge_unreachable" };
+    }
 
     if (!resp.ok) {
-      const errText = await resp.text();
+      const errText = (await resp.text()).trim();
       console.error(
         JSON.stringify({
           message: "bridge_http_error",
           channel: this.channel,
           path,
           status: resp.status,
-          body: errText.slice(0, 200),
+          body: errText.slice(0, 120),
         })
       );
-      return null;
+      return {
+        ok: false,
+        status: resp.status,
+        error: errText.slice(0, 120) || "bridge_http_error",
+      };
     }
 
-    return (await resp.json()) as T;
+    return { ok: true, data: (await resp.json()) as T };
+  }
+
+  private async postJson<T>(path: string, body: Record<string, unknown>): Promise<T | null> {
+    const res = await this.postJsonDetailed<T>(path, body);
+    return res.ok ? res.data : null;
   }
 
   async sendMessage(msg: OutgoingMessage): Promise<boolean> {
@@ -92,5 +132,23 @@ export class HttpBridgeAdapter implements ChannelAdapter {
       { chatId }
     );
     return res?.participants ?? [];
+  }
+
+  async getPairingStatus(): Promise<BridgeCallResult<BridgePairingSnapshot>> {
+    return this.postJsonDetailed<BridgePairingSnapshot>("/api/pairing/status", {});
+  }
+
+  async startQrPairing(): Promise<BridgeCallResult<BridgePairingSnapshot>> {
+    return this.postJsonDetailed<BridgePairingSnapshot>("/api/pairing/start", {});
+  }
+
+  async requestPairingCode(
+    phone: string
+  ): Promise<BridgeCallResult<BridgePairingSnapshot>> {
+    return this.postJsonDetailed<BridgePairingSnapshot>("/api/pairing/code", { phone });
+  }
+
+  async logoutPairing(): Promise<BridgeCallResult<BridgePairingSnapshot>> {
+    return this.postJsonDetailed<BridgePairingSnapshot>("/api/pairing/logout", {});
   }
 }

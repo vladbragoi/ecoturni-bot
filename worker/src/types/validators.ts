@@ -505,5 +505,24 @@ export function validateBridgeEvent(raw: unknown): ChannelWebhookEvent {
     };
   }
 
+  if (obj.type === "bridge_disconnected") {
+    if (
+      typeof obj.channel !== "string" ||
+      !obj.channel ||
+      typeof obj.eventId !== "string" ||
+      !obj.eventId
+    ) {
+      throw new Error("Invalid bridge_disconnected event payload");
+    }
+    return {
+      type: "bridge_disconnected",
+      channel: obj.channel,
+      eventId: obj.eventId,
+      reason: asNullableTrimmedString(obj.reason) ?? undefined,
+      timestampIso:
+        typeof obj.timestampIso === "string" ? obj.timestampIso : new Date().toISOString(),
+    };
+  }
+
   throw new Error("Unsupported BridgeEvent type");
 }
