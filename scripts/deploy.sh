@@ -136,6 +136,7 @@ const keys = [
   "TELEGRAM_BOT_TOKEN",
   "TELEGRAM_WEBHOOK_SECRET",
   "ANALYTICS_DASHBOARD_TOKEN",
+  "ANALYTICS_SALT",
   "CALENDAR_SIGNING_SECRET",
   "ADMIN_TELEGRAM_USER_IDS",
   "ADMIN_TELEGRAM_USERNAMES",
@@ -153,6 +154,11 @@ fs.writeFileSync(process.argv[1], JSON.stringify(out));
 
 if [ "$(cat "$SECRETS_FILE")" != "{}" ]; then
   npx wrangler secret bulk "$SECRETS_FILE" -c "$DEPLOY_CONFIG"
+fi
+
+if [ -n "${ADMIN_TELEGRAM_USER_IDS:-}" ] && [ -z "${ADMIN_TELEGRAM_USERNAMES:-}" ]; then
+  echo "[deploy] Immutable ADMIN_TELEGRAM_USER_IDS configured; removing mutable ADMIN_TELEGRAM_USERNAMES secret if present..."
+  printf 'y\n' | npx wrangler secret delete ADMIN_TELEGRAM_USERNAMES -c "$DEPLOY_CONFIG" >/dev/null 2>&1 || true
 fi
 
 echo "[deploy] Deployment completed successfully!"
