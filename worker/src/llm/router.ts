@@ -20,6 +20,7 @@ import {
   type ParsedUserIntent,
   type ParsedWasteRegulation,
 } from "../types/validators.js";
+import { sanitizeErrorCode } from "../services/analytics.js";
 
 export type { ParsedCensusReply, ParsedUserIntent, ParsedWasteRegulation };
 export const MunicipalScheduleSchema = { parse: validateMunicipalSchedule };
@@ -302,6 +303,15 @@ export function parseProviderOrder(raw?: string): LLMProviderName[] {
   return parsed.length > 0 ? parsed : [...DEFAULT_PROVIDER_ORDER];
 }
 
+export interface LLMTelemetryEvent {
+  operation: string;
+  provider: LLMProviderName;
+  model: string;
+  status: "ok" | "timeout" | "error";
+  latencyMs: number;
+  errorCode: string | null;
+}
+
 export interface LLMRouterConfig {
   geminiApiKey?: string;
   geminiModel?: string;
@@ -312,6 +322,7 @@ export interface LLMRouterConfig {
   openRouterApiKey?: string;
   openRouterModel?: string;
   providerOrder?: LLMProviderName[];
+  onTelemetry?: (event: LLMTelemetryEvent) => void | Promise<void>;
 }
 
 interface GeminiInteractionResponse {
@@ -395,6 +406,7 @@ export class FreeLLMRouter implements LLMClient {
   private readonly openRouterApiKey: string;
   private readonly openRouterModel: string;
   private readonly providerOrder: LLMProviderName[];
+  private readonly onTelemetry?: (event: LLMTelemetryEvent) => void | Promise<void>;
 
   constructor(cfg: LLMRouterConfig) {
     this.geminiApiKey = (cfg.geminiApiKey ?? "").trim();
@@ -416,6 +428,7 @@ export class FreeLLMRouter implements LLMClient {
       cfg.providerOrder && cfg.providerOrder.length > 0
         ? cfg.providerOrder
         : [...DEFAULT_PROVIDER_ORDER];
+    this.onTelemetry = cfg.onTelemetry;
   }
 
   get isConfigured(): boolean {
@@ -822,7 +835,17 @@ export class FreeLLMRouter implements LLMClient {
     }
   }
 
+  private async emitTelemetry(event: LLMTelemetryEvent): Promise<void> {
+    if (!this.onTelemetry) return;
+    try {
+      await this.onTelemetry(event);
+    } catch {
+      // Telemetry failures must never break LLM calls
+    }
+  }
+
   private async generate(params: {
+    operation?: string;
     systemInstruction: string;
     prompt: string;
     media?: MediaAttachment;
@@ -835,6 +858,7 @@ export class FreeLLMRouter implements LLMClient {
       );
     }
 
+    const operation = params.operation ?? "llm_generate";
     const isDocument = params.media?.kind === "document";
     let effectivePrompt = params.prompt;
     let effectiveMedia = params.media;
@@ -847,11 +871,16 @@ export class FreeLLMRouter implements LLMClient {
       }
     }
 
-    const runnable: Array<{ name: LLMProviderName; run: () => Promise<string> }> = [];
+    const runnable: Array<{
+      name: LLMProviderName;
+      model: string;
+      run: () => Promise<string>;
+    }> = [];
     for (const provider of this.providerOrder) {
       if (provider === "openrouter" && this.openRouterApiKey) {
         runnable.push({
           name: "openrouter",
+          model: this.openRouterModel,
           run: () =>
             this.callOpenRouter({
               systemInstruction: params.systemInstruction,
@@ -868,6 +897,7 @@ export class FreeLLMRouter implements LLMClient {
       ) {
         runnable.push({
           name: "workers_ai",
+          model: effectiveMedia ? this.workersAiModel : this.workersAiTextModel,
           run: () =>
             this.callWorkersAi({
               systemInstruction: params.systemInstruction,
@@ -880,6 +910,7 @@ export class FreeLLMRouter implements LLMClient {
       } else if (provider === "gemini" && this.geminiApiKey) {
         runnable.push({
           name: "gemini",
+          model: this.geminiModel,
           run: () =>
             this.callGemini({
               systemInstruction: params.systemInstruction,
@@ -894,13 +925,32 @@ export class FreeLLMRouter implements LLMClient {
     for (let i = 0; i < runnable.length; i++) {
       const step = runnable[i]!;
       const fallbackAvailable = i < runnable.length - 1;
+      const startedAt = Date.now();
       try {
-        return await step.run();
+        const result = await step.run();
+        await this.emitTelemetry({
+          operation,
+          provider: step.name,
+          model: step.model,
+          status: "ok",
+          latencyMs: Math.max(0, Date.now() - startedAt),
+          errorCode: null,
+        });
+        return result;
       } catch (err) {
+        const errorCode = sanitizeErrorCode(err);
+        await this.emitTelemetry({
+          operation,
+          provider: step.name,
+          model: step.model,
+          status: errorCode === "timeout" ? "timeout" : "error",
+          latencyMs: Math.max(0, Date.now() - startedAt),
+          errorCode,
+        });
         console.error(
           JSON.stringify({
             message: `${step.name}_call_failed`,
-            error: err instanceof Error ? err.message : String(err),
+            error_code: errorCode,
             fallbackAvailable,
           })
         );
@@ -936,6 +986,7 @@ export class FreeLLMRouter implements LLMClient {
     ].join("\n");
 
     const raw = await this.generate({
+      operation: "parse_census_reply",
       systemInstruction,
       prompt,
       media: params.media,
@@ -965,6 +1016,7 @@ export class FreeLLMRouter implements LLMClient {
     ].join("\n");
 
     const raw = await this.generate({
+      operation: "extract_municipal_schedule",
       systemInstruction,
       prompt,
       media: params.media,
@@ -1004,6 +1056,7 @@ export class FreeLLMRouter implements LLMClient {
     ].join("\n");
 
     const raw = await this.generate({
+      operation: "extract_existing_calendar",
       systemInstruction,
       prompt,
       media: params.media,
@@ -1030,6 +1083,7 @@ export class FreeLLMRouter implements LLMClient {
     ].join("\n");
 
     const raw = await this.generate({
+      operation: "extract_waste_regulation",
       systemInstruction,
       prompt,
       media: params.media,
@@ -1057,6 +1111,7 @@ export class FreeLLMRouter implements LLMClient {
     ].join("\n\n");
 
     return this.generate({
+      operation: "summarize_waste_regulation",
       systemInstruction,
       prompt,
       maxTokens: 900,
@@ -1104,6 +1159,7 @@ export class FreeLLMRouter implements LLMClient {
     ].join("\n\n");
 
     return this.generate({
+      operation: "classify_waste_item",
       systemInstruction,
       prompt,
       media: params.media,
@@ -1135,7 +1191,7 @@ export class FreeLLMRouter implements LLMClient {
       "Per conversationalReply su Telegram usa formattazione ariosa da smartphone: breve intestazione con emoji e *grassetto*, riga vuota ed elenco puntato con '• ' quando elenchi piu elementi (es. nuclei condominiali, regole, orari), evitando muri di testo; usa solo *grassetto* singolo (mai ** o #)." +
       (isPrivateChat
         ? " MODALITA CHAT PRIVATA (PRIVACY OBBLIGATORIA): sei in una conversazione privata 1-a-1 con l'utente, NON in un gruppo condominiale. NON devi MAI fornire, confermare o modificare informazioni su condomini, gruppi configurati, quanti condomini/gruppi gestisci, nomi di gruppi/nuclei/condomini, comuni configurati, turni, calendario o configurazioni di gruppo. Se l'utente chiede informazioni su condomini, gruppi configurati, nuclei, turni, calendario, comune o configurazione (es. 'quanti condomini hai configurati?', 'quali gruppi gestisci?', 'chi e di turno?', 'che comune e impostato?'), classifica l'intento come uno degli intenti di gruppo dedicati (es. census_status, upcoming_shifts, today_shift, show_calendar_link, update_municipality) cosi verra bloccato in modo deterministico, oppure se usi chat rispondi chiaramente che per privacy in chat privata non puoi fornire informazioni su condomini o gruppi configurati e invitalo a scrivere nel gruppo condominiale. In chat privata puoi rispondere solo a domande generiche su come funziona EcoTurni, saluti, oppure domande sulla raccolta differenziata (waste_question, regulation_summary, regulation_full)."
-        : "");
+        : " ISOLAMENTO MULTI-GRUPPO (PRIVACY OBBLIGATORIA): hai accesso ESCLUSIVAMENTE ai dati di questo singolo gruppo/condominio/scala. NON puoi mai consultare, citare o confermare l'esistenza, il numero o i dati di altri gruppi, condomini, scale o comuni configurati nel bot. Se qualcuno chiede informazioni su altri condomini/gruppi/scale, rispondi chiaramente che per privacy ogni gruppo e isolato e puoi fornire informazioni solo su questo gruppo.");
 
     const contextLines = params.context
       ? isPrivateChat
@@ -1217,6 +1273,7 @@ export class FreeLLMRouter implements LLMClient {
       .join("\n");
 
     const raw = await this.generate({
+      operation: "parse_user_intent",
       systemInstruction,
       prompt,
       media: params.media,

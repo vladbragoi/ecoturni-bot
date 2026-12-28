@@ -35,13 +35,16 @@ import type {
 import { validateExistingCalendar } from "../types/validators.js";
 import { CensusService } from "./census.js";
 import { OnboardingService } from "./onboarding.js";
-import { SwapService } from "./swaps.js";
+import { SwapService, formatInGroupMention } from "./swaps.js";
+import { AnalyticsService, sanitizeErrorCode } from "./analytics.js";
+import { buildSignedCalendarUrls } from "../web/calendarAuth.js";
 
 export interface OrchestratorConfig {
   defaultTimezone: string;
   defaultReminderTime: string;
   publicBaseUrl: string;
   censusDmsPerTick: number;
+  calendarSigningSecret?: string;
 }
 
 const WASTE_QUESTION_RE =
@@ -385,6 +388,16 @@ function combineWithReplyContext(text: string, replyToText?: string): string {
   return trimmed || reply;
 }
 
+interface DmWasteContext {
+  municipality: string | null;
+  wasteRulesText: string | null;
+  wasteRulesSummary: string | null;
+  multiMunicipality: boolean;
+}
+
+const MULTI_MUNICIPALITY_DM_REG_REPLY =
+  "ℹ️ Fai parte di più gruppi in Comuni diversi: per consultare il regolamento specifico del tuo Comune, scrivi */regolamento* direttamente nel gruppo del condominio interessato.";
+
 export class BotOrchestrator {
   readonly census: CensusService;
   readonly onboarding: OnboardingService;
@@ -393,11 +406,75 @@ export class BotOrchestrator {
   constructor(
     private readonly repo: CondoRepository,
     private readonly llm: LLMClient,
-    private readonly cfg: OrchestratorConfig
+    private readonly cfg: OrchestratorConfig,
+    private readonly analytics?: AnalyticsService
   ) {
     this.census = new CensusService(repo, llm);
     this.onboarding = new OnboardingService(repo, llm);
     this.swaps = new SwapService(repo);
+  }
+
+  private async getCalendarUrls(
+    group: Pick<CondoGroup, "id" | "publicToken">,
+    now: Date = new Date()
+  ): Promise<{ webUrl: string; icsUrl: string; expiresAtIso: string | null }> {
+    return buildSignedCalendarUrls({
+      baseUrl: this.cfg.publicBaseUrl,
+      group,
+      signingSecret: this.cfg.calendarSigningSecret,
+      nowMs: now.getTime(),
+    });
+  }
+
+  private resolveDmWasteContext(
+    memberships: Array<{ member: GroupMember; group: CondoGroup }>
+  ): DmWasteContext {
+    const distinctMunicipalities = new Set<string>();
+    let firstWithRules: CondoGroup | null = null;
+    let firstWithMunicipality: CondoGroup | null = null;
+
+    for (const { group } of memberships) {
+      const m = group.municipality?.trim();
+      if (m) {
+        distinctMunicipalities.add(m.toLowerCase());
+        if (!firstWithMunicipality) firstWithMunicipality = group;
+      }
+      if (group.wasteRulesText && !firstWithRules) {
+        firstWithRules = group;
+      }
+    }
+
+    if (distinctMunicipalities.size > 1) {
+      return {
+        municipality: null,
+        wasteRulesText: null,
+        wasteRulesSummary: null,
+        multiMunicipality: true,
+      };
+    }
+
+    const source = firstWithRules ?? firstWithMunicipality ?? memberships[0]?.group ?? null;
+    return {
+      municipality: source?.municipality ?? null,
+      wasteRulesText: source?.wasteRulesText ?? null,
+      wasteRulesSummary: source?.wasteRulesSummary ?? null,
+      multiMunicipality: false,
+    };
+  }
+
+  private async recordAnalytics(params: {
+    eventType: string;
+    channel: string;
+    chatScope: string;
+    rawUserId?: string | null;
+    rawGroupId?: string | null;
+    action?: string | null;
+    status?: "ok" | "error" | "blocked" | "not_found" | "timeout";
+    latencyMs?: number | null;
+    errorCode?: string | null;
+  }): Promise<void> {
+    if (!this.analytics) return;
+    await this.analytics.record(params);
   }
 
   async handleEvent(
@@ -425,6 +502,14 @@ export class BotOrchestrator {
       if (!created) {
         return;
       }
+      await this.recordAnalytics({
+        eventType: "group_joined",
+        channel: event.channel,
+        chatScope: "group",
+        rawGroupId: group.id,
+        action: "start_census",
+        status: "ok",
+      });
       await this.census.startGroupCensus({
         group,
         adapter,
@@ -442,17 +527,28 @@ export class BotOrchestrator {
   }
 
   /**
-   * Private 1-on-1 DM handler (slash commands, census replies, natural language queries).
+   * Private 1-on-1 DM handler (strictly blocks condominium/group data disclosure or mutations).
    */
   private async handleDirectMessage(
     event: IncomingMessageEvent,
     adapter: ChannelAdapter,
     now: Date
   ): Promise<void> {
+    const startedAt = Date.now();
     const memberships = await this.repo.findMembersByExternalUserAcrossGroups(
-      event.senderId
+      event.senderId,
+      event.channel
     );
     if (memberships.length === 0) {
+      await this.recordAnalytics({
+        eventType: "message",
+        channel: event.channel,
+        chatScope: "dm",
+        rawUserId: event.senderId,
+        action: "dm_welcome",
+        status: "ok",
+        latencyMs: Date.now() - startedAt,
+      });
       await adapter.sendDirectMessage(
         event.senderId,
         "👋 Ciao! Per iniziare, aggiungimi al gruppo del tuo condominio e scrivi */inizia* (oppure citami nel gruppo)."
@@ -469,15 +565,28 @@ export class BotOrchestrator {
     const target = censusTarget ?? memberships[0]!;
     const { group } = target;
     const trimmedDm = event.text.trim();
+    const dmWasteCtx = this.resolveDmWasteContext(memberships);
 
     if (trimmedDm.startsWith("/")) {
+      const cmdToken = trimmedDm.split(/\s+/)[0]?.toLowerCase().split("@")[0] ?? "slash";
       const slashReply = await this.tryExecuteSlashCommand(
         group,
         event,
         adapter,
         now,
-        true
+        true,
+        dmWasteCtx
       );
+      const isBlocked = slashReply === PRIVATE_CHAT_GROUP_INFO_BLOCKED_REPLY;
+      await this.recordAnalytics({
+        eventType: isBlocked ? "privacy_blocked" : "command",
+        channel: event.channel,
+        chatScope: "dm",
+        rawUserId: event.senderId,
+        action: cmdToken.replace(/^\//, "cmd_"),
+        status: isBlocked ? "blocked" : "ok",
+        latencyMs: Date.now() - startedAt,
+      });
       if (slashReply) {
         await adapter.sendDirectMessage(event.senderId, slashReply);
       }
@@ -491,6 +600,16 @@ export class BotOrchestrator {
         text: event.text,
         mentionedUserIds: event.mentionedUserIds,
         media: event.media,
+      });
+      await this.recordAnalytics({
+        eventType: "census_reply",
+        channel: event.channel,
+        chatScope: "dm",
+        rawUserId: event.senderId,
+        rawGroupId: censusTarget.group.id,
+        action: censusCompleted ? "census_completed" : "census_updated",
+        status: "ok",
+        latencyMs: Date.now() - startedAt,
       });
       await adapter.sendDirectMessage(event.senderId, replyText);
 
@@ -507,7 +626,32 @@ export class BotOrchestrator {
       return;
     }
 
-    const reply = await this.dispatchNaturalLanguage(group, event, adapter, now, true);
+    let reply: string | null = null;
+    try {
+      reply = await this.dispatchNaturalLanguage(group, event, adapter, now, true, dmWasteCtx);
+    } catch (err) {
+      await this.recordAnalytics({
+        eventType: "natural_language",
+        channel: event.channel,
+        chatScope: "dm",
+        rawUserId: event.senderId,
+        action: "dm_nl",
+        status: "error",
+        latencyMs: Date.now() - startedAt,
+        errorCode: sanitizeErrorCode(err),
+      });
+      throw err;
+    }
+    const isBlocked = reply === PRIVATE_CHAT_GROUP_INFO_BLOCKED_REPLY;
+    await this.recordAnalytics({
+      eventType: isBlocked ? "privacy_blocked" : "natural_language",
+      channel: event.channel,
+      chatScope: "dm",
+      rawUserId: event.senderId,
+      action: isBlocked ? "dm_group_info_blocked" : "dm_nl",
+      status: isBlocked ? "blocked" : "ok",
+      latencyMs: Date.now() - startedAt,
+    });
     if (reply) {
       await adapter.sendDirectMessage(event.senderId, reply);
     }
@@ -548,6 +692,7 @@ export class BotOrchestrator {
       }
     }
 
+    const startedAt = Date.now();
     const { group } = await this.repo.findOrCreateGroup({
       channel: event.channel,
       externalChatId: event.chatId,
@@ -576,9 +721,40 @@ export class BotOrchestrator {
       ? await this.repo.findPendingSwapForTarget(group.id, memberBefore.householdId)
       : null;
 
-    const rawReply = isCommand
-      ? await this.tryExecuteSlashCommand(group, event, adapter, now, false)
-      : await this.dispatchNaturalLanguage(group, event, adapter, now, false);
+    const actionLabel = isCommand
+      ? (trimmed.split(/\s+/)[0]?.toLowerCase().split("@")[0] ?? "slash").replace(/^\//, "cmd_")
+      : "group_nl";
+
+    let rawReply: string | null = null;
+    try {
+      rawReply = isCommand
+        ? await this.tryExecuteSlashCommand(group, event, adapter, now, false)
+        : await this.dispatchNaturalLanguage(group, event, adapter, now, false);
+    } catch (err) {
+      await this.recordAnalytics({
+        eventType: isCommand ? "command" : "natural_language",
+        channel: event.channel,
+        chatScope: "group",
+        rawUserId: event.senderId,
+        rawGroupId: group.id,
+        action: actionLabel,
+        status: "error",
+        latencyMs: Date.now() - startedAt,
+        errorCode: sanitizeErrorCode(err),
+      });
+      throw err;
+    }
+
+    await this.recordAnalytics({
+      eventType: isCommand ? "command" : "natural_language",
+      channel: event.channel,
+      chatScope: "group",
+      rawUserId: event.senderId,
+      rawGroupId: group.id,
+      action: actionLabel,
+      status: "ok",
+      latencyMs: Date.now() - startedAt,
+    });
 
     const reply = await this.appendPendingConfirmationReminderIfNeeded({
       groupId: group.id,
@@ -699,7 +875,8 @@ export class BotOrchestrator {
     event: IncomingMessageEvent,
     adapter: ChannelAdapter,
     now: Date,
-    isDm: boolean
+    isDm: boolean,
+    dmWasteCtx?: DmWasteContext
   ): Promise<string | null> {
     const trimmed = event.text.trim();
     const firstWs = trimmed.search(/\s/);
@@ -718,8 +895,8 @@ export class BotOrchestrator {
         const queryText = combineWithReplyContext(restText, event.replyToText);
         return this.llm.classifyWasteItem({
           queryText,
-          municipality: group.municipality,
-          wasteRulesText: group.wasteRulesText,
+          municipality: dmWasteCtx ? dmWasteCtx.municipality : group.municipality,
+          wasteRulesText: dmWasteCtx ? dmWasteCtx.wasteRulesText : group.wasteRulesText,
           media: event.media,
           isPrivateChat: true,
         });
@@ -732,20 +909,30 @@ export class BotOrchestrator {
           .replace(/@[a-z0-9_]+/gi, "")
           .replace(/\s+/g, " ")
           .trim();
-        if (
+        const isSummaryReq =
           !modeToken ||
           (restText.length < 80 &&
-            /^(?:sintesi|breve|riassunto|schema|sintetic[oa])(?:\s+.*)?$/i.test(modeToken))
-        ) {
-          return this.handleSummarizeWasteRegulation(group, { includeGroupLinks: false });
-        }
-        if (
+            /^(?:sintesi|breve|riassunto|schema|sintetic[oa])(?:\s+.*)?$/i.test(modeToken));
+        const isFullReq =
           restText.length < 80 &&
           /^(?:tutto|complet[oa]|integrale|estes[oa]|full|leggi|mostra)(?:\s+.*)?$/i.test(
             modeToken
-          )
-        ) {
-          return this.formatFullWasteRegulation(group, { includeGroupLinks: false });
+          );
+        if (isSummaryReq || isFullReq) {
+          if (dmWasteCtx?.multiMunicipality) {
+            return MULTI_MUNICIPALITY_DM_REG_REPLY;
+          }
+          const regGroup = dmWasteCtx
+            ? {
+                ...group,
+                municipality: dmWasteCtx.municipality,
+                wasteRulesText: dmWasteCtx.wasteRulesText,
+                wasteRulesSummary: dmWasteCtx.wasteRulesSummary,
+              }
+            : group;
+          return isSummaryReq
+            ? this.handleSummarizeWasteRegulation(regGroup, { includeGroupLinks: false })
+            : this.formatFullWasteRegulation(regGroup, { includeGroupLinks: false });
         }
         return PRIVATE_CHAT_GROUP_INFO_BLOCKED_REPLY;
       }
@@ -879,7 +1066,27 @@ export class BotOrchestrator {
     }
 
     if (cmd === "/calendario") {
-      return this.formatCalendarLinks(group);
+      if (/^(?:rigenera|revoca|rinnova|reset)\b/i.test(restText)) {
+        const newToken = await this.repo.rotateGroupPublicToken(group.id);
+        const updatedGroup = { ...group, publicToken: newToken };
+        const { webUrl, icsUrl } = await this.getCalendarUrls(updatedGroup, now);
+        await this.recordAnalytics({
+          eventType: "calendar_access",
+          channel: event.channel,
+          chatScope: "group",
+          rawUserId: event.senderId,
+          rawGroupId: group.id,
+          action: "token_rotated",
+          status: "ok",
+        });
+        return (
+          `🔐 *Link calendario rigenerato per ${group.name}*\n\n` +
+          `I link precedenti sono stati *revocati immediatamente*.\n\n` +
+          `🌐 *Nuova Vista Web & Stampa PDF (valida 7 giorni):*\n${webUrl}\n\n` +
+          `📲 *Nuovo Abbonamento Google / Apple Calendar (.ics):*\n${icsUrl}`
+        );
+      }
+      return this.formatCalendarLinks(group, now);
     }
 
     if (cmd === "/dove") {
@@ -949,7 +1156,8 @@ export class BotOrchestrator {
     event: IncomingMessageEvent,
     adapter: ChannelAdapter,
     now: Date,
-    isDm: boolean
+    isDm: boolean,
+    dmWasteCtx?: DmWasteContext
   ): Promise<string | null> {
     const trimmed = event.text.trim();
     const combinedText = combineWithReplyContext(trimmed, event.replyToText);
@@ -1005,8 +1213,8 @@ export class BotOrchestrator {
         }
         return this.llm.classifyWasteItem({
           queryText: combinedText,
-          municipality: group.municipality,
-          wasteRulesText: group.wasteRulesText,
+          municipality: dmWasteCtx ? dmWasteCtx.municipality : group.municipality,
+          wasteRulesText: dmWasteCtx ? dmWasteCtx.wasteRulesText : group.wasteRulesText,
           media: event.media,
           isPrivateChat: true,
         });
@@ -1118,7 +1326,7 @@ export class BotOrchestrator {
         senderHouseholdLabel: null,
         activeHouseholds: [],
         upcomingShiftsSummary: [],
-        hasWasteRules: Boolean(group.wasteRulesText),
+        hasWasteRules: Boolean(dmWasteCtx ? dmWasteCtx.wasteRulesText : group.wasteRulesText),
         pendingActionSummary: null,
         calendarCoverageSummary: null,
         collectionRulesSummary: [],
@@ -1141,16 +1349,29 @@ export class BotOrchestrator {
           );
           return this.llm.classifyWasteItem({
             queryText,
-            municipality: group.municipality,
-            wasteRulesText: group.wasteRulesText,
+            municipality: dmWasteCtx ? dmWasteCtx.municipality : group.municipality,
+            wasteRulesText: dmWasteCtx ? dmWasteCtx.wasteRulesText : group.wasteRulesText,
             media: event.media,
             isPrivateChat: true,
           });
         }
         case "regulation_summary":
-          return this.handleSummarizeWasteRegulation(group, { includeGroupLinks: false });
-        case "regulation_full":
-          return this.formatFullWasteRegulation(group, { includeGroupLinks: false });
+        case "regulation_full": {
+          if (dmWasteCtx?.multiMunicipality) {
+            return MULTI_MUNICIPALITY_DM_REG_REPLY;
+          }
+          const regGroup = dmWasteCtx
+            ? {
+                ...group,
+                municipality: dmWasteCtx.municipality,
+                wasteRulesText: dmWasteCtx.wasteRulesText,
+                wasteRulesSummary: dmWasteCtx.wasteRulesSummary,
+              }
+            : group;
+          return dmIntent.intent === "regulation_summary"
+            ? this.handleSummarizeWasteRegulation(regGroup, { includeGroupLinks: false })
+            : this.formatFullWasteRegulation(regGroup, { includeGroupLinks: false });
+        }
         case "help":
           return this.formatPrivateChatHelpText();
         case "chat":
@@ -1240,7 +1461,7 @@ export class BotOrchestrator {
       case "upcoming_shifts":
         return this.formatUpcomingShifts(group, now, intent.binFilter);
       case "show_calendar_link":
-        return this.formatCalendarLinks(group);
+        return this.formatCalendarLinks(group, now);
       case "mark_done":
         return this.handleMarkDone(group, event.senderId, now);
       case "request_swap":
@@ -1541,12 +1762,16 @@ export class BotOrchestrator {
     );
   }
 
-  private formatCalendarLinks(group: CondoGroup): string {
-    const base = this.cfg.publicBaseUrl.replace(/\/+$/, "");
+  private async formatCalendarLinks(
+    group: CondoGroup,
+    now: Date = new Date()
+  ): Promise<string> {
+    const { webUrl, icsUrl } = await this.getCalendarUrls(group, now);
     return (
       `📅 *Calendario Completo — ${group.name}*\n\n` +
-      `🌐 Vista Web & Stampa PDF:\n${base}/c/${group.publicToken}\n\n` +
-      `📲 Abbonamento Google / Apple Calendar (.ics):\n${base}/c/${group.publicToken}.ics`
+      `🌐 Vista Web & Stampa PDF (link firmato, valido 7 giorni):\n${webUrl}\n\n` +
+      `📲 Abbonamento Google / Apple Calendar (.ics):\n${icsUrl}\n\n` +
+      `_Per revocare i link precedenti e generarne di nuovi usa \`/calendario rigenera\` nel gruppo._`
     );
   }
 
@@ -1752,7 +1977,7 @@ export class BotOrchestrator {
       if (member.householdId) {
         const [households, contacts] = await Promise.all([
           this.repo.listHouseholds(group.id),
-          this.repo.getHouseholdContacts(member.householdId),
+          this.repo.getHouseholdContacts(member.householdId, group.id),
         ]);
         const label =
           households.find((h) => h.id === member.householdId)?.label ?? "il tuo nucleo";
@@ -1889,10 +2114,10 @@ export class BotOrchestrator {
               calendarNote =
                 `\n\n⚠️ Al momento non ci sono più nuclei attivi in rotazione: i turni futuri sono stati rimossi finché qualcuno non parteciperà di nuovo (es. scrivendo *"partecipo"*).`;
             } else if (regen.shiftsGenerated > 0) {
-              const base = this.cfg.publicBaseUrl.replace(/\/+$/, "");
+              const { webUrl } = await this.getCalendarUrls(group, now);
               calendarNote =
                 `\n\n📅 Calendario ricalcolato dal *${formatItalianDate(regen.fromDateIso)}* su *${regen.activeHouseholdsCount}* nuclei attivi (*${regen.shiftsGenerated}* turni futuri).\n` +
-                `🌐 ${base}/c/${group.publicToken}`;
+                `🌐 ${webUrl}`;
             }
           }
         }
@@ -1921,7 +2146,7 @@ export class BotOrchestrator {
           linkNote = `\n🔗 Account *${pendingAction.linkMember.displayName}* collegato al nucleo *${pendingAction.linkMember.householdLabel}* (nessun turno duplicato).`;
         }
 
-        const base = this.cfg.publicBaseUrl.replace(/\/+$/, "");
+        const { webUrl } = await this.getCalendarUrls(group, now);
         let reply: string;
         if (pendingAction.mode === "swap" && pendingAction.requesterWeekStart) {
           await this.repo.applyDirectSwap({
@@ -1936,7 +2161,7 @@ export class BotOrchestrator {
             `✅ *Scambio turno confermato!*\n` +
             `• *${pendingAction.requesterHouseholdLabel}* (sett. *${formatItalianDate(pendingAction.requesterWeekStart)}*) ⇄ *${pendingAction.targetHouseholdLabel}* (sett. *${formatItalianDate(pendingAction.targetWeekStart)}*)\n` +
             `📅 ${pendingAction.shiftSummary}${linkNote}\n\n` +
-            `🌐 ${base}/c/${group.publicToken}`;
+            `🌐 ${webUrl}`;
         } else {
           const updated = await this.repo.reassignWeekShifts({
             groupId: group.id,
@@ -1949,7 +2174,7 @@ export class BotOrchestrator {
             `✅ *Turno aggiornato!*\n` +
             `• *${pendingAction.targetHouseholdLabel}* → *${pendingAction.requesterHouseholdLabel}* (${updated} turni aggiornati)\n` +
             `📅 ${pendingAction.shiftSummary}${linkNote}\n\n` +
-            `🌐 ${base}/c/${group.publicToken}`;
+            `🌐 ${webUrl}`;
         }
 
         if (isDm) {
@@ -1966,7 +2191,7 @@ export class BotOrchestrator {
         let headerReply: string;
         if (pendingAction.action === "add") {
           if (pendingAction.householdId) {
-            await this.repo.setHouseholdParticipates(pendingAction.householdId, true);
+            await this.repo.setHouseholdParticipates(pendingAction.householdId, true, group.id);
             headerReply =
               `✅ Nucleo *${pendingAction.label}* riattivato nella rotazione!\n` +
               `_(Se è esterno al gruppo non riceverà tag nei promemoria, ma comparirà in calendario web/PDF e .ics.)_`;
@@ -1985,7 +2210,8 @@ export class BotOrchestrator {
             return "⚠️ Nucleo non trovato.";
           }
           const linkedContacts = await this.repo.getHouseholdContacts(
-            pendingAction.householdId
+            pendingAction.householdId,
+            group.id
           );
           for (const contact of linkedContacts) {
             await this.repo.assignMemberToHousehold({
@@ -1996,7 +2222,7 @@ export class BotOrchestrator {
               censusStatus: "exempt",
             });
           }
-          await this.repo.setHouseholdParticipates(pendingAction.householdId, false);
+          await this.repo.setHouseholdParticipates(pendingAction.householdId, false, group.id);
           headerReply = `✅ Nucleo *${pendingAction.label}* rimosso dalla rotazione (lo storico turni resta invariato).`;
         }
 
@@ -2007,10 +2233,10 @@ export class BotOrchestrator {
             calendarNote =
               `\n\n⚠️ Al momento non ci sono più nuclei attivi in rotazione: i turni futuri sono stati rimossi finché qualcuno non parteciperà di nuovo.`;
           } else if (regen.shiftsGenerated > 0) {
-            const base = this.cfg.publicBaseUrl.replace(/\/+$/, "");
+            const { webUrl } = await this.getCalendarUrls(group, now);
             calendarNote =
               `\n\n📅 Calendario ricalcolato dal *${formatItalianDate(regen.fromDateIso)}* su *${regen.activeHouseholdsCount}* nuclei attivi (*${regen.shiftsGenerated}* turni futuri).\n` +
-              `🌐 ${base}/c/${group.publicToken}`;
+              `🌐 ${webUrl}`;
           }
         }
 
@@ -2043,10 +2269,10 @@ export class BotOrchestrator {
           const existing = existingByNorm.get(norm);
           if (existing) {
             if (!existing.participates) {
-              await this.repo.setHouseholdParticipates(existing.id, true);
+              await this.repo.setHouseholdParticipates(existing.id, true, group.id);
             }
             if (existing.rotationOrder !== idx) {
-              await this.repo.updateHouseholdRotationOrder(existing.id, idx);
+              await this.repo.updateHouseholdRotationOrder(existing.id, idx, group.id);
             }
             const updated: Household = {
               ...existing,
@@ -2070,7 +2296,7 @@ export class BotOrchestrator {
         // Deactivate (never delete) previously active households absent from the imported calendar
         for (const h of existingHouseholds) {
           if (h.participates && !resolvedByNorm.has(normalizeHouseholdName(h.label))) {
-            await this.repo.setHouseholdParticipates(h.id, false);
+            await this.repo.setHouseholdParticipates(h.id, false, group.id);
           }
         }
 
@@ -2166,9 +2392,7 @@ export class BotOrchestrator {
             : {}),
         });
 
-        const base = this.cfg.publicBaseUrl.replace(/\/+$/, "");
-        const webUrl = `${base}/c/${group.publicToken}`;
-        const icsUrl = `${base}/c/${group.publicToken}.ics`;
+        const { webUrl, icsUrl } = await this.getCalendarUrls(group, now);
         const rangeInfo =
           finalShifts.length > 0
             ? `dal *${formatItalianDate(finalShifts[0]!.shiftDate)}* al *${formatItalianDate(finalShifts[finalShifts.length - 1]!.shiftDate)}*`
@@ -2194,6 +2418,7 @@ export class BotOrchestrator {
       const confirmReply = await this.onboarding.confirmAndGenerateCalendar({
         group,
         publicBaseUrl: this.cfg.publicBaseUrl,
+        calendarSigningSecret: this.cfg.calendarSigningSecret,
         now,
       });
       if (isDm) {
@@ -2564,7 +2789,7 @@ export class BotOrchestrator {
     }
 
     const target = matches[0]!;
-    const contacts = await this.repo.getHouseholdContacts(target.id);
+    const contacts = await this.repo.getHouseholdContacts(target.id, group.id);
     const activeContacts = contacts.filter(
       (m) => m.participates !== false && m.censusStatus !== "exempt"
     );
@@ -2639,8 +2864,7 @@ export class BotOrchestrator {
       console.error(
         JSON.stringify({
           message: "import_existing_calendar_failed",
-          groupId: group.id,
-          error: msg,
+          error_code: sanitizeErrorCode(err),
         })
       );
       const isTimeout =
@@ -2838,10 +3062,10 @@ export class BotOrchestrator {
     );
   }
 
-  private formatFullWasteRegulation(
+  private async formatFullWasteRegulation(
     group: CondoGroup,
     options?: { includeGroupLinks?: boolean }
-  ): string {
+  ): Promise<string> {
     const includeGroupLinks = options?.includeGroupLinks ?? true;
     if (!group.wasteRulesText) {
       return includeGroupLinks
@@ -2856,8 +3080,7 @@ export class BotOrchestrator {
         `📋 Per la scheda sintetica scrivi */regolamento*.`
       );
     }
-    const base = this.cfg.publicBaseUrl.replace(/\/+$/, "");
-    const webUrl = `${base}/c/${group.publicToken}`;
+    const { webUrl } = await this.getCalendarUrls(group);
     return (
       `📘 *Regolamento rifiuti completo (${group.municipality ?? "Non specificato"})*\n\n` +
       `${group.wasteRulesText}\n\n` +
@@ -2897,7 +3120,7 @@ export class BotOrchestrator {
         console.warn(
           JSON.stringify({
             message: "regulation_summary_llm_failed",
-            error: err instanceof Error ? err.message : String(err),
+            error_code: sanitizeErrorCode(err),
           })
         );
       }
@@ -2926,8 +3149,7 @@ export class BotOrchestrator {
       );
     }
 
-    const base = this.cfg.publicBaseUrl.replace(/\/+$/, "");
-    const webUrl = `${base}/c/${group.publicToken}`;
+    const { webUrl } = await this.getCalendarUrls(group);
     return (
       `📋 *Regolamento rifiuti — Sintesi (${group.municipality ?? "Non specificato"})*\n\n` +
       `${summary}\n\n` +
@@ -3080,6 +3302,7 @@ export class BotOrchestrator {
     adapterResolver: (channel: string) => ChannelAdapter | null,
     now: Date = new Date()
   ): Promise<{ remindersSent: number; censusDmsSent: number; extendedGroups: number }> {
+    const startedAt = Date.now();
     const groups = await this.repo.listAllGroups();
     let remindersSent = 0;
     let censusDmsSent = 0;
@@ -3102,7 +3325,7 @@ export class BotOrchestrator {
 
       const { isoDate: todayIso, hhmm } = getLocalDateTime(now, group.timezone);
 
-      // 2. Daily reminder dispatch with persistent deduplication
+      // 2. Daily reminder dispatch with persistent deduplication and strictly in-group member mentions
       if (hhmm >= group.reminderTime && group.lastReminderDate !== todayIso) {
         const shiftsToday = (await this.repo.getShiftsOnDate(group.id, todayIso)).filter(
           (s) => s.status === "scheduled"
@@ -3113,14 +3336,25 @@ export class BotOrchestrator {
           const lines = [`🔔 *Promemoria Esposizione — ${formatItalianDate(todayIso)}*`];
 
           for (const s of shiftsToday) {
-            const contacts = await this.repo.getHouseholdContacts(s.householdId);
-            const notifyTargets = contacts.filter((c) => c.isPrimaryContact);
-            for (const c of notifyTargets.length > 0 ? notifyTargets : contacts.slice(0, 1)) {
+            const contacts = await this.repo.getHouseholdContacts(s.householdId, group.id);
+            const activeContacts = contacts.filter(
+              (c) => c.participates !== false && c.censusStatus !== "exempt"
+            );
+            const notifyTargets = activeContacts.filter((c) => c.isPrimaryContact);
+            const chosenTargets =
+              notifyTargets.length > 0 ? notifyTargets : activeContacts.slice(0, 1);
+            for (const c of chosenTargets) {
               mentionIds.add(c.externalUserId);
             }
+            const mentionSuffix =
+              chosenTargets.length > 0
+                ? ` (${chosenTargets.map((c) => formatInGroupMention(group.channel, c)).join(", ")})`
+                : "";
             const externalTag = contacts.length === 0 ? " _(esterno al gruppo)_" : "";
             const note = s.note ? ` _(${s.note})_` : "";
-            lines.push(`• 🗑️ *${s.binName}* — 🏠 *${s.householdLabel}*${externalTag}${note}`);
+            lines.push(
+              `• 🗑️ *${s.binName}* — 🏠 *${s.householdLabel}*${mentionSuffix}${externalTag}${note}`
+            );
           }
 
           lines.push("\n_Rispondi con `/fatto` (o citami dicendo \"fatto\") quando hai esposto!_");
@@ -3180,20 +3414,30 @@ export class BotOrchestrator {
           if (newShifts.length > 0) {
             const firstNewDate = newShifts[0]!.shiftDate;
             const lastNewDate = newShifts[newShifts.length - 1]!.shiftDate;
-            const base = this.cfg.publicBaseUrl.replace(/\/+$/, "");
+            const { webUrl, icsUrl } = await this.getCalendarUrls(group, now);
             await adapter.sendMessage({
               chatId: group.externalChatId,
               text:
                 `📅 *Nuova turnazione generata automaticamente!*\n\n` +
                 `• Periodo aggiunto: dal *${formatItalianDate(firstNewDate)}* al *${formatItalianDate(lastNewDate)}*\n` +
                 `• Esposizioni programmate: *${newShifts.length}* su *${households.length}* nuclei attivi\n\n` +
-                `🌐 *Calendario Web / Stampa PDF:* ${base}/c/${group.publicToken}\n` +
-                `📲 *Abbonamento Google / Apple Calendar (.ics):* ${base}/c/${group.publicToken}.ics`,
+                `🌐 *Calendario Web / Stampa PDF:* ${webUrl}\n` +
+                `📲 *Abbonamento Google / Apple Calendar (.ics):* ${icsUrl}`,
             });
           }
         }
       }
     }
+
+    await this.analytics?.pruneOldEvents(90);
+    await this.recordAnalytics({
+      eventType: "cron_tick",
+      channel: "cron",
+      chatScope: "system",
+      action: "scheduled",
+      status: "ok",
+      latencyMs: Date.now() - startedAt,
+    });
 
     return { remindersSent, censusDmsSent, extendedGroups };
   }

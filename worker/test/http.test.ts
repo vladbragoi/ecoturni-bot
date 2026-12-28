@@ -12,12 +12,19 @@ import {
 } from "../src/adapters/telegram.js";
 import worker from "../src/index.js";
 import type { CondoGroup, Household, ShiftWithHousehold } from "../src/types/domain.js";
+import { CondoRepository } from "../src/db/repository.js";
+import { AnalyticsService } from "../src/services/analytics.js";
+import { buildSignedCalendarUrls } from "../src/web/calendarAuth.js";
 import { renderCalendarHtml } from "../src/web/calendarPage.js";
+import { vi } from "vitest";
 
 function createTestEnv(): { env: Env; waitPromises: Promise<unknown>[] } {
   const sqlite = new DatabaseSync(":memory:");
   sqlite.exec(
     readFileSync(resolve(process.cwd(), "migrations/0001_initial.sql"), "utf-8")
+  );
+  sqlite.exec(
+    readFileSync(resolve(process.cwd(), "migrations/0004_analytics_events.sql"), "utf-8")
   );
 
   const makeStmt = (sql: string, bound: unknown[] = []): D1PreparedStatement =>
@@ -73,7 +80,7 @@ function makeCtx(waitPromises: Promise<unknown>[]): ExecutionContext {
 }
 
 describe("Cloudflare Worker HTTP Routes", () => {
-  it("serves GET /health with structured JSON telemetry", async () => {
+  it("serves GET /health with structured JSON telemetry and without exposing group count", async () => {
     const { env, waitPromises } = createTestEnv();
     const res = await worker.fetch(
       new Request("https://ecoturni.example.com/health"),
@@ -81,10 +88,10 @@ describe("Cloudflare Worker HTTP Routes", () => {
       makeCtx(waitPromises)
     );
     expect(res.status).toBe(200);
-    const body = (await res.json()) as { status: string; service: string; groups: number };
+    const body = (await res.json()) as Record<string, unknown>;
     expect(body.status).toBe("ok");
     expect(body.service).toBe("ecoturni-bot");
-    expect(body.groups).toBe(0);
+    expect(body).not.toHaveProperty("groups");
   });
 
   it("rejects unsigned or tampered bridge webhooks with 401 and accepts valid HMAC-SHA256 webhooks", async () => {
@@ -649,6 +656,222 @@ describe("Public Web Calendar Rendering", () => {
     expect(fallbackHtml).toContain("&lt;svg/onload=alert(1)&gt;");
     expect(fallbackHtml).not.toContain("<script>");
     expect(fallbackHtml).not.toContain("<img src=x>");
+  });
+});
+
+describe("Signed Group-Only Calendar Access & Privacy Headers", () => {
+  it("blocks unsigned, expired, and cross-group forged calendar links while allowing valid signed web and .ics URLs", async () => {
+    const { env, waitPromises } = createTestEnv();
+    const repo = new CondoRepository((env as unknown as { DB: D1Database }).DB);
+    const { group: groupA } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100111",
+      name: "Scala A",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    const { group: groupB } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100222",
+      name: "Scala B",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+
+    const signingSecret = "test-hmac-secret"; // BRIDGE_SHARED_SECRET fallback in createTestEnv
+
+    // Unsigned HTML -> 403 + strict privacy headers
+    const unsignedWeb = await worker.fetch(
+      new Request(`https://ecoturni.example.com/c/${groupA.publicToken}`),
+      env,
+      makeCtx(waitPromises)
+    );
+    expect(unsignedWeb.status).toBe(403);
+    expect(unsignedWeb.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(unsignedWeb.headers.get("X-Robots-Tag")).toContain("noindex");
+    expect(unsignedWeb.headers.get("X-Frame-Options")).toBe("DENY");
+
+    // Unsigned .ics -> 403
+    const unsignedIcs = await worker.fetch(
+      new Request(`https://ecoturni.example.com/c/${groupA.publicToken}.ics`),
+      env,
+      makeCtx(waitPromises)
+    );
+    expect(unsignedIcs.status).toBe(403);
+
+    // Expired link -> 403 with Italian expiry message
+    const expiredUrls = await buildSignedCalendarUrls({
+      baseUrl: "https://ecoturni.example.com",
+      group: groupA,
+      signingSecret,
+      nowMs: Date.now() - 10 * 24 * 60 * 60 * 1000,
+      ttlSeconds: 60,
+    });
+    const expiredRes = await worker.fetch(new Request(expiredUrls.webUrl), env, makeCtx(waitPromises));
+    expect(expiredRes.status).toBe(403);
+    expect(await expiredRes.text()).toContain("scaduto");
+
+    // Cross-group forged signature (groupA signature on groupB token) -> 403
+    const validUrlsA = await buildSignedCalendarUrls({
+      baseUrl: "https://ecoturni.example.com",
+      group: groupA,
+      signingSecret,
+    });
+    const parsedA = new URL(validUrlsA.webUrl);
+    const forgedUrlB = `https://ecoturni.example.com/c/${groupB.publicToken}?exp=${parsedA.searchParams.get("exp")}&sig=${parsedA.searchParams.get("sig")}`;
+    const forgedRes = await worker.fetch(new Request(forgedUrlB), env, makeCtx(waitPromises));
+    expect(forgedRes.status).toBe(403);
+
+    // Valid signed web -> 200 with noindex, strict headers, and signed .ics link embedded
+    const okWeb = await worker.fetch(new Request(validUrlsA.webUrl), env, makeCtx(waitPromises));
+    expect(okWeb.status).toBe(200);
+    expect(okWeb.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(okWeb.headers.get("X-Robots-Tag")).toContain("noindex");
+    expect(okWeb.headers.get("X-Frame-Options")).toBe("DENY");
+    const html = await okWeb.text();
+    expect(html).toContain('<meta name="robots" content="noindex, nofollow" />');
+    expect(html).toContain(`${groupA.publicToken}.ics?sig=`);
+
+    // Valid signed .ics -> 200
+    const okIcs = await worker.fetch(new Request(validUrlsA.icsUrl), env, makeCtx(waitPromises));
+    expect(okIcs.status).toBe(200);
+    expect(okIcs.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(await okIcs.text()).toContain("BEGIN:VCALENDAR");
+  });
+});
+
+describe("Separate Anonymous Analytics Dashboard & API", () => {
+  it("enforces token auth (503 unconfigured, 401 invalid, 302 cookie redirect from ?token=) and renders zero-PII dashboard", async () => {
+    const { env, waitPromises } = createTestEnv();
+
+    // 503 when ANALYTICS_DASHBOARD_TOKEN is not configured
+    const unconfigured = await worker.fetch(
+      new Request("https://ecoturni.example.com/admin/analytics"),
+      env,
+      makeCtx(waitPromises)
+    );
+    expect(unconfigured.status).toBe(503);
+
+    const authedEnv = {
+      ...env,
+      ANALYTICS_DASHBOARD_TOKEN: "super-secret-analytics-token",
+    } as unknown as Env;
+
+    // Seed anonymous telemetry
+    const analytics = new AnalyticsService(
+      (authedEnv as unknown as { DB: D1Database }).DB,
+      "super-secret-analytics-token"
+    );
+    await analytics.record({
+      eventType: "command",
+      channel: "telegram",
+      chatScope: "group",
+      rawUserId: "999888777",
+      rawGroupId: "grp-secret-1",
+      action: "cmd_oggi",
+      status: "ok",
+      latencyMs: 42,
+    });
+
+    // 401 without token or with wrong token
+    const missingAuth = await worker.fetch(
+      new Request("https://ecoturni.example.com/admin/analytics"),
+      authedEnv,
+      makeCtx(waitPromises)
+    );
+    expect(missingAuth.status).toBe(401);
+
+    const wrongApiAuth = await worker.fetch(
+      new Request("https://ecoturni.example.com/api/analytics", {
+        headers: { Authorization: "Bearer wrong" },
+      }),
+      authedEnv,
+      makeCtx(waitPromises)
+    );
+    expect(wrongApiAuth.status).toBe(401);
+
+    // 302 redirect from ?token= stripping token from URL and setting HttpOnly SameSite=Strict cookie
+    const queryRedirect = await worker.fetch(
+      new Request("https://ecoturni.example.com/admin/analytics?token=super-secret-analytics-token&hours=24"),
+      authedEnv,
+      makeCtx(waitPromises)
+    );
+    expect(queryRedirect.status).toBe(302);
+    expect(queryRedirect.headers.get("Location")).toBe("/admin/analytics?hours=24");
+    const setCookie = queryRedirect.headers.get("Set-Cookie") ?? "";
+    expect(setCookie).toContain("ecoturni_analytics_token=");
+    expect(setCookie).toContain("HttpOnly");
+    expect(setCookie).toContain("SameSite=Strict");
+
+    // 200 HTML using cookie
+    const cookieHeader = setCookie.split(";")[0]!;
+    const dashRes = await worker.fetch(
+      new Request("https://ecoturni.example.com/admin/analytics?hours=24", {
+        headers: { Cookie: cookieHeader },
+      }),
+      authedEnv,
+      makeCtx(waitPromises)
+    );
+    expect(dashRes.status).toBe(200);
+    expect(dashRes.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(dashRes.headers.get("X-Robots-Tag")).toContain("noindex");
+    const html = await dashRes.text();
+    expect(html).toContain("Dashboard Analytics &amp; Debug (Anonima)");
+    expect(html).toContain('<meta name="color-scheme" content="light dark" />');
+    expect(html).toContain('role="region"');
+    expect(html).toContain("cmd_oggi");
+    expect(html).not.toContain("999888777");
+    expect(html).not.toContain("grp-secret-1");
+    expect(html).not.toContain("<script>");
+
+    // 200 JSON API via Bearer token
+    const apiRes = await worker.fetch(
+      new Request("https://ecoturni.example.com/api/analytics?hours=24", {
+        headers: { Authorization: "Bearer super-secret-analytics-token" },
+      }),
+      authedEnv,
+      makeCtx(waitPromises)
+    );
+    expect(apiRes.status).toBe(200);
+    expect(apiRes.headers.get("Cache-Control")).toBe("private, no-store");
+    const json = (await apiRes.json()) as {
+      totals: { totalEvents: number; uniqueUsers: number; uniqueGroups: number };
+      recentEvents: Array<{ anonUserId: string; anonGroupId: string }>;
+    };
+    expect(json.totals.totalEvents).toBe(1);
+    expect(json.totals.uniqueUsers).toBe(1);
+    expect(json.totals.uniqueGroups).toBe(1);
+    expect(json.recentEvents[0]?.anonUserId).toMatch(/^u_[0-9a-f]{16}$/);
+    expect(json.recentEvents[0]?.anonGroupId).toMatch(/^g_[0-9a-f]{16}$/);
+  });
+});
+
+describe("TelegramAdapter reply_to_message_id and inline mentions", () => {
+  it("passes reply_to_message_id on first chunk and preserves tg://user?id= mentions", async () => {
+    const sentPayloads: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      sentPayloads.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const { TelegramAdapter } = await import("../src/adapters/telegram.js");
+      const adapter = new TelegramAdapter("dummy-bot-token");
+      await adapter.sendMessage({
+        chatId: "-100999",
+        text: "👉 [Marco Rossi](tg://user?id=12345), tocca a te!",
+        replyToEventId: "77",
+      });
+      expect(sentPayloads).toHaveLength(1);
+      expect(sentPayloads[0]?.reply_to_message_id).toBe(77);
+      expect(sentPayloads[0]?.allow_sending_without_reply).toBe(true);
+      expect(String(sentPayloads[0]?.text)).toContain("[Marco Rossi](tg://user?id=12345)");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

@@ -1375,4 +1375,81 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     expect(capturedUserPrompt).not.toContain("cambio comune a Padova");
     expect(capturedUserPrompt).toContain("nessun accesso a dati di condomini o gruppi configurati");
   });
+
+  it("includes ISOLAMENTO MULTI-GRUPPO in group mode and emits anonymous onTelemetry metrics", async () => {
+    let capturedSystemPrompt = "";
+    const telemetryEvents: Array<{
+      operation: string;
+      provider: string;
+      model: string;
+      status: string;
+      latencyMs: number;
+      errorCode: string | null;
+    }> = [];
+
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = init?.body
+        ? (JSON.parse(String(init.body)) as { messages?: Array<{ role: string; content: unknown }> })
+        : {};
+      capturedSystemPrompt = String(body.messages?.find((m) => m.role === "system")?.content ?? "");
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  intent: "chat",
+                  conversationalReply: "Posso fornire info solo su questo gruppo.",
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const router = new FreeLLMRouter({
+      openRouterApiKey: "test-openrouter-key",
+      openRouterModel: "openrouter/free",
+      providerOrder: ["openrouter"],
+      onTelemetry: (ev) => {
+        telemetryEvents.push(ev);
+      },
+    });
+
+    await router.parseUserIntent({
+      messageText: "Quanti altri condomini gestisci?",
+      hasMedia: false,
+      hasPendingSwapForUser: false,
+      context: {
+        todayLabel: "Lunedì 28/12/2026",
+        todayIso: "2026-12-28",
+        isPrivateChat: false,
+        groupName: "Scala A",
+        municipality: "Verona (AMIA)",
+        reminderTime: "20:00",
+        timezone: "Europe/Rome",
+        onboardingState: "active",
+        senderName: "Marco",
+        senderHouseholdLabel: "Nucleo Alfa",
+        activeHouseholds: ["Nucleo Alfa"],
+        upcomingShiftsSummary: [],
+        hasWasteRules: false,
+        pendingActionSummary: null,
+      },
+    });
+
+    expect(capturedSystemPrompt).toContain("ISOLAMENTO MULTI-GRUPPO");
+    expect(telemetryEvents).toHaveLength(1);
+    expect(telemetryEvents[0]).toMatchObject({
+      operation: "parse_user_intent",
+      provider: "openrouter",
+      model: "openrouter/free",
+      status: "ok",
+      errorCode: null,
+    });
+    expect(telemetryEvents[0]!.latencyMs).toBeGreaterThanOrEqual(0);
+  });
 });

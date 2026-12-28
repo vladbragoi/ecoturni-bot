@@ -125,18 +125,29 @@ export class TelegramAdapter implements ChannelAdapter {
   async sendMessage(msg: OutgoingMessage): Promise<boolean> {
     const normalized = normalizeTelegramMarkdown(msg.text);
     const chunks = splitTelegramMessage(normalized);
+    const replyToMessageId =
+      msg.replyToEventId && /^\d+$/.test(msg.replyToEventId)
+        ? Number(msg.replyToEventId)
+        : undefined;
     let allOk = true;
-    for (const chunk of chunks) {
+    for (let i = 0; i < chunks.length; i++) {
+      const chunk = chunks[i]!;
+      const replyFields =
+        i === 0 && replyToMessageId !== undefined
+          ? { reply_to_message_id: replyToMessageId, allow_sending_without_reply: true }
+          : {};
       const res = await this.callTelegram("sendMessage", {
         chat_id: msg.chatId,
         text: escapeTelegramMarkdownTokens(chunk),
         parse_mode: "Markdown",
+        ...replyFields,
       });
       if (res?.ok) continue;
 
       const fallback = await this.callTelegram("sendMessage", {
         chat_id: msg.chatId,
         text: chunk,
+        ...replyFields,
       });
       if (!fallback?.ok) allOk = false;
     }

@@ -104,6 +104,14 @@ export class CondoRepository {
       params.externalChatId
     );
     if (existing) {
+      const nextName = params.name.trim();
+      if (nextName && nextName !== "Condominio" && nextName !== existing.name) {
+        await this.db
+          .prepare("UPDATE groups SET name = ?, updated_at = datetime('now') WHERE id = ?")
+          .bind(nextName, existing.id)
+          .run();
+        return { group: { ...existing, name: nextName }, created: false };
+      }
       return { group: existing, created: false };
     }
 
@@ -136,6 +144,15 @@ export class CondoRepository {
     return { group, created };
   }
 
+  async rotateGroupPublicToken(groupId: string): Promise<string> {
+    const newToken = randomToken(16);
+    await this.db
+      .prepare("UPDATE groups SET public_token = ?, updated_at = datetime('now') WHERE id = ?")
+      .bind(newToken, groupId)
+      .run();
+    return newToken;
+  }
+
   async migrateGroupChatId(
     channel: ChannelName,
     oldChatId: string,
@@ -157,8 +174,6 @@ export class CondoRepository {
         JSON.stringify({
           message: "group_chat_id_migration_failed",
           channel,
-          oldChatId,
-          newChatId,
           error: err instanceof Error ? err.message : String(err),
         })
       );
@@ -307,11 +322,23 @@ export class CondoRepository {
   }
 
   async findMembersByExternalUserAcrossGroups(
-    externalUserId: string
+    externalUserId: string,
+    channel?: string
   ): Promise<Array<{ member: GroupMember; group: CondoGroup }>> {
-    const { results } = await this.db
-      .prepare(
-        `SELECT m.*, g.channel as g_channel, g.external_chat_id as g_chat_id,
+    const sql = channel
+      ? `SELECT m.*, g.channel as g_channel, g.external_chat_id as g_chat_id,
+                g.name as g_name, g.public_token as g_token, g.municipality as g_muni,
+                g.timezone as g_tz, g.reminder_time as g_rem, g.onboarding_state as g_state,
+                g.pending_schedule_json as g_pending,
+                g.pending_action_json as g_pending_action,
+                g.waste_rules_text as g_rules,
+                g.waste_rules_summary as g_rules_summary,
+                g.last_reminder_date as g_last_rem
+         FROM members m
+         JOIN groups g ON g.id = m.group_id
+         WHERE m.external_user_id = ? AND g.channel = ?
+         ORDER BY CASE m.census_status WHEN 'dm_sent' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END`
+      : `SELECT m.*, g.channel as g_channel, g.external_chat_id as g_chat_id,
                 g.name as g_name, g.public_token as g_token, g.municipality as g_muni,
                 g.timezone as g_tz, g.reminder_time as g_rem, g.onboarding_state as g_state,
                 g.pending_schedule_json as g_pending,
@@ -322,10 +349,11 @@ export class CondoRepository {
          FROM members m
          JOIN groups g ON g.id = m.group_id
          WHERE m.external_user_id = ?
-         ORDER BY CASE m.census_status WHEN 'dm_sent' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END`
-      )
-      .bind(externalUserId)
-      .all<Record<string, unknown>>();
+         ORDER BY CASE m.census_status WHEN 'dm_sent' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END`;
+    const stmt = channel
+      ? this.db.prepare(sql).bind(externalUserId, channel)
+      : this.db.prepare(sql).bind(externalUserId);
+    const { results } = await stmt.all<Record<string, unknown>>();
 
     return (results ?? []).map((row) => ({
       member: mapMember(row),
@@ -455,8 +483,16 @@ export class CondoRepository {
 
   async setHouseholdParticipates(
     householdId: string,
-    participates: boolean
+    participates: boolean,
+    groupId?: string
   ): Promise<void> {
+    if (groupId) {
+      await this.db
+        .prepare("UPDATE households SET participates = ? WHERE id = ? AND group_id = ?")
+        .bind(participates ? 1 : 0, householdId, groupId)
+        .run();
+      return;
+    }
     await this.db
       .prepare("UPDATE households SET participates = ? WHERE id = ?")
       .bind(participates ? 1 : 0, householdId)
@@ -465,23 +501,42 @@ export class CondoRepository {
 
   async updateHouseholdRotationOrder(
     householdId: string,
-    rotationOrder: number
+    rotationOrder: number,
+    groupId?: string
   ): Promise<void> {
+    if (groupId) {
+      await this.db
+        .prepare("UPDATE households SET rotation_order = ? WHERE id = ? AND group_id = ?")
+        .bind(rotationOrder, householdId, groupId)
+        .run();
+      return;
+    }
     await this.db
       .prepare("UPDATE households SET rotation_order = ? WHERE id = ?")
       .bind(rotationOrder, householdId)
       .run();
   }
 
-  async getHouseholdContacts(householdId: string): Promise<GroupMember[]> {
-    const { results } = await this.db
-      .prepare(
-        `SELECT * FROM members
-         WHERE household_id = ?
-         ORDER BY is_primary_contact DESC, display_name ASC`
-      )
-      .bind(householdId)
-      .all<Record<string, unknown>>();
+  async getHouseholdContacts(
+    householdId: string,
+    groupId?: string
+  ): Promise<GroupMember[]> {
+    const stmt = groupId
+      ? this.db
+          .prepare(
+            `SELECT * FROM members
+             WHERE household_id = ? AND group_id = ?
+             ORDER BY is_primary_contact DESC, display_name ASC`
+          )
+          .bind(householdId, groupId)
+      : this.db
+          .prepare(
+            `SELECT * FROM members
+             WHERE household_id = ?
+             ORDER BY is_primary_contact DESC, display_name ASC`
+          )
+          .bind(householdId);
+    const { results } = await stmt.all<Record<string, unknown>>();
     return (results ?? []).map(mapMember);
   }
 
@@ -916,7 +971,16 @@ export class CondoRepository {
     return res.meta.changes ?? 0;
   }
 
-  async rejectSwap(swapId: string): Promise<void> {
+  async rejectSwap(swapId: string, groupId?: string): Promise<void> {
+    if (groupId) {
+      await this.db
+        .prepare(
+          `UPDATE shift_swaps SET status = 'rejected', resolved_at = datetime('now') WHERE id = ? AND group_id = ?`
+        )
+        .bind(swapId, groupId)
+        .run();
+      return;
+    }
     await this.db
       .prepare(
         `UPDATE shift_swaps SET status = 'rejected', resolved_at = datetime('now') WHERE id = ?`

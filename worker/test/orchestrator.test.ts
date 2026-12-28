@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { signHmacSha256, verifyHmacSha256 } from "../src/adapters/crypto.js";
 import { CondoRepository } from "../src/db/repository.js";
 import type { LLMClient } from "../src/llm/router.js";
+import { AnalyticsService } from "../src/services/analytics.js";
 import { BotOrchestrator } from "../src/services/orchestrator.js";
 import type { ChannelAdapter, GroupParticipant, OutgoingMessage } from "../src/types/channel.js";
 import { renderCalendarHtml } from "../src/web/calendarPage.js";
@@ -20,6 +21,9 @@ function createInMemoryD1(): D1Database {
     "utf-8"
   );
   sqlite.exec(migrationSql);
+  sqlite.exec(
+    readFileSync(resolve(process.cwd(), "migrations/0004_analytics_events.sql"), "utf-8")
+  );
 
   const makeStmt = (sql: string, bound: unknown[] = []): D1PreparedStatement => {
     const stmtObj = {
@@ -3296,5 +3300,252 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(fullReply).not.toContain(`/c/${group.publicToken}`);
     expect(fullReply).not.toContain("Condominio Privato Waste");
     expect(fullReply).not.toContain("/regolamento aggiorna");
+  });
+
+  it("isolates multiple condominiums/staircases and municipalities, cites only in-group members, rotates signed calendar tokens, and keeps multi-municipality DMs neutral", async () => {
+    const adapter = new MockAdapter();
+    const localDb = createInMemoryD1();
+    const localRepo = new CondoRepository(localDb);
+    const analytics = new AnalyticsService(localDb, "multi-tenant-salt");
+
+    let lastWasteMuni: string | null | undefined;
+    let lastWasteRules: string | null | undefined;
+    const baseLlm = createMockLLM();
+    const spyLlm: LLMClient = {
+      ...baseLlm,
+      async classifyWasteItem(params) {
+        lastWasteMuni = params.municipality;
+        lastWasteRules = params.wasteRulesText;
+        return `♻️ Risposta per ${params.municipality ?? "regole generali"}`;
+      },
+    };
+
+    const orch = new BotOrchestrator(
+      localRepo,
+      spyLlm,
+      {
+        defaultTimezone: "Europe/Rome",
+        defaultReminderTime: "09:00",
+        publicBaseUrl: "https://ecoturni.example.com",
+        censusDmsPerTick: 2,
+        calendarSigningSecret: "cal-secret-test",
+      },
+      analytics
+    );
+
+    const { group: groupA } = await localRepo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100101",
+      name: "Condominio Aurora — Scala A",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    const { group: groupB } = await localRepo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100202",
+      name: "Residenza Parco — Scala B",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+
+    await localRepo.updateGroupOnboarding(groupA.id, {
+      onboardingState: "active",
+      municipality: "Verona (AMIA)",
+      wasteRulesText: "Regole Verona AMIA",
+    });
+    await localRepo.updateGroupOnboarding(groupB.id, {
+      onboardingState: "active",
+      municipality: "Milano (AMSA)",
+      wasteRulesText: "Regole Milano AMSA",
+    });
+
+    await localRepo.upsertParticipants(groupA.id, [
+      { externalUserId: "10001", displayName: "Shared User", phoneOrHandle: "shareduser" },
+      { externalUserId: "10002", displayName: "Only Verona" },
+    ]);
+    await localRepo.upsertParticipants(groupB.id, [
+      { externalUserId: "10001", displayName: "Shared User", phoneOrHandle: "shareduser" },
+      { externalUserId: "20002", displayName: "Only Milano", phoneOrHandle: "milanomember" },
+    ]);
+
+    const mA1 = (await localRepo.getMemberByExternalUser(groupA.id, "10001"))!;
+    const mA2 = (await localRepo.getMemberByExternalUser(groupA.id, "10002"))!;
+    const mB1 = (await localRepo.getMemberByExternalUser(groupB.id, "10001"))!;
+    const mB2 = (await localRepo.getMemberByExternalUser(groupB.id, "20002"))!;
+
+    const hhA1 = await localRepo.createHousehold({ groupId: groupA.id, label: "Nucleo Verona 1", participates: true, rotationOrder: 0 });
+    const hhA2 = await localRepo.createHousehold({ groupId: groupA.id, label: "Nucleo Verona 2", participates: true, rotationOrder: 1 });
+    const hhB1 = await localRepo.createHousehold({ groupId: groupB.id, label: "Nucleo Milano 1", participates: true, rotationOrder: 0 });
+    const hhB2 = await localRepo.createHousehold({ groupId: groupB.id, label: "Nucleo Milano 2", participates: true, rotationOrder: 1 });
+
+    await localRepo.assignMemberToHousehold({ memberId: mA1.id, householdId: hhA1.id, participates: true, isPrimaryContact: true, censusStatus: "confirmed" });
+    await localRepo.assignMemberToHousehold({ memberId: mA2.id, householdId: hhA2.id, participates: true, isPrimaryContact: true, censusStatus: "confirmed" });
+    await localRepo.assignMemberToHousehold({ memberId: mB1.id, householdId: hhB1.id, participates: true, isPrimaryContact: true, censusStatus: "confirmed" });
+    await localRepo.assignMemberToHousehold({ memberId: mB2.id, householdId: hhB2.id, participates: true, isPrimaryContact: true, censusStatus: "confirmed" });
+
+    const now = new Date("2026-12-28T10:00:00.000Z"); // Monday 11:00 Europe/Rome
+    await localRepo.replaceFutureShifts(groupA.id, "2026-12-28", [
+      { groupId: groupA.id, shiftDate: "2026-12-28", binName: "umido", householdId: hhA1.id, status: "scheduled", note: null },
+      { groupId: groupA.id, shiftDate: "2027-01-04", binName: "plastica", householdId: hhA2.id, status: "scheduled", note: null },
+    ]);
+    await localRepo.replaceFutureShifts(groupB.id, "2026-12-28", [
+      { groupId: groupB.id, shiftDate: "2026-12-28", binName: "carta", householdId: hhB2.id, status: "scheduled", note: null },
+    ]);
+
+    // 1. Daily reminder cites ONLY each group's own members
+    await orch.runScheduledTick(() => adapter, now);
+    const remA = adapter.groupMessages.find((m) => m.chatId === "-100101")?.text ?? "";
+    const remB = adapter.groupMessages.find((m) => m.chatId === "-100202")?.text ?? "";
+    expect(remA).toContain("@shareduser");
+    expect(remA).toContain("Nucleo Verona 1");
+    expect(remA).not.toContain("@milanomember");
+    expect(remA).not.toContain("Nucleo Milano");
+    expect(remB).toContain("@milanomember");
+    expect(remB).toContain("Nucleo Milano 2");
+    expect(remB).not.toContain("Nucleo Verona");
+
+    // 2. Swap proposal in Group A cites Only Verona via tg://user?id= inline mention
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "sw-a-1",
+        chatId: "-100101",
+        chatName: "Condominio Aurora — Scala A (Rinominata)",
+        isGroup: true,
+        senderId: "10001",
+        senderName: "Shared User",
+        text: "/scambio Nucleo Verona 2",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      adapter,
+      now
+    );
+    const swapReply = adapter.groupMessages.at(-1)?.text ?? "";
+    expect(swapReply).toContain("[Only Verona](tg://user?id=10002)");
+    expect(swapReply).not.toContain("Nucleo Milano");
+    expect((await localRepo.getGroupById(groupA.id))?.name).toBe("Condominio Aurora — Scala A (Rinominata)");
+
+    // 3. /calendario returns signed URLs; /calendario rigenera rotates Group A token without touching Group B
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "cal-a-1",
+        chatId: "-100101",
+        chatName: "Condominio Aurora — Scala A (Rinominata)",
+        isGroup: true,
+        senderId: "10001",
+        senderName: "Shared User",
+        text: "/calendario",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      adapter,
+      now
+    );
+    const calReply = adapter.groupMessages.at(-1)?.text ?? "";
+    expect(calReply).toContain("?exp=");
+    expect(calReply).toContain("&sig=");
+    expect(calReply).toContain(".ics?sig=");
+
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "cal-rot-1",
+        chatId: "-100101",
+        chatName: "Condominio Aurora — Scala A (Rinominata)",
+        isGroup: true,
+        senderId: "10001",
+        senderName: "Shared User",
+        text: "/calendario rigenera",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      adapter,
+      now
+    );
+    const rotatedA = (await localRepo.getGroupById(groupA.id))!;
+    const unchangedB = (await localRepo.getGroupById(groupB.id))!;
+    expect(rotatedA.publicToken).not.toBe(groupA.publicToken);
+    expect(unchangedB.publicToken).toBe(groupB.publicToken);
+    expect(adapter.groupMessages.at(-1)?.text).toContain(rotatedA.publicToken);
+    expect(adapter.groupMessages.at(-1)?.text).toContain("revocati");
+
+    // 4. Multi-municipality user in DM receives neutral recycling answer and group prompt for /regolamento
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "dm-multi-dove",
+        chatId: "10001",
+        isGroup: false,
+        senderId: "10001",
+        senderName: "Shared User",
+        text: "/dove pile",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      adapter,
+      now
+    );
+    expect(lastWasteMuni).toBeNull();
+    expect(lastWasteRules).toBeNull();
+
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "dm-multi-reg",
+        chatId: "10001",
+        isGroup: false,
+        senderId: "10001",
+        senderName: "Shared User",
+        text: "/regolamento",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      adapter,
+      now
+    );
+    expect(adapter.directMessages.at(-1)?.text).toContain("Comuni diversi");
+    expect(adapter.directMessages.at(-1)?.text).not.toContain("Verona");
+    expect(adapter.directMessages.at(-1)?.text).not.toContain("Milano");
+
+    // 5. Verify anonymous analytics recorded events with pseudonymized IDs and ZERO PII
+    const data = await analytics.getDashboardData({ hours: 24, limit: 100 });
+    expect(data.totals.totalEvents).toBeGreaterThanOrEqual(5);
+    expect(data.totals.uniqueUsers).toBeGreaterThanOrEqual(1);
+    expect(data.totals.uniqueGroups).toBeGreaterThanOrEqual(1);
+    const serialized = JSON.stringify(data);
+    for (const pii of [
+      "10001",
+      "10002",
+      "20002",
+      "Shared User",
+      "Only Verona",
+      "Only Milano",
+      "shareduser",
+      "milanomember",
+      "Condominio Aurora",
+      "Residenza Parco",
+      "Nucleo Verona",
+      "Nucleo Milano",
+      "/dove pile",
+      "/scambio Nucleo Verona 2",
+    ]) {
+      expect(serialized).not.toContain(pii);
+    }
+    for (const ev of data.recentEvents) {
+      if (ev.anonUserId) expect(ev.anonUserId).toMatch(/^u_[0-9a-f]{16}$/);
+      if (ev.anonGroupId) expect(ev.anonGroupId).toMatch(/^g_[0-9a-f]{16}$/);
+    }
   });
 });

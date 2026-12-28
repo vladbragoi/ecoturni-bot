@@ -12,6 +12,20 @@ import {
 import type { CondoRepository } from "../db/repository.js";
 import type { CondoGroup, GroupMember } from "../types/domain.js";
 
+export function formatInGroupMention(channel: string, member: GroupMember): string {
+  if (channel === "telegram") {
+    if (member.phoneOrHandle && member.phoneOrHandle.trim()) {
+      return `@${member.phoneOrHandle.trim().replace(/^@/, "")}`;
+    }
+    if (/^\d+$/.test(member.externalUserId)) {
+      const safeName =
+        member.displayName.replace(/[\[\]()*_`]/g, "").trim() || "Condomino";
+      return `[${safeName}](tg://user?id=${member.externalUserId})`;
+    }
+  }
+  return `*${member.displayName}*`;
+}
+
 export class SwapService {
   constructor(private readonly repo: CondoRepository) {}
 
@@ -101,12 +115,30 @@ export class SwapService {
       targetWeekStart,
     });
 
+    const targetContacts = await this.repo.getHouseholdContacts(
+      targetShift.householdId,
+      params.group.id
+    );
+    const primaryTargets = targetContacts.filter(
+      (c) => c.isPrimaryContact && c.participates !== false && c.censusStatus !== "exempt"
+    );
+    const citeList =
+      primaryTargets.length > 0
+        ? primaryTargets
+        : targetContacts.filter(
+            (c) => c.participates !== false && c.censusStatus !== "exempt"
+          ).slice(0, 1);
+    const targetCallout =
+      citeList.length > 0
+        ? `${citeList.map((c) => formatInGroupMention(params.group.channel, c)).join(", ")} (*${targetShift.householdLabel}*)`
+        : `*${targetShift.householdLabel}*`;
+
     return (
       `🔄 *Proposta di Scambio Turno*\n\n` +
       `• *${reqNext.householdLabel}* (settimana del *${formatItalianDate(reqWeekStart)}*)\n` +
       `⇄\n` +
       `• *${targetShift.householdLabel}* (settimana del *${formatItalianDate(targetWeekStart)}*)\n\n` +
-      `👉 *${targetShift.householdLabel}*, rispondi citandomi con *"accetto"* o *"rifiuto"* per confermare lo scambio!`
+      `👉 ${targetCallout}, rispondi citandomi con *"accetto"* o *"rifiuto"* per confermare lo scambio!`
     );
   }
 
@@ -128,7 +160,7 @@ export class SwapService {
     }
 
     if (!params.accept) {
-      await this.repo.rejectSwap(pending.id);
+      await this.repo.rejectSwap(pending.id, params.group.id);
       return "❌ Proposta di scambio rifiutata. Il calendario resta invariato.";
     }
 

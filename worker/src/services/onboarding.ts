@@ -15,6 +15,7 @@ import type { CondoRepository } from "../db/repository.js";
 import { MunicipalScheduleSchema, type LLMClient } from "../llm/router.js";
 import type { MediaAttachment } from "../types/channel.js";
 import type { CondoGroup, ExtractedMunicipalSchedule } from "../types/domain.js";
+import { buildSignedCalendarUrls } from "../web/calendarAuth.js";
 
 const FREQ_LABELS: Record<string, string> = {
   weekly: "ogni settimana",
@@ -97,6 +98,7 @@ export class OnboardingService {
   async confirmAndGenerateCalendar(params: {
     group: CondoGroup;
     publicBaseUrl: string;
+    calendarSigningSecret?: string;
     weeksCount?: number;
     now?: Date;
   }): Promise<string> {
@@ -163,9 +165,12 @@ export class OnboardingService {
       wasteRulesText: nextWasteRules,
     });
 
-    const base = params.publicBaseUrl.replace(/\/+$/, "");
-    const webUrl = `${base}/c/${params.group.publicToken}`;
-    const icsUrl = `${base}/c/${params.group.publicToken}.ics`;
+    const { webUrl, icsUrl } = await buildSignedCalendarUrls({
+      baseUrl: params.publicBaseUrl,
+      group: params.group,
+      signingSecret: params.calendarSigningSecret,
+      nowMs: now.getTime(),
+    });
 
     return (
       `🎉 *Calendario Attivato per ${params.group.name}!*\n\n` +

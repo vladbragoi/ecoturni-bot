@@ -135,6 +135,8 @@ const keys = [
   "WHATSAPP_BRIDGE_URL",
   "TELEGRAM_BOT_TOKEN",
   "TELEGRAM_WEBHOOK_SECRET",
+  "ANALYTICS_DASHBOARD_TOKEN",
+  "CALENDAR_SIGNING_SECRET",
 ];
 const out = {};
 for (const k of keys) {

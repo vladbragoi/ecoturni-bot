@@ -241,7 +241,7 @@ export class CensusService {
         previousLabel =
           existingHouseholds.find((h) => h.id === previousHouseholdId)?.label ?? null;
         const remaining = (
-          await this.repo.getHouseholdContacts(previousHouseholdId)
+          await this.repo.getHouseholdContacts(previousHouseholdId, params.group.id)
         ).filter(
           (m) =>
             m.id !== params.member.id &&
@@ -249,7 +249,7 @@ export class CensusService {
             m.censusStatus !== "exempt"
         );
         if (remaining.length === 0) {
-          await this.repo.setHouseholdParticipates(previousHouseholdId, false);
+          await this.repo.setHouseholdParticipates(previousHouseholdId, false, params.group.id);
           householdDeactivated = true;
         }
       }
@@ -325,7 +325,7 @@ export class CensusService {
       if (!targetHousehold) {
         for (const h of existingHouseholds) {
           if (!h.participates || normalizeName(h.label) !== normDisplay) continue;
-          const contacts = await this.repo.getHouseholdContacts(h.id);
+          const contacts = await this.repo.getHouseholdContacts(h.id, params.group.id);
           if (contacts.length === 0) {
             targetHousehold = h;
             break;
@@ -351,7 +351,7 @@ export class CensusService {
         notifyAllMembers: parsed.notifyAllMembers,
       });
     } else if (!targetHousehold.participates) {
-      await this.repo.setHouseholdParticipates(targetHousehold.id, true);
+      await this.repo.setHouseholdParticipates(targetHousehold.id, true, params.group.id);
       targetHousehold = { ...targetHousehold, participates: true };
     }
 
@@ -381,7 +381,7 @@ export class CensusService {
     let householdDeactivated = false;
     if (previousHouseholdId && previousHouseholdId !== targetHousehold.id) {
       const remaining = (
-        await this.repo.getHouseholdContacts(previousHouseholdId)
+        await this.repo.getHouseholdContacts(previousHouseholdId, params.group.id)
       ).filter(
         (m) =>
           m.id !== params.member.id &&
@@ -389,7 +389,7 @@ export class CensusService {
           m.censusStatus !== "exempt"
       );
       if (remaining.length === 0) {
-        await this.repo.setHouseholdParticipates(previousHouseholdId, false);
+        await this.repo.setHouseholdParticipates(previousHouseholdId, false, params.group.id);
         householdDeactivated = true;
       }
     }

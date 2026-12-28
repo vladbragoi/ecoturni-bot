@@ -19,9 +19,20 @@ import {
   parseProviderOrder,
   type WorkersAiRunner,
 } from "./llm/router.js";
+import { AnalyticsService, sanitizeErrorCode } from "./services/analytics.js";
 import { BotOrchestrator } from "./services/orchestrator.js";
 import type { ChannelAdapter, ChannelWebhookEvent } from "./types/channel.js";
 import { validateBridgeEvent } from "./types/validators.js";
+import {
+  renderAnalyticsDashboardHtml,
+  renderAnalyticsUnauthorizedHtml,
+} from "./web/analyticsDashboard.js";
+import {
+  buildSignedCalendarUrls,
+  renderCalendarAccessDeniedHtml,
+  verifyCalendarIcsAccess,
+  verifyCalendarWebAccess,
+} from "./web/calendarAuth.js";
 import { renderCalendarHtml } from "./web/calendarPage.js";
 
 /** Runtime secrets and optional bindings configured via Wrangler (never stored in plain text for secrets). */
@@ -34,6 +45,9 @@ export interface WorkerSecrets {
   TELEGRAM_BOT_TOKEN?: string;
   TELEGRAM_WEBHOOK_SECRET?: string;
   TELEGRAM_BOT_USERNAME?: string;
+  ANALYTICS_DASHBOARD_TOKEN?: string;
+  ANALYTICS_SALT?: string;
+  CALENDAR_SIGNING_SECRET?: string;
   AI?: WorkersAiRunner;
   WORKERS_AI_MODEL?: string;
   WORKERS_AI_TEXT_MODEL?: string;
@@ -42,11 +56,97 @@ export interface WorkerSecrets {
 
 export type AppEnv = Env & WorkerSecrets;
 
+const STRICT_PRIVACY_HEADERS: Record<string, string> = {
+  "Cache-Control": "private, no-store",
+  "X-Robots-Tag": "noindex, nofollow, noarchive",
+  "Referrer-Policy": "no-referrer",
+  "X-Frame-Options": "DENY",
+  "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+};
+
+function resolveCalendarSigningSecret(env: AppEnv): string {
+  return (
+    env.CALENDAR_SIGNING_SECRET ||
+    env.TELEGRAM_WEBHOOK_SECRET ||
+    env.BRIDGE_SHARED_SECRET ||
+    ""
+  ).trim();
+}
+
+function resolveAnalyticsSalt(env: AppEnv): string {
+  return (
+    env.ANALYTICS_SALT ||
+    env.ANALYTICS_DASHBOARD_TOKEN ||
+    env.TELEGRAM_WEBHOOK_SECRET ||
+    env.BRIDGE_SHARED_SECRET ||
+    "ecoturni-anon-v1"
+  ).trim();
+}
+
+function readCookieValue(cookieHeader: string | undefined, name: string): string | null {
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      return decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return null;
+}
+
+async function authenticateAnalyticsRequest(params: {
+  env: AppEnv;
+  authHeader?: string;
+  tokenHeader?: string;
+  cookieHeader?: string;
+  queryToken?: string;
+}): Promise<{ status: 200; fromQuery: boolean } | { status: 401 | 503 }> {
+  const expected = params.env.ANALYTICS_DASHBOARD_TOKEN?.trim() ?? "";
+  if (!expected) {
+    return { status: 503 };
+  }
+
+  let candidate = "";
+  let fromQuery = false;
+
+  if (params.authHeader && /^Bearer\s+/i.test(params.authHeader)) {
+    candidate = params.authHeader.replace(/^Bearer\s+/i, "").trim();
+  } else if (params.tokenHeader && params.tokenHeader.trim()) {
+    candidate = params.tokenHeader.trim();
+  } else {
+    const cookieVal = readCookieValue(params.cookieHeader, "ecoturni_analytics_token");
+    if (cookieVal) {
+      candidate = cookieVal;
+    } else if (params.queryToken && params.queryToken.trim()) {
+      candidate = params.queryToken.trim();
+      fromQuery = true;
+    }
+  }
+
+  if (!candidate) {
+    return { status: 401 };
+  }
+
+  const ok = await timingSafeStringEqual(candidate, expected);
+  return ok ? { status: 200, fromQuery } : { status: 401 };
+}
+
+function applyPrivacyHeaders(headers: Headers): Headers {
+  for (const [key, value] of Object.entries(STRICT_PRIVACY_HEADERS)) {
+    headers.set(key, value);
+  }
+  return headers;
+}
+
 function buildOrchestrator(env: AppEnv): {
   repo: CondoRepository;
+  analytics: AnalyticsService;
   orchestrator: BotOrchestrator;
 } {
   const repo = new CondoRepository(env.DB);
+  const analytics = new AnalyticsService(env.DB, resolveAnalyticsSalt(env));
   const llm = new FreeLLMRouter({
     geminiApiKey: env.GEMINI_API_KEY,
     geminiModel: env.GEMINI_MODEL,
@@ -57,14 +157,32 @@ function buildOrchestrator(env: AppEnv): {
     openRouterApiKey: env.OPENROUTER_API_KEY,
     openRouterModel: env.OPENROUTER_MODEL,
     providerOrder: parseProviderOrder(env.LLM_PROVIDER_ORDER),
+    onTelemetry: (ev) =>
+      analytics.record({
+        eventType: "llm_call",
+        channel: "llm",
+        chatScope: "system",
+        action: ev.operation,
+        status: ev.status,
+        llmProvider: ev.provider,
+        llmModel: ev.model,
+        latencyMs: ev.latencyMs,
+        errorCode: ev.errorCode,
+      }),
   });
-  const orchestrator = new BotOrchestrator(repo, llm, {
-    defaultTimezone: env.DEFAULT_TIMEZONE || "Europe/Rome",
-    defaultReminderTime: env.DEFAULT_REMINDER_TIME || "09:00",
-    publicBaseUrl: env.PUBLIC_BASE_URL || "http://localhost:8787",
-    censusDmsPerTick: Math.max(1, Number.parseInt(env.CENSUS_DMS_PER_TICK || "3", 10) || 3),
-  });
-  return { repo, orchestrator };
+  const orchestrator = new BotOrchestrator(
+    repo,
+    llm,
+    {
+      defaultTimezone: env.DEFAULT_TIMEZONE || "Europe/Rome",
+      defaultReminderTime: env.DEFAULT_REMINDER_TIME || "09:00",
+      publicBaseUrl: env.PUBLIC_BASE_URL || "http://localhost:8787",
+      censusDmsPerTick: Math.max(1, Number.parseInt(env.CENSUS_DMS_PER_TICK || "3", 10) || 3),
+      calendarSigningSecret: resolveCalendarSigningSecret(env),
+    },
+    analytics
+  );
+  return { repo, analytics, orchestrator };
 }
 
 function resolveAdapter(channel: string, env: AppEnv): ChannelAdapter | null {
@@ -86,12 +204,9 @@ function resolveAdapter(channel: string, env: AppEnv): ChannelAdapter | null {
 const app = new Hono<{ Bindings: AppEnv }>();
 
 app.get("/health", async (c) => {
-  const repo = new CondoRepository(c.env.DB);
-  const groups = await repo.listAllGroups();
   return c.json({
     status: "ok",
     service: "ecoturni-bot",
-    groups: groups.length,
     llmConfigured: Boolean(c.env.GEMINI_API_KEY || c.env.AI || c.env.OPENROUTER_API_KEY),
     llmProviderOrder: parseProviderOrder(c.env.LLM_PROVIDER_ORDER),
     geminiConfigured: Boolean(c.env.GEMINI_API_KEY),
@@ -104,16 +219,188 @@ app.get("/health", async (c) => {
   });
 });
 
-// Public iCal feed (/c/:token.ics) and print-ready HTML calendar (/c/:token)
+// Separate authenticated anonymous analytics & debugging dashboard
+app.get("/admin/analytics", async (c) => {
+  const auth = await authenticateAnalyticsRequest({
+    env: c.env,
+    authHeader: c.req.header("Authorization"),
+    tokenHeader: c.req.header("X-Analytics-Token"),
+    cookieHeader: c.req.header("Cookie"),
+    queryToken: c.req.query("token"),
+  });
+
+  if (auth.status === 503) {
+    return new Response(
+      "Dashboard analytics non configurata: imposta ANALYTICS_DASHBOARD_TOKEN.",
+      {
+        status: 503,
+        headers: applyPrivacyHeaders(new Headers({ "Content-Type": "text/plain; charset=utf-8" })),
+      }
+    );
+  }
+
+  if (auth.status === 401) {
+    return new Response(renderAnalyticsUnauthorizedHtml(), {
+      status: 401,
+      headers: applyPrivacyHeaders(new Headers({ "Content-Type": "text/html; charset=utf-8" })),
+    });
+  }
+
+  if (auth.status === 200 && auth.fromQuery) {
+    const cleanUrl = new URL(c.req.url);
+    cleanUrl.searchParams.delete("token");
+    const tokenVal = c.req.query("token")!.trim();
+    const headers = applyPrivacyHeaders(
+      new Headers({
+        Location: cleanUrl.pathname + cleanUrl.search,
+        "Set-Cookie": `ecoturni_analytics_token=${encodeURIComponent(tokenVal)}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=28800`,
+      })
+    );
+    return new Response(null, { status: 302, headers });
+  }
+
+  const hoursRaw = Number.parseInt(c.req.query("hours") ?? "168", 10);
+  const hours = Number.isFinite(hoursRaw) ? Math.min(2160, Math.max(1, hoursRaw)) : 168;
+  const statusFilter = c.req.query("status") || undefined;
+  const eventTypeFilter = c.req.query("event_type") || undefined;
+  const anonUserFilter = c.req.query("anon_user_id") || undefined;
+  const anonGroupFilter = c.req.query("anon_group_id") || undefined;
+
+  const analytics = new AnalyticsService(c.env.DB, resolveAnalyticsSalt(c.env));
+  const data = await analytics.getDashboardData({
+    hours,
+    status: statusFilter,
+    eventType: eventTypeFilter,
+    anonUserId: anonUserFilter,
+    anonGroupId: anonGroupFilter,
+    limit: 50,
+  });
+
+  const html = renderAnalyticsDashboardHtml({
+    data,
+    hours,
+    statusFilter,
+    eventTypeFilter,
+    anonUserFilter,
+    anonGroupFilter,
+  });
+
+  return new Response(html, {
+    status: 200,
+    headers: applyPrivacyHeaders(new Headers({ "Content-Type": "text/html; charset=utf-8" })),
+  });
+});
+
+app.get("/api/analytics", async (c) => {
+  const auth = await authenticateAnalyticsRequest({
+    env: c.env,
+    authHeader: c.req.header("Authorization"),
+    tokenHeader: c.req.header("X-Analytics-Token"),
+    cookieHeader: c.req.header("Cookie"),
+    queryToken: c.req.query("token"),
+  });
+
+  if (auth.status === 503) {
+    return new Response(JSON.stringify({ error: "analytics_not_configured" }), {
+      status: 503,
+      headers: applyPrivacyHeaders(new Headers({ "Content-Type": "application/json; charset=utf-8" })),
+    });
+  }
+  if (auth.status === 401) {
+    return new Response(JSON.stringify({ error: "unauthorized" }), {
+      status: 401,
+      headers: applyPrivacyHeaders(new Headers({ "Content-Type": "application/json; charset=utf-8" })),
+    });
+  }
+
+  const hoursRaw = Number.parseInt(c.req.query("hours") ?? "168", 10);
+  const hours = Number.isFinite(hoursRaw) ? Math.min(2160, Math.max(1, hoursRaw)) : 168;
+  const limitRaw = Number.parseInt(c.req.query("limit") ?? "50", 10);
+  const limit = Number.isFinite(limitRaw) ? Math.min(100, Math.max(1, limitRaw)) : 50;
+
+  const analytics = new AnalyticsService(c.env.DB, resolveAnalyticsSalt(c.env));
+  const data = await analytics.getDashboardData({
+    hours,
+    status: c.req.query("status") || undefined,
+    eventType: c.req.query("event_type") || undefined,
+    anonUserId: c.req.query("anon_user_id") || undefined,
+    anonGroupId: c.req.query("anon_group_id") || undefined,
+    limit,
+  });
+
+  return new Response(JSON.stringify(data), {
+    status: 200,
+    headers: applyPrivacyHeaders(new Headers({ "Content-Type": "application/json; charset=utf-8" })),
+  });
+});
+
+// Group-only signed iCal feed (/c/:token.ics?sig=...) and print-ready HTML calendar (/c/:token?exp=&sig=...)
 app.get("/c/:tokenWithExt", async (c) => {
   const raw = c.req.param("tokenWithExt");
   const isIcs = raw.endsWith(".ics");
   const token = isIcs ? raw.slice(0, -4) : raw;
 
   const repo = new CondoRepository(c.env.DB);
+  const analytics = new AnalyticsService(c.env.DB, resolveAnalyticsSalt(c.env));
   const group = await repo.getGroupByPublicToken(token);
   if (!group) {
-    return c.text("Calendario non trovato.", 404);
+    await analytics.record({
+      eventType: "calendar_access",
+      channel: "web",
+      chatScope: "calendar",
+      action: isIcs ? "ics_not_found" : "web_not_found",
+      status: "not_found",
+    });
+    return new Response("Calendario non trovato.", {
+      status: 404,
+      headers: applyPrivacyHeaders(new Headers({ "Content-Type": "text/plain; charset=utf-8" })),
+    });
+  }
+
+  const signingSecret = resolveCalendarSigningSecret(c.env);
+  if (isIcs) {
+    const check = await verifyCalendarIcsAccess({
+      group,
+      sigParam: c.req.query("sig") ?? null,
+      signingSecret,
+    });
+    if (!check.ok) {
+      await analytics.record({
+        eventType: "privacy_blocked",
+        channel: "web",
+        chatScope: "calendar",
+        rawGroupId: group.id,
+        action: "calendar_ics_unauthorized",
+        status: "blocked",
+        errorCode: check.reason,
+      });
+      return new Response("Accesso negato: usa il link .ics firmato generato nel gruppo.", {
+        status: 403,
+        headers: applyPrivacyHeaders(new Headers({ "Content-Type": "text/plain; charset=utf-8" })),
+      });
+    }
+  } else {
+    const check = await verifyCalendarWebAccess({
+      group,
+      expParam: c.req.query("exp") ?? null,
+      sigParam: c.req.query("sig") ?? null,
+      signingSecret,
+    });
+    if (!check.ok) {
+      await analytics.record({
+        eventType: "privacy_blocked",
+        channel: "web",
+        chatScope: "calendar",
+        rawGroupId: group.id,
+        action: `calendar_web_${check.reason}`,
+        status: "blocked",
+        errorCode: check.reason,
+      });
+      return new Response(renderCalendarAccessDeniedHtml(check.reason), {
+        status: 403,
+        headers: applyPrivacyHeaders(new Headers({ "Content-Type": "text/html; charset=utf-8" })),
+      });
+    }
   }
 
   const { isoDate: todayIso } = getLocalDateTime(new Date(), group.timezone);
@@ -121,26 +408,52 @@ app.get("/c/:tokenWithExt", async (c) => {
 
   if (isIcs) {
     const ics = generateIcalFeed(group, shifts);
+    await analytics.record({
+      eventType: "calendar_access",
+      channel: "web",
+      chatScope: "calendar",
+      rawGroupId: group.id,
+      action: "ics_fetch",
+      status: "ok",
+    });
     return new Response(ics, {
       status: 200,
-      headers: {
-        "Content-Type": "text/calendar; charset=utf-8",
-        "Content-Disposition": `inline; filename="ecoturni-${group.publicToken.slice(0, 8)}.ics"`,
-        "Cache-Control": "public, max-age=300",
-      },
+      headers: applyPrivacyHeaders(
+        new Headers({
+          "Content-Type": "text/calendar; charset=utf-8",
+          "Content-Disposition": `inline; filename="ecoturni-${group.publicToken.slice(0, 8)}.ics"`,
+        })
+      ),
     });
   }
 
   const households = await repo.listHouseholds(group.id);
   const base = (c.env.PUBLIC_BASE_URL || new URL(c.req.url).origin).replace(/\/+$/, "");
+  const { icsUrl } = await buildSignedCalendarUrls({
+    baseUrl: base,
+    group,
+    signingSecret,
+  });
   const html = renderCalendarHtml({
     group,
     households,
     shifts,
-    icsUrl: `${base}/c/${group.publicToken}.ics`,
+    icsUrl,
   });
 
-  return c.html(html, 200, { "Cache-Control": "public, max-age=60" });
+  await analytics.record({
+    eventType: "calendar_access",
+    channel: "web",
+    chatScope: "calendar",
+    rawGroupId: group.id,
+    action: "web_view",
+    status: "ok",
+  });
+
+  return new Response(html, {
+    status: 200,
+    headers: applyPrivacyHeaders(new Headers({ "Content-Type": "text/html; charset=utf-8" })),
+  });
 });
 
 // Generic signed webhook for WhatsApp Go Bridge (or any interchangeable channel bridge)
@@ -152,6 +465,15 @@ app.post("/webhook/bridge/:channel", async (c) => {
 
   const valid = await verifyHmacSha256(secret, rawBody, signature);
   if (!valid) {
+    const analytics = new AnalyticsService(c.env.DB, resolveAnalyticsSalt(c.env));
+    await analytics.record({
+      eventType: "webhook_error",
+      channel,
+      chatScope: "webhook",
+      action: "invalid_bridge_signature",
+      status: "blocked",
+      errorCode: "http_401",
+    });
     console.error(JSON.stringify({ message: "invalid_bridge_signature", channel }));
     return c.json({ error: "unauthorized" }, 401);
   }
@@ -171,14 +493,23 @@ app.post("/webhook/bridge/:channel", async (c) => {
     return c.json({ error: "adapter_not_configured", channel }, 503);
   }
 
-  const { orchestrator } = buildOrchestrator(c.env);
+  const { analytics, orchestrator } = buildOrchestrator(c.env);
   c.executionCtx.waitUntil(
-    orchestrator.handleEvent(parsedEvent, adapter).catch((err) => {
+    orchestrator.handleEvent(parsedEvent, adapter).catch(async (err) => {
+      const errorCode = sanitizeErrorCode(err);
+      await analytics.record({
+        eventType: "webhook_error",
+        channel,
+        chatScope: "webhook",
+        action: "bridge_event_processing_failed",
+        status: errorCode === "timeout" ? "timeout" : "error",
+        errorCode,
+      });
       console.error(
         JSON.stringify({
           message: "bridge_event_processing_failed",
           channel,
-          error: err instanceof Error ? err.message : String(err),
+          error_code: errorCode,
         })
       );
     })
@@ -194,6 +525,15 @@ app.post("/webhook/telegram", async (c) => {
   if (expectedSecret) {
     const ok = await timingSafeStringEqual(providedSecret, expectedSecret);
     if (!ok) {
+      const analytics = new AnalyticsService(c.env.DB, resolveAnalyticsSalt(c.env));
+      await analytics.record({
+        eventType: "webhook_error",
+        channel: "telegram",
+        chatScope: "webhook",
+        action: "invalid_telegram_secret",
+        status: "blocked",
+        errorCode: "http_401",
+      });
       return c.json({ error: "unauthorized" }, 401);
     }
   }
@@ -210,7 +550,7 @@ app.post("/webhook/telegram", async (c) => {
   }
   const mediaRef = extractTelegramMediaRef(body);
 
-  const { repo, orchestrator } = buildOrchestrator(c.env);
+  const { repo, analytics, orchestrator } = buildOrchestrator(c.env);
   const processEvent = async () => {
     try {
       if (event.type === "message") {
@@ -270,10 +610,20 @@ app.post("/webhook/telegram", async (c) => {
       await orchestrator.handleEvent(event, adapter);
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : String(err);
+      const errorCode = sanitizeErrorCode(err);
+      await analytics.record({
+        eventType: "webhook_error",
+        channel: "telegram",
+        chatScope: event.type === "message" ? (event.isGroup ? "group" : "dm") : "webhook",
+        rawUserId: event.type === "message" ? event.senderId : null,
+        action: "telegram_event_processing_failed",
+        status: errorCode === "timeout" ? "timeout" : "error",
+        errorCode,
+      });
       console.error(
         JSON.stringify({
           message: "telegram_event_processing_failed",
-          error: errorMsg,
+          error_code: errorCode,
         })
       );
       if (event.type === "message") {
