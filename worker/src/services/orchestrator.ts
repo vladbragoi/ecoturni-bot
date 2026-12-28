@@ -3522,7 +3522,7 @@ export class BotOrchestrator {
       });
     }
 
-    await this.analytics?.pruneOldEvents(90);
+    await this.analytics?.pruneOldEvents(400);
     await this.recordAnalytics({
       eventType: "cron_tick",
       channel: "cron",

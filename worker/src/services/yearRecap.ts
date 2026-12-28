@@ -12,6 +12,8 @@ import type { CondoRepository } from "../db/repository.js";
 import type { ChannelAdapter } from "../types/channel.js";
 import type { AnalyticsService } from "./analytics.js";
 
+export const RECAP_SCHEMA_VERSION = 1;
+
 const ITALIAN_MONTHS = [
   "Gennaio",
   "Febbraio",
@@ -134,6 +136,22 @@ export function formatYearEndRecapMessage(
   );
 }
 
+function buildZeroPiiSnapshotMetrics(stats: UserYearRecapStats): Record<string, unknown> {
+  return {
+    totalShifts: stats.totalShifts,
+    completedShifts: stats.completedShifts,
+    swapsAccepted: stats.swapsAccepted,
+    totalInteractions: stats.totalInteractions,
+    wasteQuestions: stats.wasteQuestions,
+    topBin: stats.topBins[0]?.binName ?? null,
+    topBinCount: stats.topBins[0]?.count ?? 0,
+    topBins: stats.topBins,
+    busiestMonthIndex: stats.busiestMonth?.monthIndex ?? null,
+    busiestMonthCount: stats.busiestMonth?.count ?? 0,
+    ecoTitle: pickEcoTitle(stats),
+  };
+}
+
 export class YearRecapService {
   constructor(
     private readonly repo: CondoRepository,
@@ -193,6 +211,17 @@ export class YearRecapService {
       hasActivity,
     };
 
+    if (!params.groupId && !params.isAutomaticYearEnd && stats.hasActivity) {
+      await this.analytics?.recordAnnualRecapSnapshot({
+        channel: params.channel,
+        rawUserId: params.externalUserId,
+        year: params.year,
+        schemaVersion: RECAP_SCHEMA_VERSION,
+        deliveryStatus: "on_demand",
+        metrics: buildZeroPiiSnapshotMetrics(stats),
+      });
+    }
+
     return {
       stats,
       message: formatYearEndRecapMessage(stats, {
@@ -234,6 +263,14 @@ export class YearRecapService {
           year: params.year,
           status: "skipped",
         });
+        await this.analytics?.recordAnnualRecapSnapshot({
+          channel: user.channel,
+          rawUserId: user.externalUserId,
+          year: params.year,
+          schemaVersion: RECAP_SCHEMA_VERSION,
+          deliveryStatus: "skipped",
+          metrics: { hasActivity: false },
+        });
         continue;
       }
 
@@ -245,6 +282,15 @@ export class YearRecapService {
         status: ok ? "sent" : "unreachable",
       });
 
+      await this.analytics?.recordAnnualRecapSnapshot({
+        channel: user.channel,
+        rawUserId: user.externalUserId,
+        year: params.year,
+        schemaVersion: RECAP_SCHEMA_VERSION,
+        deliveryStatus: ok ? "sent" : "unreachable",
+        metrics: buildZeroPiiSnapshotMetrics(stats),
+      });
+
       await this.analytics?.record({
         eventType: "year_end_recap",
         channel: user.channel,
@@ -252,6 +298,14 @@ export class YearRecapService {
         rawUserId: user.externalUserId,
         action: ok ? "recap_sent" : "recap_unreachable",
         status: ok ? "ok" : "error",
+        metadata: {
+          recap_year: params.year,
+          schema_version: RECAP_SCHEMA_VERSION,
+          total_shifts: stats.totalShifts,
+          completed_shifts: stats.completedShifts,
+          swaps_accepted: stats.swapsAccepted,
+          total_interactions: stats.totalInteractions,
+        },
       });
 
       if (ok) {

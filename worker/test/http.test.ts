@@ -29,6 +29,9 @@ function createTestEnv(): { env: Env; waitPromises: Promise<unknown>[] } {
   sqlite.exec(
     readFileSync(resolve(process.cwd(), "migrations/0005_year_end_recaps.sql"), "utf-8")
   );
+  sqlite.exec(
+    readFileSync(resolve(process.cwd(), "migrations/0006_analytics_extensible.sql"), "utf-8")
+  );
 
   const makeStmt = (sql: string, bound: unknown[] = []): D1PreparedStatement =>
     ({
@@ -846,6 +849,238 @@ describe("Separate Anonymous Analytics Dashboard & API", () => {
     expect(json.totals.uniqueGroups).toBe(1);
     expect(json.recentEvents[0]?.anonUserId).toMatch(/^u_[0-9a-f]{16}$/);
     expect(json.recentEvents[0]?.anonGroupId).toMatch(/^g_[0-9a-f]{16}$/);
+  });
+
+  it("persists sanitized metadata and permanent monthly rollups that survive raw event pruning, and serves zero-PII annual API & CSV/JSON exports", async () => {
+    const { env, waitPromises } = createTestEnv();
+    const authedEnv = {
+      ...env,
+      ANALYTICS_DASHBOARD_TOKEN: "annual-secret-token",
+    } as unknown as Env;
+    const db = (authedEnv as unknown as { DB: D1Database }).DB;
+    const repo = new CondoRepository(db);
+    const analytics = new AnalyticsService(db, "annual-secret-token");
+
+    const { group } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100999",
+      name: "Condominio Privato Alpha",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    const hh1 = await repo.createHousehold({
+      groupId: group.id,
+      label: "Famiglia Segreta Rossi",
+      participates: true,
+      rotationOrder: 0,
+    });
+    const hh2 = await repo.createHousehold({
+      groupId: group.id,
+      label: "Famiglia Segreta Verdi",
+      participates: true,
+      rotationOrder: 1,
+    });
+    await repo.replaceFutureShifts(group.id, "2026-01-01", [
+      { groupId: group.id, shiftDate: "2026-02-02", binName: "plastica", householdId: hh1.id, status: "completed", note: null },
+      { groupId: group.id, shiftDate: "2026-02-09", binName: "Plastica", householdId: hh1.id, status: "scheduled", note: null },
+      { groupId: group.id, shiftDate: "2026-03-02", binName: "carta", householdId: hh2.id, status: "completed", note: null },
+    ]);
+    const swap = await repo.createShiftSwap({
+      groupId: group.id,
+      requesterHouseholdId: hh1.id,
+      targetHouseholdId: hh2.id,
+      requesterWeekStart: "2026-02-02",
+      targetWeekStart: "2026-03-02",
+    });
+    await repo.applySwap(swap);
+
+    await analytics.record({
+      eventType: "natural_language",
+      channel: "telegram",
+      chatScope: "dm",
+      rawUserId: "555111222",
+      rawGroupId: group.id,
+      action: "future_feature_x",
+      status: "ok",
+      latencyMs: 120,
+      metadata: {
+        "Feature-Flag!": "Beta Mode",
+        score: 9.126,
+        enabled: true,
+      },
+    });
+    await analytics.record({
+      eventType: "natural_language",
+      channel: "telegram",
+      chatScope: "dm",
+      rawUserId: "555111222",
+      action: "waste_question",
+      status: "ok",
+      latencyMs: 80,
+    });
+    await analytics.recordAnnualRecapSnapshot({
+      channel: "telegram",
+      rawUserId: "555111222",
+      year: 2026,
+      schemaVersion: 2,
+      deliveryStatus: "sent",
+      metrics: {
+        totalShifts: 2,
+        completedShifts: 1,
+        ecoTitle: "Eco-Cittadino Attivo",
+        displayName: "Mario Rossi",
+        groupName: "Condominio Privato Alpha",
+      },
+    });
+    await repo.markYearEndRecapStatus({
+      channel: "telegram",
+      externalUserId: "555111222",
+      year: 2026,
+      status: "sent",
+    });
+
+    // Check raw event metadata sanitization
+    const dashBeforePrune = await analytics.getDashboardData({ hours: 8760, action: "future_feature_x" });
+    expect(dashBeforePrune.recentEvents).toHaveLength(1);
+    expect(dashBeforePrune.recentEvents[0]?.metadata).toEqual({
+      feature_flag: "beta_mode",
+      score: 9.13,
+      enabled: true,
+    });
+
+    // Simulate aging & pruning ALL raw analytics_events
+    await db
+      .prepare("UPDATE analytics_events SET created_at = datetime('now', '-500 days')")
+      .run();
+    const pruned = await analytics.pruneOldEvents(400);
+    expect(pruned).toBe(2);
+
+    // Permanent monthly rollups preserve annual counts even after raw pruning
+    const countsAfterPrune = await analytics.getUserYearInteractionCounts({
+      channel: "telegram",
+      rawUserId: "555111222",
+      year: 2026,
+    });
+    expect(countsAfterPrune).toEqual({ totalInteractions: 2, wasteQuestions: 1 });
+
+    // Unauthorized access to new endpoints returns 401
+    expect(
+      (await worker.fetch(new Request("https://ecoturni.example.com/api/analytics/annual?year=2026"), authedEnv, makeCtx(waitPromises))).status
+    ).toBe(401);
+    expect(
+      (await worker.fetch(new Request("https://ecoturni.example.com/api/analytics/export?year=2026&format=csv"), authedEnv, makeCtx(waitPromises))).status
+    ).toBe(401);
+
+    // Authorized annual report API includes rollups, future features, domain metrics, and snapshots with zero PII
+    const annualRes = await worker.fetch(
+      new Request("https://ecoturni.example.com/api/analytics/annual?year=2026", {
+        headers: { Authorization: "Bearer annual-secret-token" },
+      }),
+      authedEnv,
+      makeCtx(waitPromises)
+    );
+    expect(annualRes.status).toBe(200);
+    const annualText = await annualRes.text();
+    expect(annualText).not.toContain("555111222");
+    expect(annualText).not.toContain("Condominio Privato Alpha");
+    expect(annualText).not.toContain("Famiglia Segreta Rossi");
+    expect(annualText).not.toContain("Mario Rossi");
+    const annualJson = JSON.parse(annualText) as {
+      year: number;
+      monthlyTrend: Array<{ yearMonth: string; totalShifts: number; completedShifts: number }>;
+      featureBreakdown: Array<{ action: string; count: number }>;
+      domainMetrics: {
+        activeGroups: number;
+        activeHouseholds: number;
+        totalShifts: number;
+        completedShifts: number;
+        completionRatePct: number;
+        swapsAccepted: number;
+        topBins: Array<{ binName: string; count: number }>;
+      };
+      recapDelivery: { sent: number; snapshotsCount: number; schemaVersions: number[] };
+    };
+    expect(annualJson.year).toBe(2026);
+    expect(annualJson.monthlyTrend).toHaveLength(12);
+    expect(annualJson.monthlyTrend[1]?.totalShifts).toBe(2);
+    expect(annualJson.featureBreakdown.some((f) => f.action === "future_feature_x")).toBe(true);
+    expect(annualJson.domainMetrics.activeGroups).toBe(1);
+    expect(annualJson.domainMetrics.activeHouseholds).toBe(2);
+    expect(annualJson.domainMetrics.totalShifts).toBe(3);
+    expect(annualJson.domainMetrics.completedShifts).toBe(2);
+    expect(annualJson.domainMetrics.completionRatePct).toBe(67);
+    expect(annualJson.domainMetrics.swapsAccepted).toBe(1);
+    expect(annualJson.domainMetrics.topBins[0]).toEqual({ binName: "Plastica", count: 2 });
+    expect(annualJson.recapDelivery.sent).toBe(1);
+    expect(annualJson.recapDelivery.snapshotsCount).toBe(1);
+    expect(annualJson.recapDelivery.schemaVersions).toEqual([2]);
+
+    // CSV exports for rollups and snapshots
+    const rollupsCsvRes = await worker.fetch(
+      new Request("https://ecoturni.example.com/api/analytics/export?year=2026&dataset=rollups&format=csv", {
+        headers: { Authorization: "Bearer annual-secret-token" },
+      }),
+      authedEnv,
+      makeCtx(waitPromises)
+    );
+    expect(rollupsCsvRes.status).toBe(200);
+    expect(rollupsCsvRes.headers.get("Content-Type")).toContain("text/csv");
+    expect(rollupsCsvRes.headers.get("Content-Disposition")).toContain("ecoturni-analytics-2026-rollups.csv");
+    const rollupsCsv = await rollupsCsvRes.text();
+    expect(rollupsCsv).toContain("year_month,event_type,action,channel");
+    expect(rollupsCsv).toContain("future_feature_x");
+    expect(rollupsCsv).not.toContain("555111222");
+
+    const snapshotsCsvRes = await worker.fetch(
+      new Request("https://ecoturni.example.com/api/analytics/export?year=2026&dataset=snapshots&format=csv", {
+        headers: { Authorization: "Bearer annual-secret-token" },
+      }),
+      authedEnv,
+      makeCtx(waitPromises)
+    );
+    expect(snapshotsCsvRes.status).toBe(200);
+    const snapshotsCsv = await snapshotsCsvRes.text();
+    expect(snapshotsCsv).toContain("recap_year,anon_user_id,channel,schema_version,delivery_status");
+    expect(snapshotsCsv).toContain("Eco-Cittadino Attivo");
+    expect(snapshotsCsv).not.toContain("Mario Rossi");
+    expect(snapshotsCsv).not.toContain("Condominio Privato Alpha");
+
+    // Full JSON export
+    const allJsonRes = await worker.fetch(
+      new Request("https://ecoturni.example.com/api/analytics/export?year=2026&dataset=all&format=json", {
+        headers: { Authorization: "Bearer annual-secret-token" },
+      }),
+      authedEnv,
+      makeCtx(waitPromises)
+    );
+    expect(allJsonRes.status).toBe(200);
+    const allJson = (await allJsonRes.json()) as {
+      rollups: unknown[];
+      snapshots: unknown[];
+      summary: { year: number };
+    };
+    expect(allJson.summary.year).toBe(2026);
+    expect(allJson.rollups.length).toBeGreaterThanOrEqual(2);
+    expect(allJson.snapshots).toHaveLength(1);
+
+    // Dashboard HTML renders annual section & export links with zero <script>
+    const htmlRes = await worker.fetch(
+      new Request("https://ecoturni.example.com/admin/analytics?year=2026", {
+        headers: { Authorization: "Bearer annual-secret-token" },
+      }),
+      authedEnv,
+      makeCtx(waitPromises)
+    );
+    expect(htmlRes.status).toBe(200);
+    const html = await htmlRes.text();
+    expect(html).toContain("Analisi Annuale, Riepiloghi &amp; Feature (2026)");
+    expect(html).toContain("Export Rollup CSV");
+    expect(html).toContain("Export Snapshot CSV");
+    expect(html).toContain("Export Completo JSON");
+    expect(html).toContain("future_feature_x");
+    expect(html).toContain("schema v2");
+    expect(html).not.toContain("<script>");
+    expect(html).not.toContain("Condominio Privato Alpha");
   });
 });
 

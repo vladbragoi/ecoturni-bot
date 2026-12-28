@@ -19,7 +19,11 @@ import {
   parseProviderOrder,
   type WorkersAiRunner,
 } from "./llm/router.js";
-import { AnalyticsService, sanitizeErrorCode } from "./services/analytics.js";
+import {
+  AnalyticsService,
+  formatAnnualExportCsv,
+  sanitizeErrorCode,
+} from "./services/analytics.js";
 import { BotOrchestrator } from "./services/orchestrator.js";
 import type { ChannelAdapter, ChannelWebhookEvent } from "./types/channel.js";
 import { validateBridgeEvent } from "./types/validators.js";
@@ -260,27 +264,39 @@ app.get("/admin/analytics", async (c) => {
   }
 
   const hoursRaw = Number.parseInt(c.req.query("hours") ?? "168", 10);
-  const hours = Number.isFinite(hoursRaw) ? Math.min(2160, Math.max(1, hoursRaw)) : 168;
+  const hours = Number.isFinite(hoursRaw) ? Math.min(8760, Math.max(1, hoursRaw)) : 168;
+  const currentYear = new Date().getUTCFullYear();
+  const yearRaw = Number.parseInt(c.req.query("year") ?? String(currentYear), 10);
+  const year =
+    Number.isFinite(yearRaw) && yearRaw >= 2020 && yearRaw <= 2100 ? yearRaw : currentYear;
   const statusFilter = c.req.query("status") || undefined;
   const eventTypeFilter = c.req.query("event_type") || undefined;
+  const actionFilter = c.req.query("action") || undefined;
   const anonUserFilter = c.req.query("anon_user_id") || undefined;
   const anonGroupFilter = c.req.query("anon_group_id") || undefined;
 
   const analytics = new AnalyticsService(c.env.DB, resolveAnalyticsSalt(c.env));
-  const data = await analytics.getDashboardData({
-    hours,
-    status: statusFilter,
-    eventType: eventTypeFilter,
-    anonUserId: anonUserFilter,
-    anonGroupId: anonGroupFilter,
-    limit: 50,
-  });
+  const [data, annual] = await Promise.all([
+    analytics.getDashboardData({
+      hours,
+      status: statusFilter,
+      eventType: eventTypeFilter,
+      action: actionFilter,
+      anonUserId: anonUserFilter,
+      anonGroupId: anonGroupFilter,
+      limit: 50,
+    }),
+    analytics.getAnnualAnalytics({ year }),
+  ]);
 
   const html = renderAnalyticsDashboardHtml({
     data,
+    annual,
+    selectedYear: year,
     hours,
     statusFilter,
     eventTypeFilter,
+    actionFilter,
     anonUserFilter,
     anonGroupFilter,
   });
@@ -314,7 +330,7 @@ app.get("/api/analytics", async (c) => {
   }
 
   const hoursRaw = Number.parseInt(c.req.query("hours") ?? "168", 10);
-  const hours = Number.isFinite(hoursRaw) ? Math.min(2160, Math.max(1, hoursRaw)) : 168;
+  const hours = Number.isFinite(hoursRaw) ? Math.min(8760, Math.max(1, hoursRaw)) : 168;
   const limitRaw = Number.parseInt(c.req.query("limit") ?? "50", 10);
   const limit = Number.isFinite(limitRaw) ? Math.min(100, Math.max(1, limitRaw)) : 50;
 
@@ -323,6 +339,7 @@ app.get("/api/analytics", async (c) => {
     hours,
     status: c.req.query("status") || undefined,
     eventType: c.req.query("event_type") || undefined,
+    action: c.req.query("action") || undefined,
     anonUserId: c.req.query("anon_user_id") || undefined,
     anonGroupId: c.req.query("anon_group_id") || undefined,
     limit,
@@ -331,6 +348,109 @@ app.get("/api/analytics", async (c) => {
   return new Response(JSON.stringify(data), {
     status: 200,
     headers: applyPrivacyHeaders(new Headers({ "Content-Type": "application/json; charset=utf-8" })),
+  });
+});
+
+app.get("/api/analytics/annual", async (c) => {
+  const auth = await authenticateAnalyticsRequest({
+    env: c.env,
+    authHeader: c.req.header("Authorization"),
+    tokenHeader: c.req.header("X-Analytics-Token"),
+    cookieHeader: c.req.header("Cookie"),
+    queryToken: c.req.query("token"),
+  });
+
+  if (auth.status === 503) {
+    return new Response(JSON.stringify({ error: "analytics_not_configured" }), {
+      status: 503,
+      headers: applyPrivacyHeaders(new Headers({ "Content-Type": "application/json; charset=utf-8" })),
+    });
+  }
+  if (auth.status === 401) {
+    return new Response(JSON.stringify({ error: "unauthorized" }), {
+      status: 401,
+      headers: applyPrivacyHeaders(new Headers({ "Content-Type": "application/json; charset=utf-8" })),
+    });
+  }
+
+  const currentYear = new Date().getUTCFullYear();
+  const yearRaw = Number.parseInt(c.req.query("year") ?? String(currentYear), 10);
+  const year =
+    Number.isFinite(yearRaw) && yearRaw >= 2020 && yearRaw <= 2100 ? yearRaw : currentYear;
+
+  const analytics = new AnalyticsService(c.env.DB, resolveAnalyticsSalt(c.env));
+  const report = await analytics.getAnnualAnalytics({ year });
+
+  return new Response(JSON.stringify(report), {
+    status: 200,
+    headers: applyPrivacyHeaders(new Headers({ "Content-Type": "application/json; charset=utf-8" })),
+  });
+});
+
+app.get("/api/analytics/export", async (c) => {
+  const auth = await authenticateAnalyticsRequest({
+    env: c.env,
+    authHeader: c.req.header("Authorization"),
+    tokenHeader: c.req.header("X-Analytics-Token"),
+    cookieHeader: c.req.header("Cookie"),
+    queryToken: c.req.query("token"),
+  });
+
+  if (auth.status === 503) {
+    return new Response(JSON.stringify({ error: "analytics_not_configured" }), {
+      status: 503,
+      headers: applyPrivacyHeaders(new Headers({ "Content-Type": "application/json; charset=utf-8" })),
+    });
+  }
+  if (auth.status === 401) {
+    return new Response(JSON.stringify({ error: "unauthorized" }), {
+      status: 401,
+      headers: applyPrivacyHeaders(new Headers({ "Content-Type": "application/json; charset=utf-8" })),
+    });
+  }
+
+  const currentYear = new Date().getUTCFullYear();
+  const yearRaw = Number.parseInt(c.req.query("year") ?? String(currentYear), 10);
+  const year =
+    Number.isFinite(yearRaw) && yearRaw >= 2020 && yearRaw <= 2100 ? yearRaw : currentYear;
+
+  const rawDataset = (c.req.query("dataset") ?? "all").toLowerCase();
+  const dataset =
+    rawDataset === "rollups" || rawDataset === "snapshots" ? rawDataset : "all";
+  const format = (c.req.query("format") ?? "json").toLowerCase() === "csv" ? "csv" : "json";
+
+  const analytics = new AnalyticsService(c.env.DB, resolveAnalyticsSalt(c.env));
+  const exportData = await analytics.exportAnnualDataset({ year });
+
+  if (format === "csv") {
+    const csvDataset = dataset === "snapshots" ? "snapshots" : "rollups";
+    const csv = formatAnnualExportCsv(exportData, csvDataset);
+    return new Response(csv, {
+      status: 200,
+      headers: applyPrivacyHeaders(
+        new Headers({
+          "Content-Type": "text/csv; charset=utf-8",
+          "Content-Disposition": `attachment; filename="ecoturni-analytics-${year}-${csvDataset}.csv"`,
+        })
+      ),
+    });
+  }
+
+  const payload =
+    dataset === "rollups"
+      ? { year, generatedAtIso: exportData.generatedAtIso, rollups: exportData.rollups }
+      : dataset === "snapshots"
+        ? { year, generatedAtIso: exportData.generatedAtIso, snapshots: exportData.snapshots }
+        : exportData;
+
+  return new Response(JSON.stringify(payload, null, 2), {
+    status: 200,
+    headers: applyPrivacyHeaders(
+      new Headers({
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Disposition": `attachment; filename="ecoturni-analytics-${year}-${dataset}.json"`,
+      })
+    ),
   });
 });
 

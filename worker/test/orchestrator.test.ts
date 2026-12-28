@@ -27,6 +27,9 @@ function createInMemoryD1(): D1Database {
   sqlite.exec(
     readFileSync(resolve(process.cwd(), "migrations/0005_year_end_recaps.sql"), "utf-8")
   );
+  sqlite.exec(
+    readFileSync(resolve(process.cwd(), "migrations/0006_analytics_extensible.sql"), "utf-8")
+  );
 
   const makeStmt = (sql: string, bound: unknown[] = []): D1PreparedStatement => {
     const stmtObj = {
@@ -3649,6 +3652,46 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     const tick2 = await orch.runScheduledTick(() => fakeAdapter, recapTime);
     expect(tick2.yearEndRecapsSent).toBe(0);
     expect(dmAttempts).toBe(2); // only the original u-active + u-unreach attempts
+
+    // Verify durable versioned zero-PII snapshots recorded for sent, unreachable, and skipped
+    const annual = await analytics.getAnnualAnalytics({ year: 2026 });
+    expect(annual.recapDelivery.sent).toBe(1);
+    expect(annual.recapDelivery.unreachable).toBe(1);
+    expect(annual.recapDelivery.skipped).toBe(1);
+    expect(annual.recapDelivery.snapshotsCount).toBe(3);
+    expect(annual.recapDelivery.schemaVersions).toEqual([1]);
+    const serializedSnapshots = JSON.stringify(annual.snapshotsPreview);
+    expect(serializedSnapshots).not.toContain("Condominio Segreto 2026");
+    expect(serializedSnapshots).not.toContain("Famiglia Paolo");
+    expect(serializedSnapshots).not.toContain("u-active");
+
+    // On-demand /riepilogo after automatic send must NOT downgrade delivery_status from 'sent' to 'on_demand'
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "dm-recap-after-sent",
+        chatId: "u-active",
+        isGroup: false,
+        senderId: "u-active",
+        senderName: "Mario",
+        text: "/riepilogo 2026",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: recapTime.toISOString(),
+      },
+      fakeAdapter,
+      recapTime
+    );
+    const annualAfter = await analytics.getAnnualAnalytics({ year: 2026 });
+    const sentSnapshots = annualAfter.snapshotsPreview.filter((s) => s.deliveryStatus === "sent");
+    expect(sentSnapshots).toHaveLength(1);
+    expect(sentSnapshots[0]?.metrics).toMatchObject({
+      totalShifts: 3,
+      completedShifts: 2,
+      topBin: "Plastica",
+    });
+    expect(JSON.stringify(sentSnapshots[0]?.metrics)).not.toContain("Mario");
   });
 
   it("serves on-demand /riepilogo and natural-language year_recap safely in DM and strictly scoped per group in group chats", async () => {
