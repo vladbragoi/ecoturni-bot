@@ -36,7 +36,12 @@ import { validateExistingCalendar } from "../types/validators.js";
 import { CensusService } from "./census.js";
 import { OnboardingService } from "./onboarding.js";
 import { SwapService, formatInGroupMention } from "./swaps.js";
-import { AnalyticsService, sanitizeErrorCode } from "./analytics.js";
+import { AdminAuthService } from "./adminAuth.js";
+import {
+  AnalyticsService,
+  sanitizeErrorCode,
+  type AnalyticsMetadata,
+} from "./analytics.js";
 import { YearRecapService } from "./yearRecap.js";
 import { buildSignedCalendarUrls } from "../web/calendarAuth.js";
 
@@ -416,7 +421,8 @@ export class BotOrchestrator {
     private readonly repo: CondoRepository,
     private readonly llm: LLMClient,
     private readonly cfg: OrchestratorConfig,
-    private readonly analytics?: AnalyticsService
+    private readonly analytics?: AnalyticsService,
+    private readonly adminAuth?: AdminAuthService
   ) {
     this.census = new CensusService(repo, llm);
     this.onboarding = new OnboardingService(repo, llm);
@@ -509,6 +515,7 @@ export class BotOrchestrator {
     status?: "ok" | "error" | "blocked" | "not_found" | "timeout";
     latencyMs?: number | null;
     errorCode?: string | null;
+    metadata?: AnalyticsMetadata | null;
   }): Promise<void> {
     if (!this.analytics) return;
     await this.analytics.record(params);
@@ -572,6 +579,80 @@ export class BotOrchestrator {
     now: Date
   ): Promise<void> {
     const startedAt = Date.now();
+    const trimmedDm = event.text.trim();
+
+    if (/^\/(admin|analytics)(?:@\w+)?(?:\s|$)/i.test(trimmedDm)) {
+      if (!this.adminAuth || !this.adminAuth.isConfigured()) {
+        await this.recordAnalytics({
+          eventType: "privacy_blocked",
+          channel: event.channel,
+          chatScope: "dm",
+          rawUserId: event.senderId,
+          action: "cmd_admin_unconfigured",
+          status: "blocked",
+          latencyMs: Date.now() - startedAt,
+        });
+        await adapter.sendDirectMessage(
+          event.senderId,
+          "⛔ Accesso amministrativo non configurato."
+        );
+        return;
+      }
+
+      const authCheck = this.adminAuth.authorize(
+        event.channel,
+        event.senderId,
+        event.senderHandle
+      );
+      if (!authCheck.authorized) {
+        await this.recordAnalytics({
+          eventType: "privacy_blocked",
+          channel: event.channel,
+          chatScope: "dm",
+          rawUserId: event.senderId,
+          action: "cmd_admin_unauthorized",
+          status: "blocked",
+          latencyMs: Date.now() - startedAt,
+        });
+        await adapter.sendDirectMessage(
+          event.senderId,
+          "⛔ Accesso non autorizzato."
+        );
+        return;
+      }
+
+      const link = await this.adminAuth.issueMagicLink({
+        channel: event.channel,
+        senderId: event.senderId,
+        nowMs: now.getTime(),
+      });
+      await this.recordAnalytics({
+        eventType: "admin_auth",
+        channel: event.channel,
+        chatScope: "dm",
+        rawUserId: event.senderId,
+        action: "magic_link_issued",
+        status: "ok",
+        latencyMs: Date.now() - startedAt,
+        metadata: { matched_by: authCheck.matchedBy },
+      });
+
+      const idTip =
+        authCheck.matchedBy === "telegram_username"
+          ? `\n\n💡 *Sicurezza extra:* il tuo Telegram User ID immutabile è \`${event.senderId}\`. Per bloccare l'accesso anche in caso di cambio username, puoi impostarlo nel secret \`ADMIN_TELEGRAM_USER_IDS\`.`
+          : "";
+
+      await adapter.sendDirectMessage(
+        event.senderId,
+        `🔐 *Accesso Admin EcoTurni (Magic Link)*\n\n` +
+          `Apri questo link *monouso* entro *${link.expiresInMinutes} minuti* per accedere alla dashboard analytics (sessione sicura valida 8 ore):\n\n` +
+          `${link.url}\n\n` +
+          `Non condividere questo link con nessuno.` +
+          idTip
+      );
+      return;
+    }
+
     const memberships = await this.repo.findMembersByExternalUserAcrossGroups(
       event.senderId,
       event.channel
@@ -601,7 +682,6 @@ export class BotOrchestrator {
     );
     const target = censusTarget ?? memberships[0]!;
     const { group } = target;
-    const trimmedDm = event.text.trim();
     const dmWasteCtx = this.resolveDmWasteContext(memberships);
 
     if (trimmedDm.startsWith("/")) {
@@ -1133,6 +1213,10 @@ export class BotOrchestrator {
         );
       }
       return this.formatCalendarLinks(group, now);
+    }
+
+    if (cmd === "/admin" || cmd === "/analytics") {
+      return "🔒 L'accesso amministrativo è disponibile solo in chat privata con il bot.";
     }
 
     if (cmd === "/riepilogo" || cmd === "/wrapped") {
@@ -3523,6 +3607,7 @@ export class BotOrchestrator {
     }
 
     await this.analytics?.pruneOldEvents(400);
+    await this.adminAuth?.pruneExpiredMagicLinks();
     await this.recordAnalytics({
       eventType: "cron_tick",
       channel: "cron",

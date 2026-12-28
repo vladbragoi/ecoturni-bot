@@ -706,6 +706,9 @@ export function renderAnalyticsDashboardHtml(params: {
         <span class="pill-sep">|</span>
         <a class="pill" href="${escapeHtml(apiUrl)}">JSON API</a>
         ${activeChips.join("")}
+        <form method="post" action="/admin/logout" style="display:inline;margin-inline-start:auto;">
+          <button type="submit" class="pill" style="cursor:pointer;">Esci</button>
+        </form>
       </nav>
       <p class="meta">Aggiornato: <code>${escapeHtml(data.generatedAtIso)}</code> · Retention raw: 400 giorni · Rollup mensili e snapshot annuali: permanenti · Finestra: ultime ${data.windowHours} ore.</p>
     </header>
@@ -951,7 +954,10 @@ export function renderAnalyticsDashboardHtml(params: {
 </html>`;
 }
 
-export function renderAnalyticsUnauthorizedHtml(): string {
+export function renderAnalyticsUnauthorizedHtml(customMessage?: string): string {
+  const alertHtml = customMessage
+    ? `<p class="privacy-banner" style="margin-top:0.85rem;">${escapeHtml(customMessage)}</p>`
+    : "";
   return `<!DOCTYPE html>
 <html lang="it">
 <head>
@@ -962,7 +968,7 @@ export function renderAnalyticsUnauthorizedHtml(): string {
   <title>EcoTurni — Accesso Analytics Protetto</title>
   <style>${baseStyles()}
     .auth-wrap { min-height: 100vh; display: grid; place-items: center; padding: 1.5rem; }
-    .auth-card { max-width: 30rem; width: 100%; background: var(--surface); border: 1px solid var(--border); border-radius: 1rem; padding: 1.5rem; }
+    .auth-card { max-width: 32rem; width: 100%; background: var(--surface); border: 1px solid var(--border); border-radius: 1rem; padding: 1.5rem; }
   </style>
 </head>
 <body>
@@ -970,9 +976,14 @@ export function renderAnalyticsUnauthorizedHtml(): string {
     <main class="auth-card">
       <p class="eyebrow">🔐 Accesso Riservato</p>
       <h1>Dashboard Analytics Protetta</h1>
-      <p class="meta" style="margin-top:0.65rem;font-size:0.9rem;">
-        Fornisci il token amministrativo tramite header <code>Authorization: Bearer &lt;token&gt;</code>,
-        <code>X-Analytics-Token</code> oppure parametro iniziale <code>?token=&lt;token&gt;</code>.
+      ${alertHtml}
+      <p class="meta" style="margin-top:0.75rem;font-size:0.92rem;color:var(--text);">
+        <strong>Accesso rapido senza password (Magic Link):</strong><br />
+        Scrivi <code>/admin</code> in chat privata al bot su Telegram (o WhatsApp) con un account autorizzato per ricevere un link monouso valido 5 minuti.
+      </p>
+      <p class="meta" style="margin-top:0.75rem;font-size:0.82rem;">
+        In alternativa, per automazioni API è supportato il token amministrativo tramite header
+        <code>Authorization: Bearer &lt;token&gt;</code> o <code>X-Analytics-Token</code>.
       </p>
     </main>
   </div>

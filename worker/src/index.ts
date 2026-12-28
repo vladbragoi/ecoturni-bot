@@ -20,6 +20,12 @@ import {
   type WorkersAiRunner,
 } from "./llm/router.js";
 import {
+  ADMIN_SESSION_COOKIE_NAME,
+  ADMIN_SESSION_TTL_SECONDS,
+  AdminAuthService,
+  parseAdminAllowlist,
+} from "./services/adminAuth.js";
+import {
   AnalyticsService,
   formatAnnualExportCsv,
   sanitizeErrorCode,
@@ -52,6 +58,10 @@ export interface WorkerSecrets {
   ANALYTICS_DASHBOARD_TOKEN?: string;
   ANALYTICS_SALT?: string;
   CALENDAR_SIGNING_SECRET?: string;
+  ADMIN_TELEGRAM_USER_IDS?: string;
+  ADMIN_TELEGRAM_USERNAMES?: string;
+  ADMIN_WHATSAPP_NUMBERS?: string;
+  ADMIN_SESSION_SECRET?: string;
   AI?: WorkersAiRunner;
   WORKERS_AI_MODEL?: string;
   WORKERS_AI_TEXT_MODEL?: string;
@@ -87,6 +97,26 @@ function resolveAnalyticsSalt(env: AppEnv): string {
   ).trim();
 }
 
+function resolveAdminSessionSecret(env: AppEnv): string {
+  return (
+    env.ADMIN_SESSION_SECRET ||
+    env.CALENDAR_SIGNING_SECRET ||
+    env.TELEGRAM_WEBHOOK_SECRET ||
+    env.BRIDGE_SHARED_SECRET ||
+    env.ANALYTICS_DASHBOARD_TOKEN ||
+    ""
+  ).trim();
+}
+
+function buildAdminAuth(env: AppEnv): AdminAuthService {
+  return new AdminAuthService(env.DB, {
+    publicBaseUrl: env.PUBLIC_BASE_URL || "http://localhost:8787",
+    sessionSecret: resolveAdminSessionSecret(env),
+    analyticsSalt: resolveAnalyticsSalt(env),
+    allowlist: parseAdminAllowlist(env),
+  });
+}
+
 function readCookieValue(cookieHeader: string | undefined, name: string): string | null {
   if (!cookieHeader) return null;
   for (const part of cookieHeader.split(";")) {
@@ -102,14 +132,27 @@ function readCookieValue(cookieHeader: string | undefined, name: string): string
 
 async function authenticateAnalyticsRequest(params: {
   env: AppEnv;
+  adminAuth: AdminAuthService;
   authHeader?: string;
   tokenHeader?: string;
   cookieHeader?: string;
   queryToken?: string;
 }): Promise<{ status: 200; fromQuery: boolean } | { status: 401 | 503 }> {
   const expected = params.env.ANALYTICS_DASHBOARD_TOKEN?.trim() ?? "";
-  if (!expected) {
+  const magicConfigured = params.adminAuth.isConfigured();
+  if (!expected && !magicConfigured) {
     return { status: 503 };
+  }
+
+  // 1) Passwordless admin session cookie issued via one-time /admin magic link
+  const sessionCookie = readCookieValue(params.cookieHeader, ADMIN_SESSION_COOKIE_NAME);
+  if (sessionCookie && (await params.adminAuth.verifySessionCookie(sessionCookie))) {
+    return { status: 200, fromQuery: false };
+  }
+
+  // 2) Optional legacy/API static token fallback (only when ANALYTICS_DASHBOARD_TOKEN is set)
+  if (!expected) {
+    return { status: 401 };
   }
 
   let candidate = "";
@@ -147,10 +190,12 @@ function applyPrivacyHeaders(headers: Headers): Headers {
 function buildOrchestrator(env: AppEnv): {
   repo: CondoRepository;
   analytics: AnalyticsService;
+  adminAuth: AdminAuthService;
   orchestrator: BotOrchestrator;
 } {
   const repo = new CondoRepository(env.DB);
   const analytics = new AnalyticsService(env.DB, resolveAnalyticsSalt(env));
+  const adminAuth = buildAdminAuth(env);
   const llm = new FreeLLMRouter({
     geminiApiKey: env.GEMINI_API_KEY,
     geminiModel: env.GEMINI_MODEL,
@@ -184,9 +229,10 @@ function buildOrchestrator(env: AppEnv): {
       censusDmsPerTick: Math.max(1, Number.parseInt(env.CENSUS_DMS_PER_TICK || "3", 10) || 3),
       calendarSigningSecret: resolveCalendarSigningSecret(env),
     },
-    analytics
+    analytics,
+    adminAuth
   );
-  return { repo, analytics, orchestrator };
+  return { repo, analytics, adminAuth, orchestrator };
 }
 
 function resolveAdapter(channel: string, env: AppEnv): ChannelAdapter | null {
@@ -223,10 +269,80 @@ app.get("/health", async (c) => {
   });
 });
 
+// Passwordless one-time magic link redemption (/admin/login?m=<64hex>)
+app.get("/admin/login", async (c) => {
+  const adminAuth = buildAdminAuth(c.env);
+  if (!adminAuth.isConfigured()) {
+    return new Response(
+      "Accesso amministrativo Magic Link non configurato.",
+      {
+        status: 503,
+        headers: applyPrivacyHeaders(new Headers({ "Content-Type": "text/plain; charset=utf-8" })),
+      }
+    );
+  }
+
+  const analytics = new AnalyticsService(c.env.DB, resolveAnalyticsSalt(c.env));
+  const token = c.req.query("m")?.trim() ?? "";
+  const result = await adminAuth.redeemMagicLink(token);
+
+  if (!result.ok) {
+    await analytics.record({
+      eventType: "admin_auth",
+      channel: "web",
+      chatScope: "admin",
+      action: "magic_link_invalid",
+      status: "blocked",
+      errorCode: result.reason,
+    });
+    return new Response(
+      renderAnalyticsUnauthorizedHtml(
+        "Link monouso non valido, già utilizzato o scaduto. Scrivi /admin in chat privata al bot per generarne uno nuovo."
+      ),
+      {
+        status: 401,
+        headers: applyPrivacyHeaders(new Headers({ "Content-Type": "text/html; charset=utf-8" })),
+      }
+    );
+  }
+
+  await analytics.record({
+    eventType: "admin_auth",
+    channel: "web",
+    chatScope: "admin",
+    anonUserId: result.anonAdminId,
+    action: "magic_link_redeemed",
+    status: "ok",
+  });
+
+  const headers = applyPrivacyHeaders(
+    new Headers({
+      Location: "/admin/analytics",
+      "Set-Cookie": `${ADMIN_SESSION_COOKIE_NAME}=${encodeURIComponent(result.sessionCookieValue)}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${ADMIN_SESSION_TTL_SECONDS}`,
+    })
+  );
+  return new Response(null, { status: 302, headers });
+});
+
+app.post("/admin/logout", async () => {
+  const headers = applyPrivacyHeaders(new Headers({ Location: "/admin/analytics" }));
+  headers.append(
+    "Set-Cookie",
+    `${ADMIN_SESSION_COOKIE_NAME}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0`
+  );
+  headers.append(
+    "Set-Cookie",
+    "ecoturni_analytics_token=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0"
+  );
+  return new Response(null, { status: 302, headers });
+});
+
 // Separate authenticated anonymous analytics & debugging dashboard
 app.get("/admin/analytics", async (c) => {
+  const adminAuth = buildAdminAuth(c.env);
   const auth = await authenticateAnalyticsRequest({
     env: c.env,
+    adminAuth,
     authHeader: c.req.header("Authorization"),
     tokenHeader: c.req.header("X-Analytics-Token"),
     cookieHeader: c.req.header("Cookie"),
@@ -235,7 +351,7 @@ app.get("/admin/analytics", async (c) => {
 
   if (auth.status === 503) {
     return new Response(
-      "Dashboard analytics non configurata: imposta ANALYTICS_DASHBOARD_TOKEN.",
+      "Dashboard analytics non configurata: imposta ADMIN_TELEGRAM_USER_IDS / ADMIN_TELEGRAM_USERNAMES oppure ANALYTICS_DASHBOARD_TOKEN.",
       {
         status: 503,
         headers: applyPrivacyHeaders(new Headers({ "Content-Type": "text/plain; charset=utf-8" })),
@@ -308,8 +424,10 @@ app.get("/admin/analytics", async (c) => {
 });
 
 app.get("/api/analytics", async (c) => {
+  const adminAuth = buildAdminAuth(c.env);
   const auth = await authenticateAnalyticsRequest({
     env: c.env,
+    adminAuth,
     authHeader: c.req.header("Authorization"),
     tokenHeader: c.req.header("X-Analytics-Token"),
     cookieHeader: c.req.header("Cookie"),
@@ -352,8 +470,10 @@ app.get("/api/analytics", async (c) => {
 });
 
 app.get("/api/analytics/annual", async (c) => {
+  const adminAuth = buildAdminAuth(c.env);
   const auth = await authenticateAnalyticsRequest({
     env: c.env,
+    adminAuth,
     authHeader: c.req.header("Authorization"),
     tokenHeader: c.req.header("X-Analytics-Token"),
     cookieHeader: c.req.header("Cookie"),
@@ -388,8 +508,10 @@ app.get("/api/analytics/annual", async (c) => {
 });
 
 app.get("/api/analytics/export", async (c) => {
+  const adminAuth = buildAdminAuth(c.env);
   const auth = await authenticateAnalyticsRequest({
     env: c.env,
+    adminAuth,
     authHeader: c.req.header("Authorization"),
     tokenHeader: c.req.header("X-Analytics-Token"),
     cookieHeader: c.req.header("Cookie"),

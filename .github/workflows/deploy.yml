@@ -85,4 +85,8 @@ jobs:
           TELEGRAM_BOT_USERNAME: ${{ vars.TELEGRAM_BOT_USERNAME || '' }}
           ANALYTICS_DASHBOARD_TOKEN: ${{ secrets.ANALYTICS_DASHBOARD_TOKEN }}
           CALENDAR_SIGNING_SECRET: ${{ secrets.CALENDAR_SIGNING_SECRET }}
+          ADMIN_TELEGRAM_USER_IDS: ${{ secrets.ADMIN_TELEGRAM_USER_IDS }}
+          ADMIN_TELEGRAM_USERNAMES: ${{ secrets.ADMIN_TELEGRAM_USERNAMES }}
+          ADMIN_WHATSAPP_NUMBERS: ${{ secrets.ADMIN_WHATSAPP_NUMBERS }}
+          ADMIN_SESSION_SECRET: ${{ secrets.ADMIN_SESSION_SECRET }}
         run: bash scripts/deploy.sh --skip-infra

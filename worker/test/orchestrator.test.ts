@@ -30,6 +30,9 @@ function createInMemoryD1(): D1Database {
   sqlite.exec(
     readFileSync(resolve(process.cwd(), "migrations/0006_analytics_extensible.sql"), "utf-8")
   );
+  sqlite.exec(
+    readFileSync(resolve(process.cwd(), "migrations/0007_admin_magic_links.sql"), "utf-8")
+  );
 
   const makeStmt = (sql: string, bound: unknown[] = []): D1PreparedStatement => {
     const stmtObj = {

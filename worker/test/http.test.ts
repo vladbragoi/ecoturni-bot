@@ -32,6 +32,9 @@ function createTestEnv(): { env: Env; waitPromises: Promise<unknown>[] } {
   sqlite.exec(
     readFileSync(resolve(process.cwd(), "migrations/0006_analytics_extensible.sql"), "utf-8")
   );
+  sqlite.exec(
+    readFileSync(resolve(process.cwd(), "migrations/0007_admin_magic_links.sql"), "utf-8")
+  );
 
   const makeStmt = (sql: string, bound: unknown[] = []): D1PreparedStatement =>
     ({
@@ -1112,4 +1115,221 @@ describe("TelegramAdapter reply_to_message_id and inline mentions", () => {
     }
   });
 });
+
+describe("Passwordless Admin Magic Link Auth (Telegram & WhatsApp)", () => {
+  it("issues one-time magic links in DM for Telegram username/ID and WhatsApp number, blocks unauthorized & group requests, redeems once without static token, and supports logout", async () => {
+    const { env, waitPromises } = createTestEnv();
+    const magicEnv = {
+      ...env,
+      PUBLIC_BASE_URL: "https://ecoturni.example.com",
+      TELEGRAM_BOT_TOKEN: "dummy-tg-token",
+      TELEGRAM_WEBHOOK_SECRET: "tg-webhook-secret",
+      ADMIN_TELEGRAM_USERNAMES: "@Admin_User_Test",
+      ADMIN_WHATSAPP_NUMBERS: "+39 000 123 4567",
+      ADMIN_SESSION_SECRET: "session-signing-secret-xyz",
+    } as unknown as Env;
+
+    const { BotOrchestrator } = await import("../src/services/orchestrator.js");
+    const { AdminAuthService, parseAdminAllowlist } = await import(
+      "../src/services/adminAuth.js"
+    );
+    const { FreeLLMRouter } = await import("../src/llm/router.js");
+
+    const db = (magicEnv as unknown as { DB: D1Database }).DB;
+    const repo = new CondoRepository(db);
+    const analytics = new AnalyticsService(db, "magic-test-salt");
+    const adminAuth = new AdminAuthService(db, {
+      publicBaseUrl: "https://ecoturni.example.com",
+      sessionSecret: "session-signing-secret-xyz",
+      analyticsSalt: "magic-test-salt",
+      allowlist: parseAdminAllowlist({
+        ADMIN_TELEGRAM_USERNAMES: "@Admin_User_Test",
+        ADMIN_WHATSAPP_NUMBERS: "+39 000 123 4567",
+      }),
+    });
+    const orch = new BotOrchestrator(
+      repo,
+      new FreeLLMRouter({}),
+      {
+        defaultTimezone: "Europe/Rome",
+        defaultReminderTime: "09:00",
+        publicBaseUrl: "https://ecoturni.example.com",
+        censusDmsPerTick: 2,
+      },
+      analytics,
+      adminAuth
+    );
+
+    const dms: Array<{ userId: string; text: string }> = [];
+    const groupMsgs: Array<{ chatId: string; text: string }> = [];
+    const adapter = {
+      channel: "telegram" as const,
+      async sendMessage(msg: { chatId: string; text: string }) {
+        groupMsgs.push({ chatId: msg.chatId, text: msg.text });
+        return true;
+      },
+      async sendDirectMessage(userId: string, text: string) {
+        dms.push({ userId, text });
+        return true;
+      },
+      async fetchGroupParticipants() {
+        return [];
+      },
+    };
+
+    const now = new Date("2026-12-28T10:00:00.000Z");
+
+    // 1. Authorized Telegram username (case-insensitive) gets magic link even with ZERO groups in DB
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "1",
+        chatId: "777001",
+        isGroup: false,
+        senderId: "777001",
+        senderName: "Admin Synthetic",
+        senderHandle: "admin_user_test",
+        text: "/admin",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      adapter,
+      now
+    );
+    expect(dms).toHaveLength(1);
+    const tgReply = dms[0]!.text;
+    expect(tgReply).toContain("https://ecoturni.example.com/admin/login?m=");
+    expect(tgReply).toContain("ADMIN_TELEGRAM_USER_IDS");
+    expect(tgReply).toContain("777001");
+    const tokenMatch = tgReply.match(/\/admin\/login\?m=([0-9a-f]{64})/);
+    expect(tokenMatch).not.toBeNull();
+    const magicToken = tokenMatch![1]!;
+
+    // 2. Authorized WhatsApp number gets magic link in DM
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "2",
+        chatId: "390001234567@s.whatsapp.net",
+        isGroup: false,
+        senderId: "390001234567@s.whatsapp.net",
+        senderName: "WA Admin",
+        senderHandle: "390001234567",
+        text: "/admin",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      { ...adapter, channel: "whatsapp" },
+      now
+    );
+    expect(dms).toHaveLength(2);
+    expect(dms[1]!.text).toContain("https://ecoturni.example.com/admin/login?m=");
+
+    // 3. Unauthorized user in DM is rejected
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "3",
+        chatId: "999999",
+        isGroup: false,
+        senderId: "999999",
+        senderName: "Stranger",
+        senderHandle: "random_user",
+        text: "/admin",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      adapter,
+      now
+    );
+    expect(dms[2]!.text).toContain("Accesso non autorizzato");
+
+    // 4. /admin inside a group chat never issues a magic link
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "4",
+        chatId: "-100888",
+        chatName: "Test Group",
+        isGroup: true,
+        senderId: "777001",
+        senderName: "Admin Synthetic",
+        senderHandle: "admin_user_test",
+        text: "/admin",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      adapter,
+      now
+    );
+    expect(groupMsgs.at(-1)?.text).toContain("solo in chat privata");
+    expect(groupMsgs.at(-1)?.text).not.toContain("/admin/login");
+
+    // 5. Redeem magic link via GET /admin/login?m=<token> (NO ANALYTICS_DASHBOARD_TOKEN configured!)
+    const loginRes = await worker.fetch(
+      new Request(`https://ecoturni.example.com/admin/login?m=${magicToken}`),
+      magicEnv,
+      makeCtx(waitPromises)
+    );
+    expect(loginRes.status).toBe(302);
+    expect(loginRes.headers.get("Location")).toBe("/admin/analytics");
+    const setCookie = loginRes.headers.get("Set-Cookie") ?? "";
+    expect(setCookie).toContain("ecoturni_admin_session=v1.");
+    expect(setCookie).toContain("HttpOnly");
+    expect(setCookie).toContain("Secure");
+    expect(setCookie).toContain("SameSite=Strict");
+    const sessionCookieHeader = setCookie.split(";")[0]!;
+
+    // 6. Session cookie grants access to dashboard, API, annual API, and CSV export
+    for (const path of [
+      "/admin/analytics?year=2026",
+      "/api/analytics?hours=24",
+      "/api/analytics/annual?year=2026",
+      "/api/analytics/export?year=2026&dataset=rollups&format=csv",
+    ]) {
+      const res = await worker.fetch(
+        new Request(`https://ecoturni.example.com${path}`, {
+          headers: { Cookie: sessionCookieHeader },
+        }),
+        magicEnv,
+        makeCtx(waitPromises)
+      );
+      expect(res.status, `expected 200 for ${path}`).toBe(200);
+    }
+
+    // 7. Replaying the same magic link returns 401
+    const replayRes = await worker.fetch(
+      new Request(`https://ecoturni.example.com/admin/login?m=${magicToken}`),
+      magicEnv,
+      makeCtx(waitPromises)
+    );
+    expect(replayRes.status).toBe(401);
+
+    // 8. Invalid token format returns 401
+    const badRes = await worker.fetch(
+      new Request("https://ecoturni.example.com/admin/login?m=not-a-valid-token"),
+      magicEnv,
+      makeCtx(waitPromises)
+    );
+    expect(badRes.status).toBe(401);
+
+    // 9. POST /admin/logout clears session cookie
+    const logoutRes = await worker.fetch(
+      new Request("https://ecoturni.example.com/admin/logout", { method: "POST" }),
+      magicEnv,
+      makeCtx(waitPromises)
+    );
+    expect(logoutRes.status).toBe(302);
+    expect(logoutRes.headers.get("Set-Cookie") ?? "").toContain("Max-Age=0");
+  });
+});
+
 
