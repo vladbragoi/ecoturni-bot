@@ -69,11 +69,24 @@ export function normalizeTelegramMarkdown(text: string): string {
     .split(/\r?\n/)
     .map((line) => {
       const heading = line.match(/^\s*#{1,6}\s+(.+?)\s*$/);
-      if (heading) return `*${heading[1]}*`;
-      return line.replace(/^([ \t]*)\*[ \t]+/, "$1• ");
+      if (heading) {
+        const cleanTitle = heading[1]!.replace(/^\*+|\*+$/g, "").trim();
+        return `*${cleanTitle}*`;
+      }
+      return line.replace(/^([ \t]*)[*-][ \t]+/, "$1• ");
     })
     .join("\n")
-    .replace(/\*\*([^*\n]+)\*\*/g, "*$1*");
+    .replace(/\*\*([^*\n]+)\*\*/g, "*$1*")
+    .replace(/__([^_\n]+)__/g, "_$1_")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+export function escapeTelegramMarkdownTokens(text: string): string {
+  return text.replace(
+    /(https?:\/\/[^\s)]+|@[a-zA-Z0-9_]+)/g,
+    (match) => match.replace(/(?<!\\)_/g, "\\_")
+  );
 }
 
 export class TelegramAdapter implements ChannelAdapter {
@@ -116,7 +129,7 @@ export class TelegramAdapter implements ChannelAdapter {
     for (const chunk of chunks) {
       const res = await this.callTelegram("sendMessage", {
         chat_id: msg.chatId,
-        text: chunk,
+        text: escapeTelegramMarkdownTokens(chunk),
         parse_mode: "Markdown",
       });
       if (res?.ok) continue;

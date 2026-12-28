@@ -1253,6 +1253,8 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     });
 
     expect(capturedSystemPrompts[0]).toContain("NON inventare MAI siti web/URL");
+    expect(capturedSystemPrompts[0]).toContain("Formattazione obbligatoria per Telegram");
+    expect(capturedSystemPrompts[0]).toContain("• ");
     expect(capturedSystemPrompts[0]).not.toContain("E presente una foto");
     expect(capturedSystemPrompts[0]).not.toContain("etichetta");
 
@@ -1274,8 +1276,10 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
   });
 
   it("instructs parseUserIntent to route eco-center hours, contacts, and operator site queries to waste_question", async () => {
+    let capturedSystemPrompt = "";
     let capturedUserPrompt = "";
     const runMock = vi.fn(async (_model: string, input: { messages?: Array<{ role: string; content: string }> }) => {
+      capturedSystemPrompt = input.messages?.find((m) => m.role === "system")?.content ?? "";
       capturedUserPrompt = input.messages?.find((m) => m.role === "user")?.content ?? "";
       return {
         response: JSON.stringify({
@@ -1297,6 +1301,7 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     });
 
     expect(parsed.intent).toBe("waste_question");
+    expect(capturedSystemPrompt).toContain("formattazione ariosa da smartphone");
     expect(capturedUserPrompt).toContain("isole ecologiche");
     expect(capturedUserPrompt).toContain("sito ufficiale");
     expect(capturedUserPrompt).toContain("numeri verdi");

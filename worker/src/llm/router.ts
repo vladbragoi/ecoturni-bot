@@ -1045,8 +1045,8 @@ export class FreeLLMRouter implements LLMClient {
       "Sintetizza il regolamento comunale fornito in una scheda pratica completa in italiano (massimo 1800 caratteri totali), " +
       "includendo TUTTE le frazioni presenti (inclusa la sezione 'Raccolte dedicate', Isole Ecologiche con indirizzi/orari e contatti/sito ufficiale/numero verde se presenti) " +
       "e le principali eccezioni locali ('NO: ...'). " +
-      "Usa esattamente una riga compatta per frazione nel formato '• *Nome frazione*: ...'. " +
-      "NON usare doppi asterischi (**), NON usare titoli con #, NON usare elenchi con '* ' e NON usare underscore (_). " +
+      "Usa esattamente una riga compatta per frazione nel formato '• *Nome frazione*: ...' e lascia una riga vuota tra le frazioni principali e la sezione raccolte dedicate / Isole Ecologiche / contatti ufficiali per leggibilita su smartphone. " +
+      "NON usare doppi asterischi (**), NON usare titoli con #, NON usare elenchi con '* ' o '- ' e NON usare underscore (_). " +
       "Non inventare regole, URL, indirizzi, orari o contatti non presenti nel testo.";
 
     const prompt = [
@@ -1072,8 +1072,14 @@ export class FreeLLMRouter implements LLMClient {
       : "";
     const systemInstruction =
       "Sei EcoTurni, assistente AI per la raccolta differenziata condominiale in Italia. " +
-      "Rispondi in modo conciso (massimo 6 righe), pratico e amichevole in italiano (o nella lingua dell'utente) " +
+      "Rispondi in modo chiaro, ordinato e leggibile su smartphone in italiano (o nella lingua dell'utente), " +
       "sia per domande su dove conferire un rifiuto sia per informazioni sui servizi del gestore locale (indirizzi e orari di isole ecologiche/ecocentri, ecomobile, ritiro ingombranti, app, sito e numeri verdi). " +
+      "Formattazione obbligatoria per Telegram:\n" +
+      "- Prima riga: emoji pertinente + titolo breve in *grassetto* (es. '♻️ *Dove buttare le batterie*' oppure '📍 *Orari Isole Ecologiche*').\n" +
+      "- Riga vuota, poi elenco puntato con '• ' (un punto per voce, sede o categoria) mettendo in *grassetto* le info chiave (bidone, nome sede/indirizzo, fasce orarie, eccezioni 'NO: ...', numeri verdi).\n" +
+      "- Se ci sono 2 o piu sedi o categorie, lascia una riga vuota tra i blocchi.\n" +
+      "- Riga vuota finale con eventuale nota breve e contatti/URL completi ('https://...') se presenti nel regolamento salvato. Usa italiano corretto (es. 'chiama il numero verde ...', mai 'il 800...').\n" +
+      "- Usa SOLO grassetto singolo *testo* (mai **testo**), mai titoli #, mai tabelle Markdown, mai elenchi con '- ' o '* '. Massimo ~12 righe ariose.\n" +
       "Dai sempre priorita assoluta al regolamento locale salvato. Se il regolamento locale non specifica un dettaglio sul conferimento di un oggetto, " +
       "applica le buone pratiche standard italiane avvisando brevemente di verificare in caso di dubbi. " +
       "NON inventare MAI siti web/URL, indirizzi, orari di apertura, email o numeri di telefono che non siano presenti nel regolamento locale salvato: " +
@@ -1113,7 +1119,8 @@ export class FreeLLMRouter implements LLMClient {
       "Se l'utente invia o chiede di importare/copiare un calendario condominiale esistente con nomi di condomini/nuclei e turni o settimane gia assegnate (da testo, foto o PDF), usa SEMPRE import_calendar (distinto da municipal_schedule, che riguarda solo i giorni/bidoni del Comune senza assegnazioni ai condomini). " +
       "Usa help SOLO se l'utente chiede esplicitamente cosa sai fare o l'elenco dei comandi. " +
       "Per saluti, ringraziamenti o domande su come funziona EcoTurni, durata del calendario attuale, aggiornamenti automatici, generazione turni o promemoria (es. orario promemoria, comune configurato), " +
-      "usa chat e scrivi una conversationalReply precisa, chiara e basata ESCLUSIVAMENTE sui dati in 'Contesto gruppo' e 'Funzionamento reale di EcoTurni': non dire mai 'non ho informazioni' se il dato e nel contesto e non inventare sincronizzazioni automatiche con il Comune.";
+      "usa chat e scrivi una conversationalReply precisa, chiara e basata ESCLUSIVAMENTE sui dati in 'Contesto gruppo' e 'Funzionamento reale di EcoTurni': non dire mai 'non ho informazioni' se il dato e nel contesto e non inventare sincronizzazioni automatiche con il Comune. " +
+      "Per conversationalReply su Telegram usa formattazione ariosa da smartphone: breve intestazione con emoji e *grassetto*, riga vuota ed elenco puntato con '• ' quando elenchi piu elementi (es. nuclei condominiali, regole, orari), evitando muri di testo; usa solo *grassetto* singolo (mai ** o #).";
 
     const contextLines = params.context
       ? [
@@ -1177,7 +1184,7 @@ export class FreeLLMRouter implements LLMClient {
       "- import_calendar: importa/copia un calendario condominiale esistente con nomi di condomini/nuclei e turni/settimane gia assegnati (da testo, foto o PDF)",
       "- confirm_schedule: alias di confirm_action per confermare il calendario comunale proposto",
       "- help: SOLO se chiede esplicitamente cosa sa fare il bot o la lista comandi",
-      "- chat: saluti, ringraziamenti o domande generiche sul gruppo/orari/comune/funzionamento di EcoTurni (fornisci conversationalReply precisa, chiara e basata sui dati reali forniti)",
+      "- chat: saluti, ringraziamenti o domande generiche sul gruppo/orari/comune/funzionamento di EcoTurni (fornisci conversationalReply precisa, chiara, formattata in modo arioso per Telegram con emoji, *grassetto* e '• ' per elenchi, basata sui dati reali forniti)",
       "- unknown: altro non classificabile (fornisci conversationalReply breve e cortese in italiano)",
     ]
       .filter(Boolean)

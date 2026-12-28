@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { signHmacSha256 } from "../src/adapters/crypto.js";
 import {
+  escapeTelegramMarkdownTokens,
   extractTelegramMediaRef,
   normalizeTelegramMarkdown,
   parseTelegramUpdate,
@@ -372,6 +373,33 @@ describe("Cloudflare Worker HTTP Routes", () => {
         "• *Carta e Cartone*: giornali e scatole",
         "  • *Non conferire*: scontrini",
       ].join("\n")
+    );
+  });
+
+  it("normalizes dash bullets, bold headings, double underscores, and extra blank lines, and escapes underscores only in handles/URLs", () => {
+    const raw = [
+      "### **📍 Orari Isole Ecologiche**",
+      "",
+      "",
+      "",
+      "- **Basso Acquar**: lun–sab 7:30–12:30",
+      "  - __Nota__: verifica sul sito",
+      "",
+    ].join("\n");
+    expect(normalizeTelegramMarkdown(raw)).toBe(
+      [
+        "*📍 Orari Isole Ecologiche*",
+        "",
+        "• *Basso Acquar*: lun–sab 7:30–12:30",
+        "  • _Nota_: verifica sul sito",
+      ].join("\n")
+    );
+
+    const escaped = escapeTelegramMarkdownTokens(
+      "Scrivi a @ecoturni_bot o apri https://example.com/my_page_1 in _corsivo_."
+    );
+    expect(escaped).toBe(
+      "Scrivi a @ecoturni\\_bot o apri https://example.com/my\\_page\\_1 in _corsivo_."
     );
   });
 
