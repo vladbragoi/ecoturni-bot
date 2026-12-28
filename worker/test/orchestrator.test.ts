@@ -24,6 +24,9 @@ function createInMemoryD1(): D1Database {
   sqlite.exec(
     readFileSync(resolve(process.cwd(), "migrations/0004_analytics_events.sql"), "utf-8")
   );
+  sqlite.exec(
+    readFileSync(resolve(process.cwd(), "migrations/0005_year_end_recaps.sql"), "utf-8")
+  );
 
   const makeStmt = (sql: string, bound: unknown[] = []): D1PreparedStatement => {
     const stmtObj = {
@@ -3547,5 +3550,266 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
       if (ev.anonUserId) expect(ev.anonUserId).toMatch(/^u_[0-9a-f]{16}$/);
       if (ev.anonGroupId) expect(ev.anonGroupId).toMatch(/^g_[0-9a-f]{16}$/);
     }
+  });
+
+  it("dispatches personal Dec 31 year-end recap DMs once per user, skips inactive users, marks unreachable users, and leaks zero group info", async () => {
+    const localDb = createInMemoryD1();
+    const localRepo = new CondoRepository(localDb);
+    const analytics = new AnalyticsService(localDb, "recap-salt");
+    const orch = new BotOrchestrator(
+      localRepo,
+      createMockLLM(),
+      {
+        defaultTimezone: "Europe/Rome",
+        defaultReminderTime: "09:00",
+        publicBaseUrl: "https://ecoturni.example.com",
+        censusDmsPerTick: 2,
+        yearEndRecapTime: "18:00",
+        yearEndRecapsPerTick: 10,
+      },
+      analytics
+    );
+
+    const { group } = await localRepo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100555",
+      name: "Condominio Segreto 2026",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    await localRepo.updateGroupOnboarding(group.id, { onboardingState: "active" });
+
+    await localRepo.upsertParticipants(group.id, [
+      { externalUserId: "u-active", displayName: "Anna" },
+      { externalUserId: "u-unreach", displayName: "Paolo" },
+      { externalUserId: "u-idle", displayName: "Silent" },
+    ]);
+
+    const mActive = (await localRepo.getMemberByExternalUser(group.id, "u-active"))!;
+    const mUnreach = (await localRepo.getMemberByExternalUser(group.id, "u-unreach"))!;
+    const hhActive = await localRepo.createHousehold({ groupId: group.id, label: "Famiglia Anna", participates: true, rotationOrder: 0 });
+    const hhUnreach = await localRepo.createHousehold({ groupId: group.id, label: "Famiglia Paolo", participates: true, rotationOrder: 1 });
+
+    await localRepo.assignMemberToHousehold({ memberId: mActive.id, householdId: hhActive.id, participates: true, isPrimaryContact: true, censusStatus: "confirmed" });
+    await localRepo.assignMemberToHousehold({ memberId: mUnreach.id, householdId: hhUnreach.id, participates: true, isPrimaryContact: true, censusStatus: "confirmed" });
+
+    await localRepo.replaceFutureShifts(group.id, "2026-01-01", [
+      { groupId: group.id, shiftDate: "2026-03-02", binName: "plastica", householdId: hhActive.id, status: "completed", note: null },
+      { groupId: group.id, shiftDate: "2026-03-09", binName: "plastica", householdId: hhActive.id, status: "completed", note: null },
+      { groupId: group.id, shiftDate: "2026-05-04", binName: "carta", householdId: hhActive.id, status: "scheduled", note: null },
+      { groupId: group.id, shiftDate: "2026-06-01", binName: "umido", householdId: hhUnreach.id, status: "completed", note: null },
+    ]);
+
+    await analytics.record({
+      eventType: "natural_language",
+      channel: "telegram",
+      chatScope: "dm",
+      rawUserId: "u-active",
+      action: "waste_question",
+      status: "ok",
+    });
+
+    const delivered: Array<{ userId: string; text: string }> = [];
+    let dmAttempts = 0;
+    const fakeAdapter: ChannelAdapter = {
+      channel: "telegram",
+      async sendMessage() { return true; },
+      async sendDirectMessage(userId, text) {
+        dmAttempts++;
+        if (userId === "u-unreach") return false;
+        delivered.push({ userId, text });
+        return true;
+      },
+      async fetchGroupParticipants() { return []; },
+    };
+
+    // Before 18:00 local time on Dec 31 (16:00 Europe/Rome = 15:00 UTC) -> nothing sent
+    const tooEarly = new Date("2026-12-31T15:00:00.000Z");
+    const tickEarly = await orch.runScheduledTick(() => fakeAdapter, tooEarly);
+    expect(tickEarly.yearEndRecapsSent).toBe(0);
+    expect(dmAttempts).toBe(0);
+
+    // At 18:30 Europe/Rome (17:30 UTC) on Dec 31 -> sends recap to u-active, marks u-unreach unreachable, skips u-idle
+    const recapTime = new Date("2026-12-31T17:30:00.000Z");
+    const tick1 = await orch.runScheduledTick(() => fakeAdapter, recapTime);
+    expect(tick1.yearEndRecapsSent).toBe(1);
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]?.userId).toBe("u-active");
+    expect(delivered[0]?.text).toContain("Com'è andato il tuo 2026 con EcoTurni");
+    expect(delivered[0]?.text).toContain("*3*");
+    expect(delivered[0]?.text).toContain("*2*");
+    expect(delivered[0]?.text).toContain("Plastica");
+    expect(delivered[0]?.text).toContain("Marzo");
+    expect(delivered[0]?.text).toContain("Buon 2027");
+    expect(delivered[0]?.text).not.toContain("Condominio Segreto 2026");
+    expect(delivered[0]?.text).not.toContain("Famiglia Paolo");
+    expect(delivered[0]?.text).not.toContain("/c/");
+
+    // Second tick on Dec 31 -> fully deduplicated (no retries for sent, unreachable, or skipped)
+    const tick2 = await orch.runScheduledTick(() => fakeAdapter, recapTime);
+    expect(tick2.yearEndRecapsSent).toBe(0);
+    expect(dmAttempts).toBe(2); // only the original u-active + u-unreach attempts
+  });
+
+  it("serves on-demand /riepilogo and natural-language year_recap safely in DM and strictly scoped per group in group chats", async () => {
+    const adapter = new MockAdapter();
+    const localDb = createInMemoryD1();
+    const localRepo = new CondoRepository(localDb);
+    const analytics = new AnalyticsService(localDb, "ondemand-salt");
+
+    const baseLlm = createMockLLM();
+    const spyLlm: LLMClient = {
+      ...baseLlm,
+      async parseUserIntent(params) {
+        if (/com'è andato il mio 2026/i.test(params.messageText)) {
+          return {
+            intent: "year_recap",
+            targetHouseholdHint: null,
+            wasteItemQuery: null,
+            binFilter: null,
+            targetDateIso: null,
+            municipalityName: null,
+            regulationText: null,
+            recapYear: 2026,
+            conversationalReply: null,
+          };
+        }
+        return baseLlm.parseUserIntent(params);
+      },
+    };
+
+    const orch = new BotOrchestrator(
+      localRepo,
+      spyLlm,
+      {
+        defaultTimezone: "Europe/Rome",
+        defaultReminderTime: "09:00",
+        publicBaseUrl: "https://ecoturni.example.com",
+        censusDmsPerTick: 2,
+      },
+      analytics
+    );
+
+    const { group: groupA } = await localRepo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100701",
+      name: "Scala A Segreta",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    const { group: groupB } = await localRepo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100702",
+      name: "Scala B Segreta",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+
+    await localRepo.upsertParticipants(groupA.id, [{ externalUserId: "u-multi", displayName: "Elena" }]);
+    await localRepo.upsertParticipants(groupB.id, [{ externalUserId: "u-multi", displayName: "Elena" }]);
+
+    const mA = (await localRepo.getMemberByExternalUser(groupA.id, "u-multi"))!;
+    const mB = (await localRepo.getMemberByExternalUser(groupB.id, "u-multi"))!;
+    const hhA = await localRepo.createHousehold({ groupId: groupA.id, label: "Elena A", participates: true, rotationOrder: 0 });
+    const hhB = await localRepo.createHousehold({ groupId: groupB.id, label: "Elena B", participates: true, rotationOrder: 0 });
+    const hhB2 = await localRepo.createHousehold({ groupId: groupB.id, label: "Altro B", participates: true, rotationOrder: 1 });
+
+    await localRepo.assignMemberToHousehold({ memberId: mA.id, householdId: hhA.id, participates: true, isPrimaryContact: true, censusStatus: "confirmed" });
+    await localRepo.assignMemberToHousehold({ memberId: mB.id, householdId: hhB.id, participates: true, isPrimaryContact: true, censusStatus: "confirmed" });
+
+    await localRepo.replaceFutureShifts(groupA.id, "2026-01-01", [
+      { groupId: groupA.id, shiftDate: "2026-04-06", binName: "vetro", householdId: hhA.id, status: "completed", note: null },
+      { groupId: groupA.id, shiftDate: "2026-04-13", binName: "carta", householdId: hhA.id, status: "scheduled", note: null },
+    ]);
+    await localRepo.replaceFutureShifts(groupB.id, "2026-01-01", [
+      { groupId: groupB.id, shiftDate: "2026-07-06", binName: "umido", householdId: hhB.id, status: "completed", note: null },
+      { groupId: groupB.id, shiftDate: "2026-07-13", binName: "umido", householdId: hhB.id, status: "completed", note: null },
+      { groupId: groupB.id, shiftDate: "2026-07-20", binName: "umido", householdId: hhB.id, status: "scheduled", note: null },
+      { groupId: groupB.id, shiftDate: "2026-07-27", binName: "umido", householdId: hhB2.id, status: "scheduled", note: null },
+    ]);
+
+    const swapB = await localRepo.createShiftSwap({
+      groupId: groupB.id,
+      requesterHouseholdId: hhB.id,
+      targetHouseholdId: hhB2.id,
+      requesterWeekStart: "2026-07-06",
+      targetWeekStart: "2026-07-27",
+    });
+    await localRepo.applySwap(swapB);
+
+    const now = new Date("2026-12-28T10:00:00.000Z");
+
+    // 1. DM slash /riepilogo 2026 aggregates user's own stats across both groups without leaking group names
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "dm-recap-cmd",
+        chatId: "u-multi",
+        isGroup: false,
+        senderId: "u-multi",
+        senderName: "Elena",
+        text: "/riepilogo 2026",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      adapter,
+      now
+    );
+    const dmCmdReply = adapter.directMessages.at(-1)?.text ?? "";
+    expect(dmCmdReply).toContain("Com'è andato il tuo 2026 con EcoTurni");
+    expect(dmCmdReply).toContain("Turni di esposizione:* *5*");
+    expect(dmCmdReply).toContain("Scambi turno conclusi:* *1*");
+    expect(dmCmdReply).not.toContain("Scala A Segreta");
+    expect(dmCmdReply).not.toContain("Scala B Segreta");
+    expect(dmCmdReply).not.toContain("Altro B");
+    expect(dmCmdReply).not.toContain("/c/");
+
+    // 2. DM natural language "Com'è andato il mio 2026?"
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "dm-recap-nl",
+        chatId: "u-multi",
+        isGroup: false,
+        senderId: "u-multi",
+        senderName: "Elena",
+        text: "Com'è andato il mio 2026?",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      adapter,
+      now
+    );
+    expect(adapter.directMessages.at(-1)?.text).toContain("Com'è andato il tuo 2026 con EcoTurni");
+
+    // 3. Group A /riepilogo counts ONLY Group A (2 shifts, 0 swaps, NO Umido / Luglio from Group B)
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "grp-a-recap",
+        chatId: "-100701",
+        chatName: "Scala A Segreta",
+        isGroup: true,
+        senderId: "u-multi",
+        senderName: "Elena",
+        text: "/riepilogo 2026",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      adapter,
+      now
+    );
+    const grpAReply = adapter.groupMessages.at(-1)?.text ?? "";
+    expect(grpAReply).toContain("Turni di esposizione:* *2*");
+    expect(grpAReply).not.toContain("Scambi turno conclusi");
+    expect(grpAReply).not.toContain("Umido");
+    expect(grpAReply).not.toContain("Luglio");
+    expect(grpAReply).not.toContain("Scala B Segreta");
   });
 });

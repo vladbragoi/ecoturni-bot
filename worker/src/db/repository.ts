@@ -988,4 +988,207 @@ export class CondoRepository {
       .bind(swapId)
       .run();
   }
+
+  // --- YEAR-END RECAP ("Com'è andato il tuo YYYY") ---
+
+  async getUserYearActivityStats(params: {
+    channel: string;
+    externalUserId: string;
+    year: number;
+    cutoffDateIso: string;
+    groupId?: string;
+  }): Promise<{
+    displayName: string;
+    totalShifts: number;
+    completedShifts: number;
+    topBins: Array<{ binName: string; count: number }>;
+    busiestMonth: { monthIndex: number; count: number } | null;
+    swapsAccepted: number;
+  } | null> {
+    const memberships = params.groupId
+      ? await this.db
+          .prepare(
+            `SELECT display_name, household_id FROM members WHERE group_id = ? AND external_user_id = ?`
+          )
+          .bind(params.groupId, params.externalUserId)
+          .all<Record<string, unknown>>()
+      : await this.db
+          .prepare(
+            `SELECT m.display_name, m.household_id
+             FROM members m
+             JOIN groups g ON g.id = m.group_id
+             WHERE g.channel = ? AND m.external_user_id = ?`
+          )
+          .bind(params.channel, params.externalUserId)
+          .all<Record<string, unknown>>();
+
+    const rows = memberships.results ?? [];
+    if (rows.length === 0) return null;
+
+    const displayName = String(rows[0]?.display_name || "utente");
+    const householdIds = Array.from(
+      new Set(
+        rows
+          .map((r) => (r.household_id ? String(r.household_id) : null))
+          .filter((id): id is string => Boolean(id))
+      )
+    );
+
+    const yearStart = `${params.year}-01-01`;
+    const yearDec31 = `${params.year}-12-31`;
+    const yearEnd = params.cutoffDateIso < yearDec31 ? params.cutoffDateIso : yearDec31;
+
+    if (householdIds.length === 0 || yearEnd < yearStart) {
+      return {
+        displayName,
+        totalShifts: 0,
+        completedShifts: 0,
+        topBins: [],
+        busiestMonth: null,
+        swapsAccepted: 0,
+      };
+    }
+
+    const placeholders = householdIds.map(() => "?").join(", ");
+    const shiftSql = params.groupId
+      ? `SELECT shift_date, bin_name, status
+         FROM shifts
+         WHERE group_id = ? AND household_id IN (${placeholders})
+           AND shift_date >= ? AND shift_date <= ? AND status != 'skipped'`
+      : `SELECT shift_date, bin_name, status
+         FROM shifts
+         WHERE household_id IN (${placeholders})
+           AND shift_date >= ? AND shift_date <= ? AND status != 'skipped'`;
+    const shiftBindings = params.groupId
+      ? [params.groupId, ...householdIds, yearStart, yearEnd]
+      : [...householdIds, yearStart, yearEnd];
+
+    const swapSql = params.groupId
+      ? `SELECT COUNT(*) AS cnt
+         FROM shift_swaps
+         WHERE group_id = ? AND status = 'accepted'
+           AND (requester_household_id IN (${placeholders}) OR target_household_id IN (${placeholders}))
+           AND (requester_week_start BETWEEN ? AND ? OR target_week_start BETWEEN ? AND ?)`
+      : `SELECT COUNT(*) AS cnt
+         FROM shift_swaps
+         WHERE status = 'accepted'
+           AND (requester_household_id IN (${placeholders}) OR target_household_id IN (${placeholders}))
+           AND (requester_week_start BETWEEN ? AND ? OR target_week_start BETWEEN ? AND ?)`;
+    const swapBindings = params.groupId
+      ? [
+          params.groupId,
+          ...householdIds,
+          ...householdIds,
+          yearStart,
+          yearEnd,
+          yearStart,
+          yearEnd,
+        ]
+      : [...householdIds, ...householdIds, yearStart, yearEnd, yearStart, yearEnd];
+
+    const [shiftsRes, swapsRow] = await Promise.all([
+      this.db
+        .prepare(shiftSql)
+        .bind(...shiftBindings)
+        .all<Record<string, unknown>>(),
+      this.db
+        .prepare(swapSql)
+        .bind(...swapBindings)
+        .first<Record<string, unknown>>(),
+    ]);
+
+    const binCounts = new Map<string, { label: string; count: number }>();
+    const monthCounts = new Map<number, number>();
+    let totalShifts = 0;
+    let completedShifts = 0;
+
+    for (const s of shiftsRes.results ?? []) {
+      totalShifts++;
+      if (String(s.status) === "completed") completedShifts++;
+
+      const rawBin = String(s.bin_name ?? "").trim();
+      if (rawBin) {
+        const key = rawBin
+          .normalize("NFD")
+          .replace(/[\u0300-\u036f]/g, "")
+          .toLowerCase();
+        const titleLabel = rawBin.charAt(0).toUpperCase() + rawBin.slice(1);
+        const existing = binCounts.get(key);
+        if (existing) {
+          existing.count++;
+        } else {
+          binCounts.set(key, { label: titleLabel, count: 1 });
+        }
+      }
+
+      const dateStr = String(s.shift_date ?? "");
+      const monthNum = Number.parseInt(dateStr.slice(5, 7), 10);
+      if (monthNum >= 1 && monthNum <= 12) {
+        const idx = monthNum - 1;
+        monthCounts.set(idx, (monthCounts.get(idx) ?? 0) + 1);
+      }
+    }
+
+    const topBins = Array.from(binCounts.values())
+      .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+      .slice(0, 3)
+      .map((entry) => ({ binName: entry.label, count: entry.count }));
+
+    let busiestMonth: { monthIndex: number; count: number } | null = null;
+    for (const [monthIndex, count] of monthCounts.entries()) {
+      if (!busiestMonth || count > busiestMonth.count) {
+        busiestMonth = { monthIndex, count };
+      }
+    }
+
+    return {
+      displayName,
+      totalShifts,
+      completedShifts,
+      topBins,
+      busiestMonth,
+      swapsAccepted: Number(swapsRow?.cnt ?? 0),
+    };
+  }
+
+  async listPendingYearEndRecapUsers(
+    year: number,
+    limit: number
+  ): Promise<Array<{ channel: string; externalUserId: string }>> {
+    const { results } = await this.db
+      .prepare(
+        `SELECT DISTINCT g.channel, m.external_user_id
+         FROM members m
+         JOIN groups g ON g.id = m.group_id
+         LEFT JOIN year_end_recaps_sent r
+           ON r.channel = g.channel
+          AND r.external_user_id = m.external_user_id
+          AND r.recap_year = ?
+         WHERE r.external_user_id IS NULL
+         ORDER BY g.channel ASC, m.external_user_id ASC
+         LIMIT ?`
+      )
+      .bind(year, limit)
+      .all<Record<string, unknown>>();
+
+    return (results ?? []).map((r) => ({
+      channel: String(r.channel),
+      externalUserId: String(r.external_user_id),
+    }));
+  }
+
+  async markYearEndRecapStatus(params: {
+    channel: string;
+    externalUserId: string;
+    year: number;
+    status: "sent" | "unreachable" | "skipped";
+  }): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT OR REPLACE INTO year_end_recaps_sent (channel, external_user_id, recap_year, status, sent_at)
+         VALUES (?, ?, ?, ?, datetime('now'))`
+      )
+      .bind(params.channel, params.externalUserId, params.year, params.status)
+      .run();
+  }
 }

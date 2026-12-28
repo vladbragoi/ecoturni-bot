@@ -496,4 +496,50 @@ export class AnalyticsService {
       })),
     };
   }
+
+  async getUserYearInteractionCounts(params: {
+    channel: string;
+    rawUserId: string;
+    year: number;
+    rawGroupId?: string;
+  }): Promise<{ totalInteractions: number; wasteQuestions: number }> {
+    try {
+      const anonUserId = await anonymizeUserId(params.channel, params.rawUserId, this.salt);
+      const yearStart = `${params.year}-01-01 00:00:00`;
+      const yearEnd = `${params.year}-12-31 23:59:59`;
+
+      const conditions = [
+        "anon_user_id = ?",
+        "created_at >= ?",
+        "created_at <= ?",
+        "status = 'ok'",
+        "event_type IN ('command', 'natural_language')",
+      ];
+      const bindings: unknown[] = [anonUserId, yearStart, yearEnd];
+
+      if (params.rawGroupId) {
+        const anonGroupId = await anonymizeGroupId(params.rawGroupId, this.salt);
+        conditions.push("anon_group_id = ?");
+        bindings.push(anonGroupId);
+      }
+
+      const row = await this.db
+        .prepare(
+          `SELECT
+             COUNT(*) AS total_interactions,
+             SUM(CASE WHEN action IN ('cmd_dove', 'waste_question') THEN 1 ELSE 0 END) AS waste_questions
+           FROM analytics_events
+           WHERE ${conditions.join(" AND ")}`
+        )
+        .bind(...bindings)
+        .first<Record<string, unknown>>();
+
+      return {
+        totalInteractions: Number(row?.total_interactions ?? 0),
+        wasteQuestions: Number(row?.waste_questions ?? 0),
+      };
+    } catch {
+      return { totalInteractions: 0, wasteQuestions: 0 };
+    }
+  }
 }

@@ -635,6 +635,7 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
       targetDateIso: "2026-12-29",
       municipalityName: null,
       regulationText: null,
+      recapYear: null,
       conversationalReply: null,
     });
     expect(runMock).toHaveBeenCalledTimes(1);
@@ -1451,5 +1452,71 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
       errorCode: null,
     });
     expect(telemetryEvents[0]!.latencyMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it("supports year_recap intent with recapYear validation and includes it in private-chat instructions", async () => {
+    let capturedSystemPrompt = "";
+    let capturedUserPrompt = "";
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = init?.body
+        ? (JSON.parse(String(init.body)) as { messages?: Array<{ role: string; content: unknown }> })
+        : {};
+      capturedSystemPrompt = String(body.messages?.find((m) => m.role === "system")?.content ?? "");
+      const usr = body.messages?.find((m) => m.role === "user")?.content;
+      capturedUserPrompt = typeof usr === "string"
+        ? usr
+        : Array.isArray(usr)
+          ? usr.map((p) => (p && typeof p === "object" && "text" in p ? String((p as { text: unknown }).text) : "")).join("\n")
+          : "";
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  intent: "year_recap",
+                  recapYear: 2026,
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const router = new FreeLLMRouter({
+      openRouterApiKey: "test-openrouter-key",
+      providerOrder: ["openrouter"],
+    });
+
+    const parsed = await router.parseUserIntent({
+      messageText: "Com'è andato il mio 2026?",
+      hasMedia: false,
+      hasPendingSwapForUser: false,
+      context: {
+        todayLabel: "Lunedì 28/12/2026",
+        todayIso: "2026-12-28",
+        isPrivateChat: true,
+        groupName: "",
+        municipality: null,
+        reminderTime: "",
+        timezone: "Europe/Rome",
+        onboardingState: "private_chat",
+        senderName: "Marco",
+        senderHouseholdLabel: null,
+        activeHouseholds: [],
+        upcomingShiftsSummary: [],
+        hasWasteRules: false,
+        pendingActionSummary: null,
+      },
+    });
+
+    expect(parsed.intent).toBe("year_recap");
+    expect(parsed.recapYear).toBe(2026);
+    expect(capturedSystemPrompt).toContain("year_recap");
+    expect(capturedUserPrompt).toContain("year_recap");
+    expect(capturedUserPrompt).toContain("com'e andato il mio 2026");
   });
 });

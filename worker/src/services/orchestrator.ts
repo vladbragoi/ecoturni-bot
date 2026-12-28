@@ -37,7 +37,13 @@ import { CensusService } from "./census.js";
 import { OnboardingService } from "./onboarding.js";
 import { SwapService, formatInGroupMention } from "./swaps.js";
 import { AnalyticsService, sanitizeErrorCode } from "./analytics.js";
+import { YearRecapService } from "./yearRecap.js";
 import { buildSignedCalendarUrls } from "../web/calendarAuth.js";
+
+function extractYearFromText(text: string): number | null {
+  const m = text.match(/\b(20[2-9]\d)\b/);
+  return m ? Number(m[1]) : null;
+}
 
 export interface OrchestratorConfig {
   defaultTimezone: string;
@@ -45,6 +51,8 @@ export interface OrchestratorConfig {
   publicBaseUrl: string;
   censusDmsPerTick: number;
   calendarSigningSecret?: string;
+  yearEndRecapTime?: string;
+  yearEndRecapsPerTick?: number;
 }
 
 const WASTE_QUESTION_RE =
@@ -402,6 +410,7 @@ export class BotOrchestrator {
   readonly census: CensusService;
   readonly onboarding: OnboardingService;
   readonly swaps: SwapService;
+  readonly yearRecap: YearRecapService;
 
   constructor(
     private readonly repo: CondoRepository,
@@ -412,6 +421,34 @@ export class BotOrchestrator {
     this.census = new CensusService(repo, llm);
     this.onboarding = new OnboardingService(repo, llm);
     this.swaps = new SwapService(repo);
+    this.yearRecap = new YearRecapService(repo, analytics);
+  }
+
+  private async handlePersonalYearRecap(params: {
+    channel: string;
+    externalUserId: string;
+    requestedYear?: number | null;
+    now: Date;
+    timezone: string;
+    groupId?: string;
+  }): Promise<string> {
+    const { isoDate: localIso } = getLocalDateTime(params.now, params.timezone);
+    const currentYear = Number(localIso.slice(0, 4));
+    const year =
+      params.requestedYear &&
+      params.requestedYear >= 2020 &&
+      params.requestedYear <= currentYear + 1
+        ? params.requestedYear
+        : currentYear;
+    const { message } = await this.yearRecap.buildUserRecap({
+      channel: params.channel,
+      externalUserId: params.externalUserId,
+      year,
+      cutoffDateIso: localIso,
+      groupId: params.groupId,
+      isAutomaticYearEnd: false,
+    });
+    return message;
   }
 
   private async getCalendarUrls(
@@ -888,6 +925,15 @@ export class BotOrchestrator {
       if (cmd === "/start" || cmd === "/aiuto" || cmd === "/help" || cmd === "/info") {
         return this.formatPrivateChatHelpText();
       }
+      if (cmd === "/riepilogo" || cmd === "/wrapped") {
+        return this.handlePersonalYearRecap({
+          channel: event.channel,
+          externalUserId: event.senderId,
+          requestedYear: extractYearFromText(restText),
+          now,
+          timezone: this.cfg.defaultTimezone,
+        });
+      }
       if (cmd === "/dove") {
         if (!this.llm.isConfigured) {
           return "⚠️ Funzione AI `/dove` non attiva: configura `GEMINI_API_KEY` o `OPENROUTER_API_KEY`.";
@@ -1087,6 +1133,17 @@ export class BotOrchestrator {
         );
       }
       return this.formatCalendarLinks(group, now);
+    }
+
+    if (cmd === "/riepilogo" || cmd === "/wrapped") {
+      return this.handlePersonalYearRecap({
+        channel: event.channel,
+        externalUserId: event.senderId,
+        requestedYear: extractYearFromText(restText),
+        now,
+        timezone: group.timezone,
+        groupId: group.id,
+      });
     }
 
     if (cmd === "/dove") {
@@ -1374,6 +1431,14 @@ export class BotOrchestrator {
         }
         case "help":
           return this.formatPrivateChatHelpText();
+        case "year_recap":
+          return this.handlePersonalYearRecap({
+            channel: event.channel,
+            externalUserId: event.senderId,
+            requestedYear: dmIntent.recapYear ?? extractYearFromText(trimmed),
+            now,
+            timezone: this.cfg.defaultTimezone,
+          });
         case "chat":
         case "unknown":
           if (DM_GROUP_QUERY_RE.test(trimmed)) {
@@ -1497,6 +1562,15 @@ export class BotOrchestrator {
         return this.handleSummarizeWasteRegulation(group);
       case "regulation_full":
         return this.formatFullWasteRegulation(group);
+      case "year_recap":
+        return this.handlePersonalYearRecap({
+          channel: event.channel,
+          externalUserId: event.senderId,
+          requestedYear: intent.recapYear ?? extractYearFromText(trimmed),
+          now,
+          timezone: group.timezone,
+          groupId: group.id,
+        });
       case "update_regulation":
         return this.handleUpdateWasteRegulation(
           group,
@@ -3266,11 +3340,12 @@ export class BotOrchestrator {
   private formatPrivateChatHelpText(): string {
     return (
       `♻️ *EcoTurni AI — Chat privata*\n\n` +
-      `Qui in chat privata posso aiutarti con la *raccolta differenziata*, ad esempio:\n` +
+      `Qui in chat privata posso aiutarti con la *raccolta differenziata* e il tuo riepilogo personale:\n` +
       `• _"Dove butto le batterie?"_ o una *foto* del rifiuto\n` +
       `• _"Quali sono gli orari dell'isola ecologica?"_\n` +
       `• */dove <oggetto>* — Chiedi dove conferire un rifiuto\n` +
-      `• */regolamento* — Consulta il regolamento rifiuti\n\n` +
+      `• */regolamento* — Consulta il regolamento rifiuti\n` +
+      `• */riepilogo* — Il tuo bilancio personale dell'anno (es. _"Com'è andato il mio 2026?"_)\n\n` +
       `🔒 Per privacy, in chat privata non fornisco né modifico dati di condomini o gruppi configurati: per turni, calendario e gestione condominiale scrivimi direttamente nel *gruppo del tuo condominio* citandomi.`
     );
   }
@@ -3285,6 +3360,7 @@ export class BotOrchestrator {
       `• _"Vorrei scambiare il mio turno con Mario"_\n` +
       `• _"Ho già portato fuori il bidone"_\n` +
       `• _"Dove butto il cartone della pizza sporco?"_\n` +
+      `• _"Com'è andato il mio 2026?"_\n` +
       `• _"Fammi vedere il regolamento"_ / _"mostrami il regolamento completo"_\n` +
       `• _"Imposta il comune a Verona (AMIA)"_\n` +
       `• _"Toglimi dal calendario"_ / _"Voglio partecipare ai turni"_\n` +
@@ -3292,7 +3368,7 @@ export class BotOrchestrator {
       `• _"Importa questo calendario: ..."_ (anche da foto/PDF, copia turni e nuclei così come sono)\n` +
       `• _"Quanti nuclei siamo in rotazione?"_\n\n` +
       `*Comandi rapidi deterministici:*\n` +
-      `/oggi · /prossimi · /calendario · /dove · /regolamento · /comune · /scambio · /fatto · /nuclei (aggiungi/rimuovi) · /importa · /inizia · /confermo · /annulla`
+      `/oggi · /prossimi · /calendario · /riepilogo · /dove · /regolamento · /comune · /scambio · /fatto · /nuclei (aggiungi/rimuovi) · /importa · /inizia · /confermo · /annulla`
     );
   }
 
@@ -3301,7 +3377,12 @@ export class BotOrchestrator {
   async runScheduledTick(
     adapterResolver: (channel: string) => ChannelAdapter | null,
     now: Date = new Date()
-  ): Promise<{ remindersSent: number; censusDmsSent: number; extendedGroups: number }> {
+  ): Promise<{
+    remindersSent: number;
+    censusDmsSent: number;
+    extendedGroups: number;
+    yearEndRecapsSent: number;
+  }> {
     const startedAt = Date.now();
     const groups = await this.repo.listAllGroups();
     let remindersSent = 0;
@@ -3429,6 +3510,18 @@ export class BotOrchestrator {
       }
     }
 
+    let yearEndRecapsSent = 0;
+    const defaultLocal = getLocalDateTime(now, this.cfg.defaultTimezone);
+    const recapTime = this.cfg.yearEndRecapTime ?? "18:00";
+    if (defaultLocal.isoDate.endsWith("-12-31") && defaultLocal.hhmm >= recapTime) {
+      yearEndRecapsSent = await this.yearRecap.dispatchYearEndRecaps({
+        adapterResolver,
+        year: Number(defaultLocal.isoDate.slice(0, 4)),
+        cutoffDateIso: defaultLocal.isoDate,
+        maxPerTick: this.cfg.yearEndRecapsPerTick ?? 10,
+      });
+    }
+
     await this.analytics?.pruneOldEvents(90);
     await this.recordAnalytics({
       eventType: "cron_tick",
@@ -3439,6 +3532,6 @@ export class BotOrchestrator {
       latencyMs: Date.now() - startedAt,
     });
 
-    return { remindersSent, censusDmsSent, extendedGroups };
+    return { remindersSent, censusDmsSent, extendedGroups, yearEndRecapsSent };
   }
 }

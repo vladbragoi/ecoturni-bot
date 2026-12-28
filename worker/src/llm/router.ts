@@ -182,6 +182,7 @@ const INTENT_JSON_SCHEMA = {
         "confirm_schedule",
         "confirm_action",
         "cancel_action",
+        "year_recap",
         "help",
         "chat",
         "unknown",
@@ -195,6 +196,7 @@ const INTENT_JSON_SCHEMA = {
     targetDateIso: { type: ["string", "null"] },
     municipalityName: { type: ["string", "null"] },
     regulationText: { type: ["string", "null"] },
+    recapYear: { type: ["integer", "null"] },
     conversationalReply: { type: ["string", "null"] },
   },
   required: ["intent"],
@@ -1190,7 +1192,7 @@ export class FreeLLMRouter implements LLMClient {
       "usa chat e scrivi una conversationalReply precisa, chiara e basata ESCLUSIVAMENTE sui dati in 'Contesto gruppo' e 'Funzionamento reale di EcoTurni': non dire mai 'non ho informazioni' se il dato e nel contesto e non inventare sincronizzazioni automatiche con il Comune. " +
       "Per conversationalReply su Telegram usa formattazione ariosa da smartphone: breve intestazione con emoji e *grassetto*, riga vuota ed elenco puntato con '• ' quando elenchi piu elementi (es. nuclei condominiali, regole, orari), evitando muri di testo; usa solo *grassetto* singolo (mai ** o #)." +
       (isPrivateChat
-        ? " MODALITA CHAT PRIVATA (PRIVACY OBBLIGATORIA): sei in una conversazione privata 1-a-1 con l'utente, NON in un gruppo condominiale. NON devi MAI fornire, confermare o modificare informazioni su condomini, gruppi configurati, quanti condomini/gruppi gestisci, nomi di gruppi/nuclei/condomini, comuni configurati, turni, calendario o configurazioni di gruppo. Se l'utente chiede informazioni su condomini, gruppi configurati, nuclei, turni, calendario, comune o configurazione (es. 'quanti condomini hai configurati?', 'quali gruppi gestisci?', 'chi e di turno?', 'che comune e impostato?'), classifica l'intento come uno degli intenti di gruppo dedicati (es. census_status, upcoming_shifts, today_shift, show_calendar_link, update_municipality) cosi verra bloccato in modo deterministico, oppure se usi chat rispondi chiaramente che per privacy in chat privata non puoi fornire informazioni su condomini o gruppi configurati e invitalo a scrivere nel gruppo condominiale. In chat privata puoi rispondere solo a domande generiche su come funziona EcoTurni, saluti, oppure domande sulla raccolta differenziata (waste_question, regulation_summary, regulation_full)."
+        ? " MODALITA CHAT PRIVATA (PRIVACY OBBLIGATORIA): sei in una conversazione privata 1-a-1 con l'utente, NON in un gruppo condominiale. NON devi MAI fornire, confermare o modificare informazioni su condomini, gruppi configurati, quanti condomini/gruppi gestisci, nomi di gruppi/nuclei/condomini, comuni configurati, turni, calendario o configurazioni di gruppo. Se l'utente chiede informazioni su condomini, gruppi configurati, nuclei, turni, calendario, comune o configurazione (es. 'quanti condomini hai configurati?', 'quali gruppi gestisci?', 'chi e di turno?', 'che comune e impostato?'), classifica l'intento come uno degli intenti di gruppo dedicati (es. census_status, upcoming_shifts, today_shift, show_calendar_link, update_municipality) cosi verra bloccato in modo deterministico, oppure se usi chat rispondi chiaramente che per privacy in chat privata non puoi fornire informazioni su condomini o gruppi configurati e invitalo a scrivere nel gruppo condominiale. In chat privata puoi rispondere solo a domande generiche su come funziona EcoTurni, saluti, oppure domande sulla raccolta differenziata (waste_question, regulation_summary, regulation_full, year_recap)."
         : " ISOLAMENTO MULTI-GRUPPO (PRIVACY OBBLIGATORIA): hai accesso ESCLUSIVAMENTE ai dati di questo singolo gruppo/condominio/scala. NON puoi mai consultare, citare o confermare l'esistenza, il numero o i dati di altri gruppi, condomini, scale o comuni configurati nel bot. Se qualcuno chiede informazioni su altri condomini/gruppi/scale, rispondi chiaramente che per privacy ogni gruppo e isolato e puoi fornire informazioni solo su questo gruppo.");
 
     const contextLines = params.context
@@ -1265,6 +1267,7 @@ export class FreeLLMRouter implements LLMClient {
       "- municipal_schedule: invia o aggiorna giorni/bidoni/volantino del calendario comunale (senza nomi di condomini)",
       "- import_calendar: importa/copia un calendario condominiale esistente con nomi di condomini/nuclei e turni/settimane gia assegnati (da testo, foto o PDF)",
       "- confirm_schedule: alias di confirm_action per confermare il calendario comunale proposto",
+      "- year_recap: chiede il proprio riepilogo personale o le statistiche dell'anno (es. 'com'e andato il mio 2026?', 'riepilogo dell'anno', 'le mie statistiche 2026'; imposta recapYear all'anno richiesto se specificato, altrimenti null)",
       "- help: SOLO se chiede esplicitamente cosa sa fare il bot o la lista comandi",
       "- chat: saluti, ringraziamenti o domande generiche sul gruppo/orari/comune/funzionamento di EcoTurni (fornisci conversationalReply precisa, chiara, formattata in modo arioso per Telegram con emoji, *grassetto* e '• ' per elenchi, basata sui dati reali forniti)",
       "- unknown: altro non classificabile (fornisci conversationalReply breve e cortese in italiano)",

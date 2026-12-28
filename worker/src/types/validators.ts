@@ -43,6 +43,7 @@ const VALID_INTENTS = new Set([
   "confirm_schedule",
   "confirm_action",
   "cancel_action",
+  "year_recap",
   "help",
   "chat",
   "unknown",
@@ -73,6 +74,7 @@ export type ValidIntent =
   | "confirm_schedule"
   | "confirm_action"
   | "cancel_action"
+  | "year_recap"
   | "help"
   | "chat"
   | "unknown";
@@ -97,6 +99,7 @@ export interface ParsedUserIntent {
   targetDateIso: string | null;
   municipalityName: string | null;
   regulationText: string | null;
+  recapYear?: number | null;
   conversationalReply: string | null;
 }
 
@@ -214,6 +217,13 @@ export function validateUserIntent(raw: unknown): ParsedUserIntent {
   const rawDate = asNullableTrimmedString(obj.targetDateIso);
   const rawSwapMode =
     obj.swapMode === "swap" || obj.swapMode === "takeover" ? obj.swapMode : null;
+  const rawRecapYear =
+    typeof obj.recapYear === "number" &&
+    Number.isInteger(obj.recapYear) &&
+    obj.recapYear >= 2020 &&
+    obj.recapYear <= 2100
+      ? obj.recapYear
+      : null;
   return {
     intent,
     targetHouseholdHint: asNullableTrimmedString(obj.targetHouseholdHint),
@@ -224,6 +234,7 @@ export function validateUserIntent(raw: unknown): ParsedUserIntent {
     targetDateIso: rawDate && ISO_DATE_RE.test(rawDate) ? rawDate : null,
     municipalityName: asNullableTrimmedString(obj.municipalityName),
     regulationText: asNullableTrimmedString(obj.regulationText),
+    recapYear: rawRecapYear,
     conversationalReply: asNullableTrimmedString(obj.conversationalReply),
   };
 }
