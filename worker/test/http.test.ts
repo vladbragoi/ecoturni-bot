@@ -1110,6 +1110,14 @@ describe("TelegramAdapter reply_to_message_id and inline mentions", () => {
       expect(sentPayloads[0]?.reply_to_message_id).toBe(77);
       expect(sentPayloads[0]?.allow_sending_without_reply).toBe(true);
       expect(String(sentPayloads[0]?.text)).toContain("[Marco Rossi](tg://user?id=12345)");
+      expect(sentPayloads[0]?.link_preview_options).toBeUndefined();
+
+      await adapter.sendDirectMessage(
+        "12345",
+        "Apri https://ecoturni.example.com/admin/login?m=abcdef"
+      );
+      expect(sentPayloads).toHaveLength(2);
+      expect(sentPayloads[1]?.link_preview_options).toEqual({ is_disabled: true });
     } finally {
       vi.unstubAllGlobals();
     }
@@ -1177,7 +1185,7 @@ describe("Passwordless Admin Magic Link Auth (Telegram & WhatsApp)", () => {
       },
     };
 
-    const now = new Date("2026-12-28T10:00:00.000Z");
+    const now = new Date();
 
     // 1. Authorized Telegram username (case-insensitive) gets magic link even with ZERO groups in DB
     await orch.handleEvent(
@@ -1273,22 +1281,41 @@ describe("Passwordless Admin Magic Link Auth (Telegram & WhatsApp)", () => {
     expect(groupMsgs.at(-1)?.text).toContain("solo in chat privata");
     expect(groupMsgs.at(-1)?.text).not.toContain("/admin/login");
 
-    // 5. Redeem magic link via GET /admin/login?m=<token> (NO ANALYTICS_DASHBOARD_TOKEN configured!)
+    // 5. Passive GETs (e.g. Telegram link-preview crawler + user browser) show confirmation form and do NOT burn the token
+    for (let i = 0; i < 2; i++) {
+      const previewGet = await worker.fetch(
+        new Request(`https://ecoturni.example.com/admin/login?m=${magicToken}`),
+        magicEnv,
+        makeCtx(waitPromises)
+      );
+      expect(previewGet.status).toBe(200);
+      expect(previewGet.headers.get("Content-Security-Policy")).toContain("form-action 'self'");
+      const confirmHtml = await previewGet.text();
+      expect(confirmHtml).toContain('<form method="post" action="/admin/login"');
+      expect(confirmHtml).toContain(`name="m" value="${magicToken}"`);
+      expect(confirmHtml).not.toContain("<script>");
+    }
+
+    // 6. Explicit POST /admin/login redeems the token atomically (NO ANALYTICS_DASHBOARD_TOKEN configured!)
     const loginRes = await worker.fetch(
-      new Request(`https://ecoturni.example.com/admin/login?m=${magicToken}`),
+      new Request("https://ecoturni.example.com/admin/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: `m=${magicToken}`,
+      }),
       magicEnv,
       makeCtx(waitPromises)
     );
-    expect(loginRes.status).toBe(302);
+    expect(loginRes.status).toBe(303);
     expect(loginRes.headers.get("Location")).toBe("/admin/analytics");
     const setCookie = loginRes.headers.get("Set-Cookie") ?? "";
     expect(setCookie).toContain("ecoturni_admin_session=v1.");
     expect(setCookie).toContain("HttpOnly");
     expect(setCookie).toContain("Secure");
-    expect(setCookie).toContain("SameSite=Strict");
+    expect(setCookie).toContain("SameSite=Lax");
     const sessionCookieHeader = setCookie.split(";")[0]!;
 
-    // 6. Session cookie grants access to dashboard, API, annual API, and CSV export
+    // 7. Session cookie grants access to dashboard, API, annual API, and CSV export
     for (const path of [
       "/admin/analytics?year=2026",
       "/api/analytics?hours=24",
@@ -1305,15 +1332,26 @@ describe("Passwordless Admin Magic Link Auth (Telegram & WhatsApp)", () => {
       expect(res.status, `expected 200 for ${path}`).toBe(200);
     }
 
-    // 7. Replaying the same magic link returns 401
-    const replayRes = await worker.fetch(
+    // 8. After redemption, both GET and POST replay return 401
+    const replayGet = await worker.fetch(
       new Request(`https://ecoturni.example.com/admin/login?m=${magicToken}`),
       magicEnv,
       makeCtx(waitPromises)
     );
-    expect(replayRes.status).toBe(401);
+    expect(replayGet.status).toBe(401);
 
-    // 8. Invalid token format returns 401
+    const replayPost = await worker.fetch(
+      new Request("https://ecoturni.example.com/admin/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: `m=${magicToken}`,
+      }),
+      magicEnv,
+      makeCtx(waitPromises)
+    );
+    expect(replayPost.status).toBe(401);
+
+    // 9. Invalid token format returns 401
     const badRes = await worker.fetch(
       new Request("https://ecoturni.example.com/admin/login?m=not-a-valid-token"),
       magicEnv,
@@ -1321,7 +1359,7 @@ describe("Passwordless Admin Magic Link Auth (Telegram & WhatsApp)", () => {
     );
     expect(badRes.status).toBe(401);
 
-    // 9. POST /admin/logout clears session cookie
+    // 10. POST /admin/logout clears session cookie
     const logoutRes = await worker.fetch(
       new Request("https://ecoturni.example.com/admin/logout", { method: "POST" }),
       magicEnv,
@@ -1329,6 +1367,7 @@ describe("Passwordless Admin Magic Link Auth (Telegram & WhatsApp)", () => {
     );
     expect(logoutRes.status).toBe(302);
     expect(logoutRes.headers.get("Set-Cookie") ?? "").toContain("Max-Age=0");
+    expect(logoutRes.headers.get("Set-Cookie") ?? "").toContain("SameSite=Lax");
   });
 });
 

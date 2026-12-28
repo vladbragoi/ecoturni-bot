@@ -34,6 +34,7 @@ import { BotOrchestrator } from "./services/orchestrator.js";
 import type { ChannelAdapter, ChannelWebhookEvent } from "./types/channel.js";
 import { validateBridgeEvent } from "./types/validators.js";
 import {
+  renderAdminMagicLoginConfirmHtml,
   renderAnalyticsDashboardHtml,
   renderAnalyticsUnauthorizedHtml,
 } from "./web/analyticsDashboard.js";
@@ -75,7 +76,7 @@ const STRICT_PRIVACY_HEADERS: Record<string, string> = {
   "X-Robots-Tag": "noindex, nofollow, noarchive",
   "Referrer-Policy": "no-referrer",
   "X-Frame-Options": "DENY",
-  "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+  "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
 };
 
 function resolveCalendarSigningSecret(env: AppEnv): string {
@@ -269,7 +270,7 @@ app.get("/health", async (c) => {
   });
 });
 
-// Passwordless one-time magic link redemption (/admin/login?m=<64hex>)
+// Passwordless one-time magic link confirmation screen (read-only so link-preview crawlers cannot burn the token)
 app.get("/admin/login", async (c) => {
   const adminAuth = buildAdminAuth(c.env);
   if (!adminAuth.isConfigured()) {
@@ -282,8 +283,44 @@ app.get("/admin/login", async (c) => {
     );
   }
 
-  const analytics = new AnalyticsService(c.env.DB, resolveAnalyticsSalt(c.env));
   const token = c.req.query("m")?.trim() ?? "";
+  const result = await adminAuth.peekMagicLink(token);
+
+  if (!result.ok) {
+    return new Response(
+      renderAnalyticsUnauthorizedHtml(
+        "Link monouso non valido, già utilizzato o scaduto. Scrivi /admin in chat privata al bot per generarne uno nuovo."
+      ),
+      {
+        status: 401,
+        headers: applyPrivacyHeaders(new Headers({ "Content-Type": "text/html; charset=utf-8" })),
+      }
+    );
+  }
+
+  return new Response(renderAdminMagicLoginConfirmHtml(token.toLowerCase()), {
+    status: 200,
+    headers: applyPrivacyHeaders(new Headers({ "Content-Type": "text/html; charset=utf-8" })),
+  });
+});
+
+// Passwordless one-time magic link redemption (only POST consumes the token atomically)
+app.post("/admin/login", async (c) => {
+  const adminAuth = buildAdminAuth(c.env);
+  if (!adminAuth.isConfigured()) {
+    return new Response(
+      "Accesso amministrativo Magic Link non configurato.",
+      {
+        status: 503,
+        headers: applyPrivacyHeaders(new Headers({ "Content-Type": "text/plain; charset=utf-8" })),
+      }
+    );
+  }
+
+  const analytics = new AnalyticsService(c.env.DB, resolveAnalyticsSalt(c.env));
+  const rawBody = await c.req.text();
+  const bodyToken = new URLSearchParams(rawBody).get("m")?.trim() ?? "";
+  const token = bodyToken || c.req.query("m")?.trim() || "";
   const result = await adminAuth.redeemMagicLink(token);
 
   if (!result.ok) {
@@ -318,17 +355,17 @@ app.get("/admin/login", async (c) => {
   const headers = applyPrivacyHeaders(
     new Headers({
       Location: "/admin/analytics",
-      "Set-Cookie": `${ADMIN_SESSION_COOKIE_NAME}=${encodeURIComponent(result.sessionCookieValue)}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${ADMIN_SESSION_TTL_SECONDS}`,
+      "Set-Cookie": `${ADMIN_SESSION_COOKIE_NAME}=${encodeURIComponent(result.sessionCookieValue)}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${ADMIN_SESSION_TTL_SECONDS}`,
     })
   );
-  return new Response(null, { status: 302, headers });
+  return new Response(null, { status: 303, headers });
 });
 
 app.post("/admin/logout", async () => {
   const headers = applyPrivacyHeaders(new Headers({ Location: "/admin/analytics" }));
   headers.append(
     "Set-Cookie",
-    `${ADMIN_SESSION_COOKIE_NAME}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0`
+    `${ADMIN_SESSION_COOKIE_NAME}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`
   );
   headers.append(
     "Set-Cookie",

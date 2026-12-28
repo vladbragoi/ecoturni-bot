@@ -136,11 +136,15 @@ export class TelegramAdapter implements ChannelAdapter {
         i === 0 && replyToMessageId !== undefined
           ? { reply_to_message_id: replyToMessageId, allow_sending_without_reply: true }
           : {};
+      const previewFields = chunk.includes("/admin/login")
+        ? { link_preview_options: { is_disabled: true } }
+        : {};
       const res = await this.callTelegram("sendMessage", {
         chat_id: msg.chatId,
         text: escapeTelegramMarkdownTokens(chunk),
         parse_mode: "Markdown",
         ...replyFields,
+        ...previewFields,
       });
       if (res?.ok) continue;
 
@@ -148,6 +152,7 @@ export class TelegramAdapter implements ChannelAdapter {
         chat_id: msg.chatId,
         text: chunk,
         ...replyFields,
+        ...previewFields,
       });
       if (!fallback?.ok) allOk = false;
     }

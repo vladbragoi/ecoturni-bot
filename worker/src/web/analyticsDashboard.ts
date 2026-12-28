@@ -990,3 +990,41 @@ export function renderAnalyticsUnauthorizedHtml(customMessage?: string): string 
 </body>
 </html>`;
 }
+
+export function renderAdminMagicLoginConfirmHtml(token: string): string {
+  return `<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>EcoTurni — Conferma accesso Admin</title>
+  <style>${baseStyles()}
+    .auth-wrap { min-height: 100vh; display: grid; place-items: center; padding: 1.5rem; }
+    .auth-card { max-width: 30rem; width: 100%; background: var(--surface); border: 1px solid var(--border); border-radius: 1rem; padding: 1.5rem; }
+  </style>
+</head>
+<body>
+  <div class="auth-wrap">
+    <main class="auth-card">
+      <p class="eyebrow">🔐 Accesso Admin Monouso</p>
+      <h1>Conferma accesso Admin</h1>
+      <p class="meta" style="margin-top:0.75rem;font-size:0.92rem;color:var(--text);">
+        Clicca il pulsante qui sotto per aprire la Dashboard Analytics (sessione sicura valida 8 ore).
+      </p>
+      <form method="post" action="/admin/login" style="margin-top:1rem;">
+        <input type="hidden" name="m" value="${escapeHtml(token)}" />
+        <button type="submit" class="pill active" style="cursor:pointer;width:100%;justify-content:center;padding:0.7rem 1rem;font-size:0.95rem;">
+          🔓 Accedi alla Dashboard Analytics
+        </button>
+      </form>
+      <p class="meta" style="margin-top:0.75rem;font-size:0.8rem;">
+        Questo passaggio protegge il link monouso dai crawler di anteprima delle app di messaggistica.
+      </p>
+    </main>
+  </div>
+</body>
+</html>`;
+}
+

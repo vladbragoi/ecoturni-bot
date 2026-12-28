@@ -215,6 +215,33 @@ export class AdminAuthService {
     };
   }
 
+  async peekMagicLink(
+    rawToken: string
+  ): Promise<
+    | { ok: true }
+    | { ok: false; reason: "invalid_format" | "invalid_or_expired" }
+  > {
+    const trimmed = rawToken.trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(trimmed)) {
+      return { ok: false, reason: "invalid_format" };
+    }
+    if (!this.cfg.sessionSecret.trim()) {
+      return { ok: false, reason: "invalid_or_expired" };
+    }
+
+    const tokenHash = await sha256Hex(trimmed);
+    const row = await this.db
+      .prepare(
+        `SELECT 1 AS ok
+         FROM admin_magic_links
+         WHERE token_hash = ? AND used_at IS NULL AND expires_at > datetime('now')`
+      )
+      .bind(tokenHash)
+      .first<Record<string, unknown>>();
+
+    return row ? { ok: true } : { ok: false, reason: "invalid_or_expired" };
+  }
+
   async redeemMagicLink(
     rawToken: string,
     nowMs?: number
