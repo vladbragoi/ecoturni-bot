@@ -19,7 +19,9 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waCompanionReg"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -183,7 +185,28 @@ func (b *Bridge) handleWhatsAppEvent(rawEvt any) {
 	switch evt := rawEvt.(type) {
 	case *events.PairSuccess:
 		b.markPaired()
-		log.Println("[bridge] WhatsApp device paired")
+		log.Printf("[bridge] WhatsApp device paired (platform=%s)", evt.Platform)
+
+	case *events.PairError:
+		log.Printf("[bridge] WhatsApp pair error: %v", evt.Error)
+		b.pairMu.Lock()
+		if b.client.Store.ID == nil {
+			b.pairing.status = "error"
+			b.pairing.lastError = "pair_error"
+		}
+		b.pairMu.Unlock()
+
+	case *events.PairPasskeyRequest:
+		log.Println("[bridge] WhatsApp requested passkey verification during pairing")
+
+	case *events.PairPasskeyError:
+		log.Printf("[bridge] WhatsApp passkey pairing error: %v", evt.Error)
+
+	case *events.PairCodeRefresh:
+		log.Printf("[bridge] WhatsApp requested pair code refresh (manual=%v)", evt.ForceManualRefresh)
+
+	case *events.ConnectFailure:
+		log.Printf("[bridge] WhatsApp connect failure: reason=%s msg=%s", evt.Reason.String(), evt.Message)
 
 	case *events.Connected:
 		if b.client.Store.ID != nil {
@@ -549,6 +572,9 @@ func main() {
 	if err := os.MkdirAll(filepath.Dir(cfg.SessionDBPath), 0o700); err != nil {
 		log.Fatalf("[bridge] failed creating data dir: %v", err)
 	}
+
+	store.DeviceProps.Os = proto.String("Linux")
+	store.DeviceProps.PlatformType = waCompanionReg.DeviceProps_CHROME.Enum()
 
 	dbLog := waLog.Stdout("Database", "WARN", true)
 	dsn := fmt.Sprintf("file:%s?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)", cfg.SessionDBPath)

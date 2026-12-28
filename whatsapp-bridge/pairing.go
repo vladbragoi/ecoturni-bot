@@ -315,6 +315,23 @@ func (b *Bridge) startQRSessionLocked(ctx context.Context, clearPairCode bool) (
 				b.pairMu.Unlock()
 				log.Println("[bridge] WhatsApp pairing window timed out")
 				signal()
+			case "error":
+				errCode := "pair_error"
+				if evt.Error != nil {
+					log.Printf("[bridge] WhatsApp pairing error: %v", evt.Error)
+					errCode = "pair_error"
+				} else {
+					log.Println("[bridge] WhatsApp pairing error (no detail)")
+				}
+				b.pairMu.Lock()
+				if b.client.Store.ID == nil {
+					b.pairing.status = "error"
+					b.pairing.lastError = errCode
+					b.pairing.qrSVG = ""
+					b.pairing.qrExpiresAt = time.Time{}
+				}
+				b.pairMu.Unlock()
+				signal()
 			default:
 				b.pairMu.Lock()
 				if b.client.Store.ID == nil {
