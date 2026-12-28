@@ -1191,4 +1191,50 @@ export class CondoRepository {
       .bind(params.channel, params.externalUserId, params.year, params.status)
       .run();
   }
+
+  // --- PERSONAL DM PREFERENCES (strictly isolated from groups) ---
+
+  async getUserDmMunicipality(
+    channel: string,
+    externalUserId: string
+  ): Promise<string | null> {
+    const row = await this.db
+      .prepare(
+        `SELECT municipality
+         FROM user_dm_preferences
+         WHERE channel = ? AND external_user_id = ?`
+      )
+      .bind(channel, externalUserId)
+      .first<Record<string, unknown>>();
+    const val = row?.municipality ? String(row.municipality).trim() : "";
+    return val || null;
+  }
+
+  async setUserDmMunicipality(
+    channel: string,
+    externalUserId: string,
+    municipality: string | null
+  ): Promise<void> {
+    const clean = municipality?.trim() || "";
+    if (!clean) {
+      await this.db
+        .prepare(
+          `DELETE FROM user_dm_preferences
+           WHERE channel = ? AND external_user_id = ?`
+        )
+        .bind(channel, externalUserId)
+        .run();
+      return;
+    }
+
+    await this.db
+      .prepare(
+        `INSERT INTO user_dm_preferences (channel, external_user_id, municipality, updated_at)
+         VALUES (?, ?, ?, datetime('now'))
+         ON CONFLICT(channel, external_user_id)
+         DO UPDATE SET municipality = excluded.municipality, updated_at = datetime('now')`
+      )
+      .bind(channel, externalUserId, clean)
+      .run();
+  }
 }

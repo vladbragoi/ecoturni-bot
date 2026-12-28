@@ -475,8 +475,41 @@ export class BotOrchestrator {
   }
 
   private resolveDmWasteContext(
-    memberships: Array<{ member: GroupMember; group: CondoGroup }>
+    memberships: Array<{ member: GroupMember; group: CondoGroup }>,
+    personalMunicipality?: string | null
   ): DmWasteContext {
+    const cleanPersonal = personalMunicipality?.trim() || null;
+    if (cleanPersonal) {
+      const tokenize = (s: string): string[] =>
+        s
+          .toLowerCase()
+          .normalize("NFD")
+          .replace(/[\u0300-\u036f]/g, "")
+          .replace(/[^a-z0-9]+/g, " ")
+          .trim()
+          .split(/\s+/)
+          .filter(Boolean);
+
+      const personalTokens = tokenize(cleanPersonal);
+      const matched =
+        memberships.find(({ group }) => {
+          if (!group.wasteRulesText || !group.municipality) return false;
+          const groupTokens = tokenize(group.municipality);
+          if (personalTokens.length === 0 || groupTokens.length === 0) return false;
+          return (
+            personalTokens.every((t) => groupTokens.includes(t)) ||
+            groupTokens.every((t) => personalTokens.includes(t))
+          );
+        })?.group ?? null;
+
+      return {
+        municipality: cleanPersonal,
+        wasteRulesText: matched?.wasteRulesText ?? null,
+        wasteRulesSummary: matched?.wasteRulesSummary ?? null,
+        multiMunicipality: false,
+      };
+    }
+
     const distinctMunicipalities = new Set<string>();
     let firstWithRules: CondoGroup | null = null;
     let firstWithMunicipality: CondoGroup | null = null;
@@ -508,6 +541,47 @@ export class BotOrchestrator {
       wasteRulesSummary: source?.wasteRulesSummary ?? null,
       multiMunicipality: false,
     };
+  }
+
+  private async handlePersonalDmMunicipality(
+    event: IncomingMessageEvent,
+    rawInput: string
+  ): Promise<string> {
+    const trimmed = rawInput.trim();
+    if (!trimmed) {
+      const current = await this.repo.getUserDmMunicipality(
+        event.channel,
+        event.senderId
+      );
+      if (current) {
+        return (
+          `📍 *Comune personale (chat privata):* *${current}*\n\n` +
+          `Per cambiarlo scrivi */comune <Nome Comune>* (es. */comune Milano*) oppure */comune reset* per rimuoverlo.\n` +
+          `_(Impostazione valida solo in chat privata: non modifica alcun gruppo condominiale.)_`
+        );
+      }
+      return (
+        `📍 *Comune personale (chat privata):* _non impostato_\n\n` +
+        `Per impostarlo scrivi */comune <Nome Comune>* (es. */comune Verona*) oppure in linguaggio naturale _"Imposta il comune a Verona"_.\n` +
+        `_(Impostazione valida solo in chat privata: non modifica alcun gruppo condominiale.)_`
+      );
+    }
+
+    if (/^(?:reset|nessuno|rimuovi|cancella|clear|togli)$/i.test(trimmed)) {
+      await this.repo.setUserDmMunicipality(event.channel, event.senderId, null);
+      return (
+        `✅ *Comune personale rimosso* per la chat privata.\n` +
+        `_(Nessun gruppo condominiale è stato modificato.)_`
+      );
+    }
+
+    const cleaned = trimmed.replace(/\s+/g, " ").slice(0, 80);
+    await this.repo.setUserDmMunicipality(event.channel, event.senderId, cleaned);
+    return (
+      `✅ *Comune personale impostato per la chat privata:* *${cleaned}*\n\n` +
+      `Le tue domande sulla raccolta differenziata in chat privata useranno ora *${cleaned}* come riferimento.\n` +
+      `_(Non modifica alcun gruppo condominiale; per cambiarlo scrivi */comune <altro comune>* oppure */comune reset*.)_`
+    );
   }
 
   private async recordAnalytics(params: {
@@ -833,10 +907,10 @@ export class BotOrchestrator {
       return;
     }
 
-    const memberships = await this.repo.findMembersByExternalUserAcrossGroups(
-      event.senderId,
-      event.channel
-    );
+    const [memberships, personalMunicipality] = await Promise.all([
+      this.repo.findMembersByExternalUserAcrossGroups(event.senderId, event.channel),
+      this.repo.getUserDmMunicipality(event.channel, event.senderId),
+    ]);
     let censusTarget: (typeof memberships)[number] | undefined;
     let group: CondoGroup;
     let dmWasteCtx: DmWasteContext;
@@ -854,7 +928,7 @@ export class BotOrchestrator {
         });
         await adapter.sendDirectMessage(
           event.senderId,
-          "👋 Ciao! Per attivare i turni condominiali, aggiungimi al gruppo del tuo condominio e scrivi */inizia* (oppure citami nel gruppo).\n\nQui in chat privata puoi comunque chiedermi dubbi generali sulla raccolta differenziata o inviarmi una foto di un rifiuto!"
+          "👋 Ciao! Per attivare i turni condominiali, aggiungimi al gruppo del tuo condominio e scrivi */inizia* (oppure citami nel gruppo).\n\nQui in chat privata puoi impostare il tuo comune con */comune <Nome>* (es. */comune Verona*) e chiedermi dubbi sulla raccolta differenziata o inviarmi una foto di un rifiuto!"
         );
         return;
       }
@@ -876,7 +950,7 @@ export class BotOrchestrator {
         lastReminderDate: null,
       };
       dmWasteCtx = {
-        municipality: null,
+        municipality: personalMunicipality,
         wasteRulesText: null,
         wasteRulesSummary: null,
         multiMunicipality: false,
@@ -890,7 +964,7 @@ export class BotOrchestrator {
       );
       const target = censusTarget ?? memberships[0]!;
       group = target.group;
-      dmWasteCtx = this.resolveDmWasteContext(memberships);
+      dmWasteCtx = this.resolveDmWasteContext(memberships, personalMunicipality);
     }
 
     if (trimmedDm.startsWith("/")) {
@@ -1271,6 +1345,9 @@ export class BotOrchestrator {
         }
         return PRIVATE_CHAT_GROUP_INFO_BLOCKED_REPLY;
       }
+      if (cmd === "/comune") {
+        return this.handlePersonalDmMunicipality(event, restText);
+      }
       const groupOnlyCommands = new Set([
         "/inizia",
         "/censimento",
@@ -1287,7 +1364,6 @@ export class BotOrchestrator {
         "/calendario",
         "/scambio",
         "/fatto",
-        "/comune",
       ]);
       if (groupOnlyCommands.has(cmd)) {
         return PRIVATE_CHAT_GROUP_INFO_BLOCKED_REPLY;
@@ -1724,6 +1800,8 @@ export class BotOrchestrator {
         }
         case "help":
           return this.formatPrivateChatHelpText();
+        case "update_municipality":
+          return this.handlePersonalDmMunicipality(event, dmIntent.municipalityName ?? "");
         case "year_recap":
           return this.handlePersonalYearRecap({
             channel: event.channel,
@@ -3636,6 +3714,7 @@ export class BotOrchestrator {
       `Qui in chat privata posso aiutarti con la *raccolta differenziata* e il tuo riepilogo personale:\n` +
       `• _"Dove butto le batterie?"_ o una *foto* del rifiuto\n` +
       `• _"Quali sono gli orari dell'isola ecologica?"_\n` +
+      `• */comune <Nome>* — Imposta o cambia il tuo comune di riferimento (solo per te; */comune reset* per rimuoverlo)\n` +
       `• */dove <oggetto>* — Chiedi dove conferire un rifiuto\n` +
       `• */regolamento* — Consulta il regolamento rifiuti\n` +
       `• */riepilogo* — Il tuo bilancio personale dell'anno (es. _"Com'è andato il mio 2026?"_)\n\n` +

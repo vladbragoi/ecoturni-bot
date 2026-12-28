@@ -33,6 +33,9 @@ function createInMemoryD1(): D1Database {
   sqlite.exec(
     readFileSync(resolve(process.cwd(), "migrations/0007_admin_magic_links.sql"), "utf-8")
   );
+  sqlite.exec(
+    readFileSync(resolve(process.cwd(), "migrations/0008_user_dm_preferences.sql"), "utf-8")
+  );
 
   const makeStmt = (sql: string, bound: unknown[] = []): D1PreparedStatement => {
     const stmtObj = {
@@ -4034,5 +4037,187 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     const blockedReply = adapter.directMessages.at(-1)?.text ?? "";
     expect(blockedReply).toContain("Informazioni condominiali non disponibili in chat privata");
     expect(blockedReply).not.toContain("Condominio Segreto");
+  });
+
+  it("supports personal /comune and natural-language switching in DM isolated from groups and resolves multi-municipality rules", async () => {
+    const db = createInMemoryD1();
+    const localRepo = new CondoRepository(db);
+    const analytics = new AnalyticsService(db, "personal-comune-salt");
+    const adapter = new MockAdapter();
+
+    // Seed two groups for the same user in two different municipalities
+    const { group: groupVr } = await localRepo.findOrCreateGroup({
+      channel: "whatsapp",
+      externalChatId: "grp-vr@g.us",
+      name: "Condominio VR Segreto",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    await localRepo.updateGroupOnboarding(groupVr.id, {
+      municipality: "Verona (AMIA)",
+      wasteRulesText: "Regola Verona: vetro nella campana verde.",
+      onboardingState: "active",
+    });
+    await localRepo.upsertParticipants(groupVr.id, [
+      { externalUserId: "wa-user-1@s.whatsapp.net", displayName: "Anna" },
+    ]);
+
+    const { group: groupMi } = await localRepo.findOrCreateGroup({
+      channel: "whatsapp",
+      externalChatId: "grp-mi@g.us",
+      name: "Condominio MI Segreto",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    await localRepo.updateGroupOnboarding(groupMi.id, {
+      municipality: "Milano (AMSA)",
+      wasteRulesText: "Regola Milano: vetro nel bidone verde.",
+      onboardingState: "active",
+    });
+    await localRepo.upsertParticipants(groupMi.id, [
+      { externalUserId: "wa-user-1@s.whatsapp.net", displayName: "Anna" },
+    ]);
+
+    const classifyCalls: Array<{
+      municipality: string | null;
+      wasteRulesText: string | null;
+    }> = [];
+
+    const mockLlm: LLMClient = {
+      isConfigured: true,
+      async parseCensusReply() {
+        throw new Error("unused");
+      },
+      async extractMunicipalSchedule() {
+        throw new Error("unused");
+      },
+      async extractExistingCalendar() {
+        throw new Error("unused");
+      },
+      async extractWasteRegulation() {
+        throw new Error("unused");
+      },
+      async summarizeWasteRegulation() {
+        throw new Error("unused");
+      },
+      async classifyWasteItem(params) {
+        classifyCalls.push({
+          municipality: params.municipality,
+          wasteRulesText: params.wasteRulesText,
+        });
+        return `Ok per ${params.municipality ?? "generico"}`;
+      },
+      async parseUserIntent(params) {
+        const m = params.messageText.match(/comune\s+(?:a|in)\s+([A-Za-z\s]+)/i);
+        if (m) {
+          return {
+            intent: "update_municipality",
+            targetHouseholdHint: null,
+            wasteItemQuery: null,
+            binFilter: null,
+            targetDateIso: null,
+            municipalityName: m[1]!.trim(),
+            regulationText: null,
+            conversationalReply: null,
+          };
+        }
+        return {
+          intent: "waste_question",
+          targetHouseholdHint: null,
+          wasteItemQuery: params.messageText,
+          binFilter: null,
+          targetDateIso: null,
+          municipalityName: null,
+          regulationText: null,
+          conversationalReply: null,
+        };
+      },
+    };
+
+    const waAdapter = {
+      channel: "whatsapp" as const,
+      async sendMessage(msg: Parameters<typeof adapter.sendMessage>[0]) {
+        return adapter.sendMessage(msg);
+      },
+      async sendDirectMessage(userId: string, text: string) {
+        return adapter.sendDirectMessage(userId, text);
+      },
+      async fetchGroupParticipants() {
+        return adapter.fetchGroupParticipants();
+      },
+    };
+
+    const orch = new BotOrchestrator(
+      localRepo,
+      mockLlm,
+      {
+        defaultTimezone: "Europe/Rome",
+        defaultReminderTime: "09:00",
+        publicBaseUrl: "https://ecoturni.example.com",
+        censusDmsPerTick: 2,
+      },
+      analytics
+    );
+
+    const now = new Date("2026-12-28T21:00:00.000Z");
+    const sendDm = (id: string, text: string) =>
+      orch.handleEvent(
+        {
+          type: "message",
+          channel: "whatsapp",
+          eventId: id,
+          chatId: "wa-user-1@s.whatsapp.net",
+          isGroup: false,
+          senderId: "wa-user-1@s.whatsapp.net",
+          senderName: "Anna",
+          text,
+          isMentioningBot: false,
+          isReplyToBot: false,
+          timestampIso: now.toISOString(),
+        },
+        waAdapter,
+        now
+      );
+
+    // 1. /comune when unset does NOT leak any group's municipality
+    await sendDm("m-1", "/comune");
+    const unsetReply = adapter.directMessages.at(-1)?.text ?? "";
+    expect(unsetReply).toContain("non impostato");
+    expect(unsetReply).not.toContain("Verona (AMIA)");
+    expect(unsetReply).not.toContain("Milano (AMSA)");
+    expect(unsetReply).not.toContain("Condominio VR Segreto");
+
+    // 2. /comune Verona saves personal preference and matches Verona's rules without mutating groups
+    await sendDm("m-2", "/comune Verona");
+    expect(adapter.directMessages.at(-1)?.text).toContain("Verona");
+    expect(await localRepo.getUserDmMunicipality("whatsapp", "wa-user-1@s.whatsapp.net")).toBe(
+      "Verona"
+    );
+
+    await sendDm("m-3", "Dove butto il vetro?");
+    expect(classifyCalls.at(-1)).toEqual({
+      municipality: "Verona",
+      wasteRulesText: "Regola Verona: vetro nella campana verde.",
+    });
+
+    // 3. Natural language switch changes personal preference to Milano and matches Milano's rules
+    await sendDm("m-4", "Imposta il comune a Milano");
+    expect(await localRepo.getUserDmMunicipality("whatsapp", "wa-user-1@s.whatsapp.net")).toBe(
+      "Milano"
+    );
+    await sendDm("m-5", "Dove butto la plastica?");
+    expect(classifyCalls.at(-1)).toEqual({
+      municipality: "Milano",
+      wasteRulesText: "Regola Milano: vetro nel bidone verde.",
+    });
+
+    // 4. Groups remain completely untouched
+    expect((await localRepo.getGroupById(groupVr.id))?.municipality).toBe("Verona (AMIA)");
+    expect((await localRepo.getGroupById(groupMi.id))?.municipality).toBe("Milano (AMSA)");
+
+    // 5. /comune reset clears personal preference
+    await sendDm("m-6", "/comune reset");
+    expect(await localRepo.getUserDmMunicipality("whatsapp", "wa-user-1@s.whatsapp.net")).toBeNull();
+    expect(adapter.directMessages.at(-1)?.text).toContain("rimosso");
   });
 });
