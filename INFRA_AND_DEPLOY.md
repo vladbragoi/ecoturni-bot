@@ -9,6 +9,8 @@ Questo progetto gestisce l'intera infrastruttura **100% Free Tier** come codice 
 | Percorso | Cosa fa |
 |---|---|
 | `infra/cloudflare/` | Provisiona su Cloudflare Free Tier: **D1 SQLite (`weur`)**, segreti **HMAC-SHA256**, opzionale **Cloudflare Tunnel + DNS CNAME** per il bridge WhatsApp e opzionale **Custom Domain** per il Worker (Cloudflare Provider v5). |
+| `infra/oci-free-vm/` | Provisiona una VM **Oracle Cloud Always Free in Europa (`eu-milan-1` / `eu-frankfurt-1`, `E2.1.Micro` o `A1.Flex`)** con swap, Docker, Go WhatsApp Bridge e HTTPS automatico (Caddy + `sslip.io` / dominio custom, Cloudflare Named Tunnel o Quick Tunnel). |
+| `scripts/setup-oci-whatsapp-bridge.sh` | Script **1-comando** per configurare rapidamente il Go WhatsApp Bridge su una VM Ubuntu Always Free creata dalla Console Web Oracle Cloud. |
 | `infra/gcp-free-vm/` | Provisiona opzionalmente una VM **Google Cloud Always Free (`e2-micro`, 30 GB Standard Disk, regione US idonea)** con Docker, Go WhatsApp Bridge e `cloudflared` gia configurati via startup script (zero porte aperte in ingresso). |
 | `scripts/deploy.sh` | Script di **deploy diretto in 1 comando**: applica OpenTofu/Terraform, legge `d1_database_id`, esegue i test, applica le migrazioni D1 remote, carica i segreti su Wrangler, pubblica il Worker e verifica `GET /health`. |
 | `.github/workflows/deploy.yml` | **CD automatico su GitHub Actions**: ad ogni push su `main` applica migrazioni D1 e pubblica il Worker (con opzione manuale `workflow_dispatch` per eseguire anche `tofu apply`). |
@@ -73,7 +75,37 @@ Una volta configurati, ogni `git push` su `main` che modifica `worker/` aggiorne
 
 ---
 
-## 3. Provisioning VM Gratuita per il Go WhatsApp Bridge (Opzionale — GCP Always Free)
+## 3. VM Gratuita in Europa per il Go WhatsApp Bridge (Consigliata — Oracle Cloud Always Free)
+
+### Opzione 3A: Console Web OCI + script 1-comando (più veloce)
+1. Su Oracle Cloud crea una VM Always Free **Ubuntu 24.04** (`VM.Standard.E2.1.Micro` 1 GB RAM oppure `VM.Standard.A1.Flex` ARM) in `eu-milan-1` o `eu-frankfurt-1`.
+2. Se scegli la modalità HTTPS `caddy` (senza dominio né Cloudflare Tunnel), apri **TCP 80** e **TCP 443** nelle *Ingress Rules* della Security List della VCN.
+3. Collegati via SSH alla VM e lancia:
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/vladbragoi/ecoturni-bot/main/scripts/setup-oci-whatsapp-bridge.sh | sudo bash
+   ```
+   Lo script crea automaticamente 2 GB di swap (sulle VM da 1 GB), installa Docker, clona il repository, genera un `BRIDGE_SHARED_SECRET` sicuro se non fornito, configura HTTPS (`caddy` con `wa-<ip>.sslip.io` Let's Encrypt gratis, `tunnel` oppure `quick-tunnel`) e avvia il bridge.
+4. Scansiona il QR code una volta dai log:
+   ```bash
+   sudo docker logs -f ecoturni-whatsapp-bridge
+   ```
+5. Imposta nei **Repository Secrets** di GitHub `WHATSAPP_BRIDGE_URL` e `BRIDGE_SHARED_SECRET` e lancia un deploy del Worker (`workflow_dispatch` su `Deploy Cloudflare Worker`).
+
+### Opzione 3B: Provisioning automatico con OpenTofu / Terraform
+```bash
+cp infra/oci-free-vm/terraform.tfvars.example infra/oci-free-vm/terraform.tfvars
+nano infra/oci-free-vm/terraform.tfvars
+
+tofu -chdir=infra/oci-free-vm init
+tofu -chdir=infra/oci-free-vm apply
+
+# Mostra URL suggerito e comando per scansionare il QR code:
+tofu -chdir=infra/oci-free-vm output
+```
+
+---
+
+## 4. VM Gratuita Alternativa per il Go WhatsApp Bridge (GCP Always Free)
 
 Se vuoi far girare il bridge WhatsApp in Cloud a **€0/mese** invece che su Raspberry Pi / Home Assistant:
 

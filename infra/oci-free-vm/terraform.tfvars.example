@@ -1,0 +1,22 @@
+# Copy to terraform.tfvars (ignored by git) and fill in your OCI values.
+oci_tenancy_ocid     = "ocid1.tenancy.oc1..replace-me"
+oci_user_ocid        = "ocid1.user.oc1..replace-me"
+oci_fingerprint      = "aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99"
+oci_private_key_path = "~/.oci/oci_api_key.pem"
+oci_region           = "eu-milan-1"
+oci_compartment_ocid = "ocid1.tenancy.oc1..replace-me"
+
+# Always Free shapes: "VM.Standard.E2.1.Micro" (AMD 1 GB + swap) or "VM.Standard.A1.Flex" (ARM)
+instance_shape = "VM.Standard.E2.1.Micro"
+
+ssh_public_key   = "ssh-ed25519 AAAA... replace-with-your-public-key"
+ssh_allowed_cidr = "0.0.0.0/0" # Recommended: replace with YOUR.PUBLIC.IP/32
+
+# Exposure mode: "caddy" (free Let's Encrypt HTTPS), "tunnel" (Cloudflare Named Tunnel), or "quick-tunnel"
+exposure_mode = "caddy"
+bridge_domain = "" # Leave empty to auto-use wa-<public-ip>.sslip.io
+
+# Cloudflare Worker URL & matching HMAC secret
+worker_webhook_url   = "https://ecoturni-bot.<your-subdomain>.workers.dev"
+bridge_shared_secret = "replace-with-strong-random-hex-secret"
+# cloudflare_tunnel_token = "" # Only when exposure_mode = "tunnel"

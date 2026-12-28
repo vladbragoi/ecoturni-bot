@@ -16,14 +16,56 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # Optional free Zero-Trust Cloudflare Tunnel sidecar (exposes bridge over HTTPS with zero open firewall ports).
-  # Launch with: docker compose --profile tunnel up -d
+  # Option 1: Automatic free HTTPS via Let's Encrypt + Caddy (e.g. wa-<ip-dashed>.sslip.io on Oracle Cloud Always Free).
+  # Launch with: docker compose --profile caddy up -d --build
+  caddy:
+    image: caddy:2-alpine
+    container_name: ecoturni-caddy
+    profiles: ["caddy"]
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - BRIDGE_DOMAIN=${BRIDGE_DOMAIN:-}
+    command: caddy reverse-proxy --from ${BRIDGE_DOMAIN:-localhost} --to whatsapp-bridge:8090
+    volumes:
+      - ./caddy_data:/data
+      - ./caddy_config:/config
+    depends_on:
+      - whatsapp-bridge
+    mem_limit: 64m
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  # Option 2: Free Zero-Trust Cloudflare Named Tunnel (exposes bridge over HTTPS with zero open firewall ports).
+  # Launch with: docker compose --profile tunnel up -d --build
   cloudflared:
     image: cloudflare/cloudflared:latest
     container_name: ecoturni-cloudflared
     profiles: ["tunnel"]
     restart: unless-stopped
-    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      - whatsapp-bridge
+    mem_limit: 64m
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  # Option 3: Instant temporary HTTPS URL (*.trycloudflare.com) with zero open ports & zero domain.
+  # Launch with: docker compose --profile quick-tunnel up -d --build
+  cloudflared-quick:
+    image: cloudflare/cloudflared:latest
+    container_name: ecoturni-cloudflared-quick
+    profiles: ["quick-tunnel"]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate --url http://whatsapp-bridge:8090
     depends_on:
       - whatsapp-bridge
     mem_limit: 64m
