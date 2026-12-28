@@ -164,6 +164,17 @@ export class OnboardingService {
       pendingScheduleJson: null,
       wasteRulesText: nextWasteRules,
     });
+    if (
+      nextMunicipality &&
+      !isGenericMunicipality(nextMunicipality) &&
+      nextWasteRules
+    ) {
+      await this.repo.upsertMunicipalRegulation({
+        municipalityName: nextMunicipality,
+        wasteRulesText: nextWasteRules,
+        wasteRulesSummary: null,
+      });
+    }
 
     const { webUrl, icsUrl } = await buildSignedCalendarUrls({
       baseUrl: params.publicBaseUrl,

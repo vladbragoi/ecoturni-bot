@@ -38,6 +38,9 @@ function createTestEnv(): { env: Env; waitPromises: Promise<unknown>[] } {
   sqlite.exec(
     readFileSync(resolve(process.cwd(), "migrations/0008_user_dm_preferences.sql"), "utf-8")
   );
+  sqlite.exec(
+    readFileSync(resolve(process.cwd(), "migrations/0009_municipal_regulations.sql"), "utf-8")
+  );
 
   const makeStmt = (sql: string, bound: unknown[] = []): D1PreparedStatement =>
     ({

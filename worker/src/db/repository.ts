@@ -26,6 +26,48 @@ export interface ShiftCoverageSummary {
   lastHouseholdId: string | null;
 }
 
+export interface MunicipalRegulationRecord {
+  normalizedKey: string;
+  municipalityName: string;
+  wasteRulesText: string;
+  wasteRulesSummary: string | null;
+}
+
+const MUNICIPALITY_STOPWORDS = new Set([
+  "comune",
+  "di",
+  "citta",
+  "municipio",
+  "provincia",
+]);
+
+export function normalizeMunicipalityKey(name: string): string {
+  return name
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+export function municipalityTokens(name: string): string[] {
+  const tokens = normalizeMunicipalityKey(name)
+    .split(/\s+/)
+    .filter(Boolean);
+  const filtered = tokens.filter((t) => !MUNICIPALITY_STOPWORDS.has(t));
+  return filtered.length > 0 ? filtered : tokens;
+}
+
+export function municipalitiesMatch(a: string, b: string): boolean {
+  const aTokens = municipalityTokens(a);
+  const bTokens = municipalityTokens(b);
+  if (aTokens.length === 0 || bTokens.length === 0) return false;
+  return (
+    aTokens.every((t) => bTokens.includes(t)) ||
+    bTokens.every((t) => aTokens.includes(t))
+  );
+}
+
 function randomToken(bytesLength = 16): string {
   const bytes = new Uint8Array(bytesLength);
   crypto.getRandomValues(bytes);
@@ -1235,6 +1277,110 @@ export class CondoRepository {
          DO UPDATE SET municipality = excluded.municipality, updated_at = datetime('now')`
       )
       .bind(channel, externalUserId, clean)
+      .run();
+  }
+
+  // --- PUBLIC MUNICIPAL WASTE REGULATIONS (zero group data or PII) ---
+
+  async upsertMunicipalRegulation(params: {
+    municipalityName: string;
+    wasteRulesText: string;
+    wasteRulesSummary?: string | null;
+  }): Promise<void> {
+    const cleanName = params.municipalityName.trim();
+    const cleanRules = params.wasteRulesText.trim();
+    if (
+      !cleanName ||
+      !cleanRules ||
+      /^(non specificato|comune|sconosciuto)$/i.test(cleanName)
+    ) {
+      return;
+    }
+
+    const normalizedKey = normalizeMunicipalityKey(cleanName);
+    if (!normalizedKey) return;
+
+    const cleanSummary = params.wasteRulesSummary?.trim() || null;
+    await this.db
+      .prepare(
+        `INSERT INTO municipal_regulations (normalized_key, municipality_name, waste_rules_text, waste_rules_summary, updated_at)
+         VALUES (?, ?, ?, ?, datetime('now'))
+         ON CONFLICT(normalized_key)
+         DO UPDATE SET
+           municipality_name = excluded.municipality_name,
+           waste_rules_text = excluded.waste_rules_text,
+           waste_rules_summary = excluded.waste_rules_summary,
+           updated_at = datetime('now')`
+      )
+      .bind(normalizedKey, cleanName, cleanRules, cleanSummary)
+      .run();
+  }
+
+  async findMunicipalRegulation(
+    municipalityQuery: string
+  ): Promise<MunicipalRegulationRecord | null> {
+    const trimmed = municipalityQuery.trim();
+    if (!trimmed) return null;
+
+    const normalizedKey = normalizeMunicipalityKey(trimmed);
+    if (!normalizedKey) return null;
+
+    const mapRow = (row: Record<string, unknown>): MunicipalRegulationRecord => ({
+      normalizedKey: String(row.normalized_key),
+      municipalityName: String(row.municipality_name),
+      wasteRulesText: String(row.waste_rules_text),
+      wasteRulesSummary: row.waste_rules_summary
+        ? String(row.waste_rules_summary)
+        : null,
+    });
+
+    const direct = await this.db
+      .prepare(
+        `SELECT normalized_key, municipality_name, waste_rules_text, waste_rules_summary
+         FROM municipal_regulations
+         WHERE normalized_key = ? OR LOWER(TRIM(municipality_name)) = LOWER(?)
+         LIMIT 1`
+      )
+      .bind(normalizedKey, trimmed)
+      .first<Record<string, unknown>>();
+    if (direct) return mapRow(direct);
+
+    const { results } = await this.db
+      .prepare(
+        `SELECT normalized_key, municipality_name, waste_rules_text, waste_rules_summary
+         FROM municipal_regulations
+         ORDER BY updated_at DESC
+         LIMIT 200`
+      )
+      .all<Record<string, unknown>>();
+
+    for (const row of results ?? []) {
+      const name = String(row.municipality_name ?? "");
+      if (municipalitiesMatch(trimmed, name)) {
+        return mapRow(row);
+      }
+    }
+
+    return null;
+  }
+
+  async updateMunicipalRegulationSummary(
+    municipalityQuery: string,
+    summary: string
+  ): Promise<void> {
+    const cleanSummary = summary.trim();
+    if (!cleanSummary) return;
+
+    const existing = await this.findMunicipalRegulation(municipalityQuery);
+    if (!existing) return;
+
+    await this.db
+      .prepare(
+        `UPDATE municipal_regulations
+         SET waste_rules_summary = ?, updated_at = datetime('now')
+         WHERE normalized_key = ?`
+      )
+      .bind(cleanSummary, existing.normalizedKey)
       .run();
   }
 }

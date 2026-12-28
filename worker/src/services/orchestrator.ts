@@ -16,7 +16,7 @@ import {
   getNextMonday,
   parseIsoDate,
 } from "../calendar/engine.js";
-import type { CondoRepository } from "../db/repository.js";
+import { municipalitiesMatch, type CondoRepository } from "../db/repository.js";
 import type { LLMClient, UserIntentContext } from "../llm/router.js";
 import type {
   ChannelAdapter,
@@ -474,38 +474,71 @@ export class BotOrchestrator {
     });
   }
 
-  private resolveDmWasteContext(
+  private async resolveGroupWasteContext(group: CondoGroup): Promise<{
+    municipality: string | null;
+    wasteRulesText: string | null;
+    wasteRulesSummary: string | null;
+  }> {
+    if (group.wasteRulesText) {
+      return {
+        municipality: group.municipality,
+        wasteRulesText: group.wasteRulesText,
+        wasteRulesSummary: group.wasteRulesSummary,
+      };
+    }
+    if (group.municipality) {
+      const shared = await this.repo.findMunicipalRegulation(group.municipality);
+      if (shared) {
+        return {
+          municipality: group.municipality,
+          wasteRulesText: shared.wasteRulesText,
+          wasteRulesSummary: shared.wasteRulesSummary,
+        };
+      }
+    }
+    return {
+      municipality: group.municipality,
+      wasteRulesText: null,
+      wasteRulesSummary: null,
+    };
+  }
+
+  private async resolveDmWasteContext(
     memberships: Array<{ member: GroupMember; group: CondoGroup }>,
     personalMunicipality?: string | null
-  ): DmWasteContext {
+  ): Promise<DmWasteContext> {
     const cleanPersonal = personalMunicipality?.trim() || null;
     if (cleanPersonal) {
-      const tokenize = (s: string): string[] =>
-        s
-          .toLowerCase()
-          .normalize("NFD")
-          .replace(/[\u0300-\u036f]/g, "")
-          .replace(/[^a-z0-9]+/g, " ")
-          .trim()
-          .split(/\s+/)
-          .filter(Boolean);
-
-      const personalTokens = tokenize(cleanPersonal);
       const matched =
-        memberships.find(({ group }) => {
-          if (!group.wasteRulesText || !group.municipality) return false;
-          const groupTokens = tokenize(group.municipality);
-          if (personalTokens.length === 0 || groupTokens.length === 0) return false;
-          return (
-            personalTokens.every((t) => groupTokens.includes(t)) ||
-            groupTokens.every((t) => personalTokens.includes(t))
-          );
-        })?.group ?? null;
+        memberships.find(
+          ({ group }) =>
+            Boolean(group.wasteRulesText && group.municipality) &&
+            municipalitiesMatch(cleanPersonal, group.municipality!)
+        )?.group ?? null;
 
+      if (matched) {
+        return {
+          municipality: matched.municipality ?? cleanPersonal,
+          wasteRulesText: matched.wasteRulesText,
+          wasteRulesSummary: matched.wasteRulesSummary,
+          multiMunicipality: false,
+        };
+      }
+
+      const shared = await this.repo.findMunicipalRegulation(cleanPersonal);
       return {
-        municipality: cleanPersonal,
-        wasteRulesText: matched?.wasteRulesText ?? null,
-        wasteRulesSummary: matched?.wasteRulesSummary ?? null,
+        municipality: shared?.municipalityName ?? cleanPersonal,
+        wasteRulesText: shared?.wasteRulesText ?? null,
+        wasteRulesSummary: shared?.wasteRulesSummary ?? null,
+        multiMunicipality: false,
+      };
+    }
+
+    if (memberships.length === 0) {
+      return {
+        municipality: null,
+        wasteRulesText: null,
+        wasteRulesSummary: null,
         multiMunicipality: false,
       };
     }
@@ -535,6 +568,18 @@ export class BotOrchestrator {
     }
 
     const source = firstWithRules ?? firstWithMunicipality ?? memberships[0]?.group ?? null;
+    if (source?.municipality && !source.wasteRulesText) {
+      const shared = await this.repo.findMunicipalRegulation(source.municipality);
+      if (shared) {
+        return {
+          municipality: source.municipality,
+          wasteRulesText: shared.wasteRulesText,
+          wasteRulesSummary: shared.wasteRulesSummary,
+          multiMunicipality: false,
+        };
+      }
+    }
+
     return {
       municipality: source?.municipality ?? null,
       wasteRulesText: source?.wasteRulesText ?? null,
@@ -554,8 +599,12 @@ export class BotOrchestrator {
         event.senderId
       );
       if (current) {
+        const reg = await this.repo.findMunicipalRegulation(current);
+        const regNote = reg
+          ? `\n📚 Regolamento comunale disponibile: *${reg.municipalityName}* (puoi consultarlo con */regolamento* o chiedere orari, isole ecologiche e dove buttare i rifiuti).`
+          : `\nℹ️ Non ho ancora un regolamento locale salvato per *${current}*: applicherò le buone pratiche standard italiane.`;
         return (
-          `📍 *Comune personale (chat privata):* *${current}*\n\n` +
+          `📍 *Comune personale (chat privata):* *${current}*${regNote}\n\n` +
           `Per cambiarlo scrivi */comune <Nome Comune>* (es. */comune Milano*) oppure */comune reset* per rimuoverlo.\n` +
           `_(Impostazione valida solo in chat privata: non modifica alcun gruppo condominiale.)_`
         );
@@ -577,9 +626,14 @@ export class BotOrchestrator {
 
     const cleaned = trimmed.replace(/\s+/g, " ").slice(0, 80);
     await this.repo.setUserDmMunicipality(event.channel, event.senderId, cleaned);
+    const reg = await this.repo.findMunicipalRegulation(cleaned);
+    const regNote = reg
+      ? `📚 Regolamento comunale disponibile: *${reg.municipalityName}* (puoi consultarlo con */regolamento* o chiedere orari, isole ecologiche e dove buttare i rifiuti).\n`
+      : `ℹ️ Non ho ancora un regolamento locale salvato per *${cleaned}*: applicherò le buone pratiche standard italiane.\n`;
     return (
       `✅ *Comune personale impostato per la chat privata:* *${cleaned}*\n\n` +
       `Le tue domande sulla raccolta differenziata in chat privata useranno ora *${cleaned}* come riferimento.\n` +
+      regNote +
       `_(Non modifica alcun gruppo condominiale; per cambiarlo scrivi */comune <altro comune>* oppure */comune reset*.)_`
     );
   }
@@ -949,12 +1003,7 @@ export class BotOrchestrator {
         wasteRulesSummary: null,
         lastReminderDate: null,
       };
-      dmWasteCtx = {
-        municipality: personalMunicipality,
-        wasteRulesText: null,
-        wasteRulesSummary: null,
-        multiMunicipality: false,
-      };
+      dmWasteCtx = await this.resolveDmWasteContext(memberships, personalMunicipality);
     } else {
       // Prioritize membership awaiting census confirmation during an active census onboarding
       censusTarget = memberships.find(
@@ -964,7 +1013,7 @@ export class BotOrchestrator {
       );
       const target = censusTarget ?? memberships[0]!;
       group = target.group;
-      dmWasteCtx = this.resolveDmWasteContext(memberships, personalMunicipality);
+      dmWasteCtx = await this.resolveDmWasteContext(memberships, personalMunicipality);
     }
 
     if (trimmedDm.startsWith("/")) {
@@ -1525,10 +1574,11 @@ export class BotOrchestrator {
         return "⚠️ Funzione AI `/dove` non attiva: configura `GEMINI_API_KEY` o `OPENROUTER_API_KEY`.";
       }
       const queryText = combineWithReplyContext(restText, event.replyToText);
+      const wasteCtx = await this.resolveGroupWasteContext(group);
       return this.llm.classifyWasteItem({
         queryText,
-        municipality: group.municipality,
-        wasteRulesText: group.wasteRulesText,
+        municipality: wasteCtx.municipality,
+        wasteRulesText: wasteCtx.wasteRulesText,
         media: event.media,
       });
     }
@@ -1657,10 +1707,11 @@ export class BotOrchestrator {
         if (!this.llm.isConfigured) {
           return "⚠️ Funzione AI per le foto non attiva: configura `GEMINI_API_KEY` o `OPENROUTER_API_KEY`.";
         }
+        const wasteCtx = await this.resolveGroupWasteContext(group);
         return this.llm.classifyWasteItem({
           queryText: combinedText,
-          municipality: group.municipality,
-          wasteRulesText: group.wasteRulesText,
+          municipality: wasteCtx.municipality,
+          wasteRulesText: wasteCtx.wasteRulesText,
           media: event.media,
         });
       }
@@ -1927,10 +1978,11 @@ export class BotOrchestrator {
           intent.wasteItemQuery ?? trimmed,
           event.replyToText
         );
+        const wasteCtx = await this.resolveGroupWasteContext(group);
         return this.llm.classifyWasteItem({
           queryText,
-          municipality: group.municipality,
-          wasteRulesText: group.wasteRulesText,
+          municipality: wasteCtx.municipality,
+          wasteRulesText: wasteCtx.wasteRulesText,
           media: event.media,
         });
       }
@@ -2486,6 +2538,13 @@ export class BotOrchestrator {
           wasteRulesText: pendingAction.wasteRulesText,
           pendingActionJson: null,
         });
+        if (nextMunicipality) {
+          await this.repo.upsertMunicipalRegulation({
+            municipalityName: nextMunicipality,
+            wasteRulesText: pendingAction.wasteRulesText,
+            wasteRulesSummary: null,
+          });
+        }
         const reply =
           `✅ *Regolamento rifiuti aggiornato!*\n` +
           `🏛️ Comune: *${nextMunicipality ?? "Non specificato"}*\n` +
@@ -3517,23 +3576,30 @@ export class BotOrchestrator {
     options?: { includeGroupLinks?: boolean }
   ): Promise<string> {
     const includeGroupLinks = options?.includeGroupLinks ?? true;
-    if (!group.wasteRulesText) {
+    const wasteCtx = includeGroupLinks
+      ? await this.resolveGroupWasteContext(group)
+      : {
+          municipality: group.municipality,
+          wasteRulesText: group.wasteRulesText,
+          wasteRulesSummary: group.wasteRulesSummary,
+        };
+    if (!wasteCtx.wasteRulesText) {
       return includeGroupLinks
         ? "ℹ️ Nessun regolamento rifiuti caricato.\n" +
             "Invia */regolamento <testo>* oppure allega o rispondi a un PDF/foto della guida comunale scrivendo */regolamento*."
-        : "ℹ️ Nessun regolamento rifiuti disponibile. Per caricarlo o aggiornarlo, scrivi nel gruppo del tuo condominio.";
+        : "ℹ️ Nessun regolamento rifiuti disponibile. Imposta il tuo comune con */comune <Nome>* oppure carica il regolamento nel gruppo del tuo condominio.";
     }
     if (!includeGroupLinks) {
       return (
-        `📘 *Regolamento rifiuti completo (${group.municipality ?? "Non specificato"})*\n\n` +
-        `${group.wasteRulesText}\n\n` +
+        `📘 *Regolamento rifiuti completo (${wasteCtx.municipality ?? "Non specificato"})*\n\n` +
+        `${wasteCtx.wasteRulesText}\n\n` +
         `📋 Per la scheda sintetica scrivi */regolamento*.`
       );
     }
     const { webUrl } = await this.getCalendarUrls(group);
     return (
-      `📘 *Regolamento rifiuti completo (${group.municipality ?? "Non specificato"})*\n\n` +
-      `${group.wasteRulesText}\n\n` +
+      `📘 *Regolamento rifiuti completo (${wasteCtx.municipality ?? "Non specificato"})*\n\n` +
+      `${wasteCtx.wasteRulesText}\n\n` +
       `📋 Per la scheda sintetica scrivi */regolamento*.\n` +
       `📄 Versione web/stampabile: ${webUrl}\n` +
       `Per aggiornarlo invia */regolamento aggiorna <testo>* oppure allega/cita un PDF o una foto con */regolamento*.`
@@ -3545,26 +3611,41 @@ export class BotOrchestrator {
     options?: { includeGroupLinks?: boolean }
   ): Promise<string> {
     const includeGroupLinks = options?.includeGroupLinks ?? true;
-    if (!group.wasteRulesText) {
+    const wasteCtx = includeGroupLinks
+      ? await this.resolveGroupWasteContext(group)
+      : {
+          municipality: group.municipality,
+          wasteRulesText: group.wasteRulesText,
+          wasteRulesSummary: group.wasteRulesSummary,
+        };
+    if (!wasteCtx.wasteRulesText) {
       return includeGroupLinks
         ? "ℹ️ Nessun regolamento rifiuti caricato.\n" +
             "Invia */regolamento <testo>* oppure allega o rispondi a un PDF/foto della guida comunale scrivendo */regolamento*."
-        : "ℹ️ Nessun regolamento rifiuti disponibile. Per caricarlo o aggiornarlo, scrivi nel gruppo del tuo condominio.";
+        : "ℹ️ Nessun regolamento rifiuti disponibile. Imposta il tuo comune con */comune <Nome>* oppure carica il regolamento nel gruppo del tuo condominio.";
     }
 
-    let summary = group.wasteRulesSummary?.trim() ?? "";
+    let summary = wasteCtx.wasteRulesSummary?.trim() ?? "";
     if (!summary && this.llm.isConfigured) {
       try {
         summary = (
           await this.llm.summarizeWasteRegulation({
-            municipality: group.municipality,
-            wasteRulesText: group.wasteRulesText,
+            municipality: wasteCtx.municipality,
+            wasteRulesText: wasteCtx.wasteRulesText,
           })
         ).trim();
         if (summary) {
-          await this.repo.updateGroupOnboarding(group.id, {
-            wasteRulesSummary: summary,
-          });
+          if (group.id && includeGroupLinks && group.wasteRulesText) {
+            await this.repo.updateGroupOnboarding(group.id, {
+              wasteRulesSummary: summary,
+            });
+          }
+          if (wasteCtx.municipality) {
+            await this.repo.updateMunicipalRegulationSummary(
+              wasteCtx.municipality,
+              summary
+            );
+          }
         }
       } catch (err) {
         console.warn(
@@ -3579,7 +3660,7 @@ export class BotOrchestrator {
     if (!summary) {
       const compactLines: string[] = [];
       let total = 0;
-      for (const rawLine of group.wasteRulesText.split(/\r?\n/)) {
+      for (const rawLine of wasteCtx.wasteRulesText.split(/\r?\n/)) {
         const line = rawLine.trim();
         if (!line) continue;
         const snippet = line.length > 160 ? `${line.slice(0, 157)}...` : line;
@@ -3593,7 +3674,7 @@ export class BotOrchestrator {
 
     if (!includeGroupLinks) {
       return (
-        `📋 *Regolamento rifiuti — Sintesi (${group.municipality ?? "Non specificato"})*\n\n` +
+        `📋 *Regolamento rifiuti — Sintesi (${wasteCtx.municipality ?? "Non specificato"})*\n\n` +
         `${summary}\n\n` +
         `📘 Per il testo completo scrivi */regolamento completo*`
       );
@@ -3601,7 +3682,7 @@ export class BotOrchestrator {
 
     const { webUrl } = await this.getCalendarUrls(group);
     return (
-      `📋 *Regolamento rifiuti — Sintesi (${group.municipality ?? "Non specificato"})*\n\n` +
+      `📋 *Regolamento rifiuti — Sintesi (${wasteCtx.municipality ?? "Non specificato"})*\n\n` +
       `${summary}\n\n` +
       `📘 Per il testo completo scrivi */regolamento completo*\n` +
       `📄 Versione web/stampabile: ${webUrl}`

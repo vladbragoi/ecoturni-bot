@@ -67,6 +67,7 @@ type OutboundWebhookMessage struct {
 	Text             string           `json:"text"`
 	IsMentioningBot  bool             `json:"isMentioningBot"`
 	IsReplyToBot     bool             `json:"isReplyToBot"`
+	ReplyToText      string           `json:"replyToText,omitempty"`
 	MentionedUserIDs []string         `json:"mentionedUserIds,omitempty"`
 	Media            *MediaAttachment `json:"media,omitempty"`
 	TimestampIso     string           `json:"timestampIso"`
@@ -94,6 +95,7 @@ type Bridge struct {
 	cfg        Config
 	client     *whatsmeow.Client
 	httpClient *http.Client
+	mediaCache *mediaCache
 	pairMu     sync.Mutex
 	pairOpMu   sync.Mutex
 	pairing    pairingState
@@ -250,14 +252,17 @@ func (b *Bridge) handleWhatsAppEvent(rawEvt any) {
 }
 
 func (b *Bridge) forwardIncomingMessage(evt *events.Message) {
-	msg := evt.Message
+	msg := unwrapMessage(evt.Message)
 	if msg == nil {
 		return
 	}
 
+	chatID := evt.Info.Chat.ToNonAD().String()
+	now := time.Now()
 	var text string
 	var ctxInfo *waE2E.ContextInfo
 	var media *MediaAttachment
+	var mediaRawBytes int
 
 	switch {
 	case msg.Conversation != nil:
@@ -268,35 +273,53 @@ func (b *Bridge) forwardIncomingMessage(evt *events.Message) {
 	case msg.ImageMessage != nil:
 		text = msg.ImageMessage.GetCaption()
 		ctxInfo = msg.ImageMessage.GetContextInfo()
-		if data, err := b.client.Download(context.Background(), msg.ImageMessage); err == nil && len(data) <= maxMediaBytes {
+		data, err := b.client.Download(context.Background(), msg.ImageMessage)
+		if err != nil {
+			log.Printf("[bridge] image download failed: %v", err)
+		} else if len(data) > 0 && len(data) <= maxMediaBytes {
 			media = &MediaAttachment{
 				Kind:       "image",
-				MimeType:   msg.ImageMessage.GetMimetype(),
+				MimeType:   defaultIfEmpty(msg.ImageMessage.GetMimetype(), "image/jpeg"),
 				DataBase64: base64.StdEncoding.EncodeToString(data),
 			}
+			mediaRawBytes = len(data)
+		} else if len(data) > maxMediaBytes {
+			log.Printf("[bridge] image exceeded max media cap (%d bytes)", len(data))
 		}
 	case msg.DocumentMessage != nil:
 		text = msg.DocumentMessage.GetCaption()
 		ctxInfo = msg.DocumentMessage.GetContextInfo()
-		if data, err := b.client.Download(context.Background(), msg.DocumentMessage); err == nil && len(data) <= maxMediaBytes {
+		data, err := b.client.Download(context.Background(), msg.DocumentMessage)
+		if err != nil {
+			log.Printf("[bridge] document download failed: %v", err)
+		} else if len(data) > 0 && len(data) <= maxMediaBytes {
+			mime := defaultIfEmpty(msg.DocumentMessage.GetMimetype(), "application/octet-stream")
 			media = &MediaAttachment{
-				Kind:       "document",
-				MimeType:   msg.DocumentMessage.GetMimetype(),
+				Kind:       documentAttachmentKind(mime),
+				MimeType:   mime,
 				DataBase64: base64.StdEncoding.EncodeToString(data),
 				Filename:   msg.DocumentMessage.GetFileName(),
 			}
+			mediaRawBytes = len(data)
+		} else if len(data) > maxMediaBytes {
+			log.Printf("[bridge] document exceeded max media cap (%d bytes)", len(data))
 		}
 	case msg.AudioMessage != nil:
 		ctxInfo = msg.AudioMessage.GetContextInfo()
-		if data, err := b.client.Download(context.Background(), msg.AudioMessage); err == nil && len(data) <= maxMediaBytes {
+		if data, err := b.client.Download(context.Background(), msg.AudioMessage); err == nil && len(data) > 0 && len(data) <= maxMediaBytes {
 			media = &MediaAttachment{
 				Kind:       "audio",
 				MimeType:   msg.AudioMessage.GetMimetype(),
 				DataBase64: base64.StdEncoding.EncodeToString(data),
 			}
+			mediaRawBytes = len(data)
 		}
 	default:
 		return
+	}
+
+	if media != nil && mediaRawBytes > 0 && media.Kind != "audio" {
+		b.mediaCache.put(chatID, evt.Info.ID, media, mediaRawBytes, now)
 	}
 
 	botUser := ""
@@ -306,6 +329,7 @@ func (b *Bridge) forwardIncomingMessage(evt *events.Message) {
 
 	isMentioningBot := false
 	isReplyToBot := false
+	var replyToText string
 	var mentionedOthers []string
 
 	if ctxInfo != nil {
@@ -329,6 +353,51 @@ func (b *Bridge) forwardIncomingMessage(evt *events.Message) {
 		return
 	}
 
+	if ctxInfo != nil && ctxInfo.GetQuotedMessage() != nil {
+		quoted := unwrapMessage(ctxInfo.GetQuotedMessage())
+		replyToText = extractQuotedText(quoted)
+
+		if media == nil {
+			if stanzaID := ctxInfo.GetStanzaID(); stanzaID != "" {
+				media = b.mediaCache.get(chatID, stanzaID, now)
+			}
+			if media == nil && quoted != nil {
+				if quotedImg := quoted.GetImageMessage(); quotedImg != nil {
+					if canDownloadQuotedImage(quotedImg) {
+						data, err := b.client.Download(context.Background(), quotedImg)
+						if err != nil {
+							log.Printf("[bridge] quoted image download failed: %v", err)
+						} else if len(data) > 0 && len(data) <= maxMediaBytes {
+							media = &MediaAttachment{
+								Kind:       "image",
+								MimeType:   defaultIfEmpty(quotedImg.GetMimetype(), "image/jpeg"),
+								DataBase64: base64.StdEncoding.EncodeToString(data),
+							}
+						}
+					}
+					if media == nil {
+						media = fallbackQuotedImageThumbnail(quotedImg)
+					}
+				} else if quotedDoc := quoted.GetDocumentMessage(); quotedDoc != nil {
+					if canDownloadQuotedDocument(quotedDoc) {
+						data, err := b.client.Download(context.Background(), quotedDoc)
+						if err != nil {
+							log.Printf("[bridge] quoted document download failed: %v", err)
+						} else if len(data) > 0 && len(data) <= maxMediaBytes {
+							mime := defaultIfEmpty(quotedDoc.GetMimetype(), "application/octet-stream")
+							media = &MediaAttachment{
+								Kind:       documentAttachmentKind(mime),
+								MimeType:   mime,
+								DataBase64: base64.StdEncoding.EncodeToString(data),
+								Filename:   quotedDoc.GetFileName(),
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
 	chatName := ""
 	if evt.Info.IsGroup {
 		if info, err := b.client.GetGroupInfo(context.Background(), evt.Info.Chat); err == nil {
@@ -345,7 +414,7 @@ func (b *Bridge) forwardIncomingMessage(evt *events.Message) {
 		Type:             "message",
 		Channel:          "whatsapp",
 		EventID:          evt.Info.ID,
-		ChatID:           evt.Info.Chat.ToNonAD().String(),
+		ChatID:           chatID,
 		ChatName:         chatName,
 		IsGroup:          evt.Info.IsGroup,
 		SenderID:         evt.Info.Sender.ToNonAD().String(),
@@ -354,6 +423,7 @@ func (b *Bridge) forwardIncomingMessage(evt *events.Message) {
 		Text:             text,
 		IsMentioningBot:  isMentioningBot,
 		IsReplyToBot:     isReplyToBot,
+		ReplyToText:      replyToText,
 		MentionedUserIDs: mentionedOthers,
 		Media:            media,
 		TimestampIso:     evt.Info.Timestamp.UTC().Format(time.RFC3339),
@@ -595,6 +665,7 @@ func main() {
 		cfg:        cfg,
 		client:     client,
 		httpClient: &http.Client{Timeout: 20 * time.Second},
+		mediaCache: newMediaCache(),
 	}
 
 	client.AddEventHandler(bridge.handleWhatsAppEvent)

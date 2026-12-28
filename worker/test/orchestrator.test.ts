@@ -36,6 +36,9 @@ function createInMemoryD1(): D1Database {
   sqlite.exec(
     readFileSync(resolve(process.cwd(), "migrations/0008_user_dm_preferences.sql"), "utf-8")
   );
+  sqlite.exec(
+    readFileSync(resolve(process.cwd(), "migrations/0009_municipal_regulations.sql"), "utf-8")
+  );
 
   const makeStmt = (sql: string, bound: unknown[] = []): D1PreparedStatement => {
     const stmtObj = {
@@ -4196,7 +4199,7 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
 
     await sendDm("m-3", "Dove butto il vetro?");
     expect(classifyCalls.at(-1)).toEqual({
-      municipality: "Verona",
+      municipality: "Verona (AMIA)",
       wasteRulesText: "Regola Verona: vetro nella campana verde.",
     });
 
@@ -4207,7 +4210,7 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     );
     await sendDm("m-5", "Dove butto la plastica?");
     expect(classifyCalls.at(-1)).toEqual({
-      municipality: "Milano",
+      municipality: "Milano (AMSA)",
       wasteRulesText: "Regola Milano: vetro nel bidone verde.",
     });
 
@@ -4219,5 +4222,215 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     await sendDm("m-6", "/comune reset");
     expect(await localRepo.getUserDmMunicipality("whatsapp", "wa-user-1@s.whatsapp.net")).toBeNull();
     expect(adapter.directMessages.at(-1)?.text).toContain("rimosso");
+  });
+
+  it("shares public municipal regulations with unlinked WhatsApp DMs and supports quoted image replies", async () => {
+    const db = createInMemoryD1();
+    const localRepo = new CondoRepository(db);
+    const analytics = new AnalyticsService(db, "test-salt");
+    const adapter = new MockAdapter();
+
+    const classifyCalls: Array<{
+      queryText: string;
+      municipality: string | null;
+      wasteRulesText: string | null;
+      hasMedia: boolean;
+      mediaKind?: string;
+    }> = [];
+    let summarizeCalls = 0;
+
+    const mockLlm: LLMClient = {
+      isConfigured: true,
+      async parseCensusReply() {
+        throw new Error("unused");
+      },
+      async extractMunicipalSchedule() {
+        throw new Error("unused");
+      },
+      async extractExistingCalendar() {
+        throw new Error("unused");
+      },
+      async extractWasteRegulation() {
+        throw new Error("unused");
+      },
+      async summarizeWasteRegulation() {
+        summarizeCalls += 1;
+        return "• *Carta*: libri e riviste\n\n• *Isole Ecologiche*: lun-sab 08:00-18:00";
+      },
+      async classifyWasteItem(params) {
+        classifyCalls.push({
+          queryText: params.queryText,
+          municipality: params.municipality,
+          wasteRulesText: params.wasteRulesText,
+          hasMedia: Boolean(params.media),
+          mediaKind: params.media?.kind,
+        });
+        return "♻️ *Risposta*\n\n• Info AMIA Verona";
+      },
+      async parseUserIntent(params) {
+        return {
+          intent: "waste_question",
+          targetHouseholdHint: null,
+          wasteItemQuery: params.messageText,
+          binFilter: null,
+          targetDateIso: null,
+          municipalityName: null,
+          regulationText: null,
+          conversationalReply: null,
+        };
+      },
+    };
+
+    const tgAdapter = new MockAdapter();
+    const waAdapter = {
+      channel: "whatsapp" as const,
+      async sendMessage(msg: Parameters<typeof adapter.sendMessage>[0]) {
+        return adapter.sendMessage(msg);
+      },
+      async sendDirectMessage(userId: string, text: string) {
+        return adapter.sendDirectMessage(userId, text);
+      },
+      async fetchGroupParticipants() {
+        return adapter.fetchGroupParticipants();
+      },
+    };
+
+    const orch = new BotOrchestrator(
+      localRepo,
+      mockLlm,
+      {
+        defaultTimezone: "Europe/Rome",
+        defaultReminderTime: "09:00",
+        publicBaseUrl: "https://ecoturni.example.com",
+        censusDmsPerTick: 2,
+      },
+      analytics
+    );
+
+    const now = new Date("2026-12-28T22:20:00.000Z");
+
+    // 1. Save official regulation in a Telegram group via update_regulation + confirmation
+    const { group: tgGroup } = await localRepo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100999888",
+      name: "Condominio Telegram Riservato",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    const amiaRules =
+      "Regolamento AMIA Verona: Carta (libri, riviste). Isole Ecologiche: lun-sab 08:00-18:00. Numero verde: 800 904363.";
+    await localRepo.updateGroupOnboarding(tgGroup.id, {
+      municipality: "Verona (AMIA)",
+      pendingActionJson: JSON.stringify({
+        type: "update_regulation",
+        municipality: "Verona (AMIA)",
+        wasteRulesText: amiaRules,
+        requestedBy: "Admin",
+        requestedByUserId: "100",
+        createdAtIso: now.toISOString(),
+      }),
+    });
+
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "tg-confirm",
+        chatId: "-100999888",
+        isGroup: true,
+        senderId: "100",
+        senderName: "Admin",
+        text: "/confermo",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      tgAdapter,
+      now
+    );
+
+    const storedReg = await localRepo.findMunicipalRegulation("Verona");
+    expect(storedReg?.municipalityName).toBe("Verona (AMIA)");
+    expect(storedReg?.wasteRulesText).toBe(amiaRules);
+
+    // 2. Unlinked WhatsApp DM user sets /comune Verona and gets Verona AMIA rules (zero group leak)
+    const sendWaDm = (
+      id: string,
+      text: string,
+      extra?: { replyToText?: string; media?: { kind: "image"; mimeType: string; dataBase64: string } }
+    ) =>
+      orch.handleEvent(
+        {
+          type: "message",
+          channel: "whatsapp",
+          eventId: id,
+          chatId: "wa-unlinked@s.whatsapp.net",
+          isGroup: false,
+          senderId: "wa-unlinked@s.whatsapp.net",
+          senderName: "Utente",
+          text,
+          isMentioningBot: false,
+          isReplyToBot: false,
+          replyToText: extra?.replyToText,
+          media: extra?.media,
+          timestampIso: now.toISOString(),
+        },
+        waAdapter,
+        now
+      );
+
+    await sendWaDm("wa-1", "/comune Verona");
+    const setReply = adapter.directMessages.at(-1)?.text ?? "";
+    expect(setReply).toContain("Regolamento comunale disponibile");
+    expect(setReply).toContain("Verona (AMIA)");
+    expect(setReply).not.toContain("Condominio Telegram Riservato");
+
+    await sendWaDm("wa-2", "Quali sono gli orari delle isole ecologiche?");
+    expect(classifyCalls.at(-1)).toEqual({
+      queryText: "Quali sono gli orari delle isole ecologiche?",
+      municipality: "Verona (AMIA)",
+      wasteRulesText: amiaRules,
+      hasMedia: false,
+      mediaKind: undefined,
+    });
+
+    // 3. /regolamento and /regolamento completo work in unlinked DM and cache summary in municipal_regulations only
+    await sendWaDm("wa-3", "/regolamento");
+    const summaryReply = adapter.directMessages.at(-1)?.text ?? "";
+    expect(summaryReply).toContain("Regolamento rifiuti — Sintesi (Verona (AMIA))");
+    expect(summaryReply).toContain("Isole Ecologiche");
+    expect(summaryReply).not.toContain("Condominio Telegram Riservato");
+    expect(summarizeCalls).toBe(1);
+    expect((await localRepo.findMunicipalRegulation("Verona"))?.wasteRulesSummary).toContain(
+      "Isole Ecologiche"
+    );
+    expect((await localRepo.getGroupById(tgGroup.id))?.wasteRulesSummary).toBeNull();
+
+    // Second call uses cached summary without re-invoking LLM
+    await sendWaDm("wa-4", "/regolamento");
+    expect(summarizeCalls).toBe(1);
+
+    await sendWaDm("wa-5", "/regolamento completo");
+    const fullReply = adapter.directMessages.at(-1)?.text ?? "";
+    expect(fullReply).toContain("Regolamento rifiuti completo (Verona (AMIA))");
+    expect(fullReply).toContain("800 904363");
+    expect(fullReply).not.toContain("Condominio Telegram Riservato");
+
+    // 4. Replying to a WhatsApp photo with "Dove posso buttarlo?" classifies the image with AMIA rules
+    await sendWaDm("wa-6", "Dove posso buttarlo?", {
+      replyToText: "Libro illustrato",
+      media: {
+        kind: "image",
+        mimeType: "image/jpeg",
+        dataBase64: "/9j/4AAQ",
+      },
+    });
+    expect(classifyCalls.at(-1)).toEqual({
+      queryText: 'Dove posso buttarlo?\n(Riferito a: "Libro illustrato")',
+      municipality: "Verona (AMIA)",
+      wasteRulesText: amiaRules,
+      hasMedia: true,
+      mediaKind: "image",
+    });
   });
 });
