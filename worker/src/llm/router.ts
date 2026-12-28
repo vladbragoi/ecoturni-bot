@@ -1042,12 +1042,12 @@ export class FreeLLMRouter implements LLMClient {
   }): Promise<string> {
     const systemInstruction =
       "Sei EcoTurni, assistente AI per la raccolta differenziata condominiale in Italia. " +
-      "Sintetizza il regolamento comunale fornito in una scheda pratica completa in italiano (massimo 1500 caratteri totali), " +
-      "includendo TUTTE le frazioni presenti (inclusa la sezione 'Raccolte dedicate' / Ecocentro / numero verde se presente) " +
+      "Sintetizza il regolamento comunale fornito in una scheda pratica completa in italiano (massimo 1800 caratteri totali), " +
+      "includendo TUTTE le frazioni presenti (inclusa la sezione 'Raccolte dedicate', Isole Ecologiche con indirizzi/orari e contatti/sito ufficiale/numero verde se presenti) " +
       "e le principali eccezioni locali ('NO: ...'). " +
       "Usa esattamente una riga compatta per frazione nel formato '• *Nome frazione*: ...'. " +
       "NON usare doppi asterischi (**), NON usare titoli con #, NON usare elenchi con '* ' e NON usare underscore (_). " +
-      "Non inventare regole non presenti nel testo.";
+      "Non inventare regole, URL, indirizzi, orari o contatti non presenti nel testo.";
 
     const prompt = [
       `Comune: ${params.municipality ?? "Non specificato"}`,
@@ -1067,12 +1067,18 @@ export class FreeLLMRouter implements LLMClient {
     wasteRulesText: string | null;
     media?: MediaAttachment;
   }): Promise<string> {
+    const mediaInstruction = params.media
+      ? " E presente una foto: leggi anche eventuali simboli o diciture di smaltimento sull'etichetta (es. codici materiale o 'Raccolta Plastica/Carta/Alluminio') e combinali con il regolamento del comune."
+      : "";
     const systemInstruction =
       "Sei EcoTurni, assistente AI per la raccolta differenziata condominiale in Italia. " +
-      "Rispondi in modo conciso (massimo 4 righe), pratico e amichevole in italiano (o nella lingua dell'utente). " +
-      "Dai sempre priorita al regolamento comunale/condominiale fornito. Se il regolamento locale non specifica un dettaglio, " +
+      "Rispondi in modo conciso (massimo 6 righe), pratico e amichevole in italiano (o nella lingua dell'utente) " +
+      "sia per domande su dove conferire un rifiuto sia per informazioni sui servizi del gestore locale (indirizzi e orari di isole ecologiche/ecocentri, ecomobile, ritiro ingombranti, app, sito e numeri verdi). " +
+      "Dai sempre priorita assoluta al regolamento locale salvato. Se il regolamento locale non specifica un dettaglio sul conferimento di un oggetto, " +
       "applica le buone pratiche standard italiane avvisando brevemente di verificare in caso di dubbi. " +
-      "Se e presente una foto di una confezione, leggi anche eventuali simboli o diciture di smaltimento sull'etichetta (es. codici materiale o 'Raccolta Plastica/Carta/Alluminio') e combinali con il regolamento del comune.";
+      "NON inventare MAI siti web/URL, indirizzi, orari di apertura, email o numeri di telefono che non siano presenti nel regolamento locale salvato: " +
+      "se un dato specifico (es. orario o URL) manca, dillo chiaramente senza indovinarlo." +
+      mediaInstruction;
 
     const prompt = [
       `Comune del condominio: ${params.municipality ?? "Non specificato"}`,
@@ -1157,7 +1163,7 @@ export class FreeLLMRouter implements LLMClient {
       "- reject_swap: rifiuta una proposta di scambio in attesa (solo se 'Utente ha una proposta di scambio turno in attesa' e 'si')",
       "- confirm_action: conferma una modifica in attesa (calendario, scambio/sostituzione turno, aggiunta/rimozione nucleo, importazione, regolamento, comune o riavvio censimento) quando 'Modifica in attesa di conferma' NON e 'nessuna' (es. 'si', 'confermo', 'ok procedi', 'salva', 'va bene')",
       "- cancel_action: annulla/scarta una modifica in attesa quando 'Modifica in attesa di conferma' NON e 'nessuna' (es. 'annulla', 'no lascia stare', 'non modificare', 'ferma')",
-      "- waste_question: chiede dove buttare un oggetto specifico o invia foto di un rifiuto (imposta wasteItemQuery; NON usare regulation_summary per oggetti singoli)",
+      "- waste_question: chiede dove buttare un oggetto specifico, invia foto di un rifiuto, OPPURE chiede informazioni sui servizi rifiuti del gestore locale (indirizzi/orari di isole ecologiche o ecocentri, ecomobile, ritiro ingombranti, numeri verdi, app o sito ufficiale; imposta wasteItemQuery; NON usare regulation_summary o chat per queste domande)",
       "- regulation_summary: chiede di vedere o riassumere il regolamento rifiuti del comune",
       "- regulation_full: chiede esplicitamente tutto il regolamento completo/integrale",
       "- update_regulation: chiede di salvare/aggiornare il testo del regolamento rifiuti (estrai il testo in regulationText)",

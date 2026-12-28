@@ -1232,4 +1232,73 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     expect(calledUrls.some((u) => u.includes("googleapis.com"))).toBe(false);
     expect(runMock).not.toHaveBeenCalled();
   });
+
+  it("enforces anti-hallucination rules in classifyWasteItem and includes photo-label instructions only when media is attached", async () => {
+    const capturedSystemPrompts: string[] = [];
+    const runMock = vi.fn(async (_model: string, input: { messages?: Array<{ role: string; content: string }> }) => {
+      const sys = input.messages?.find((m) => m.role === "system")?.content ?? "";
+      capturedSystemPrompts.push(sys);
+      return { response: "Risposta RAG" };
+    });
+
+    const router = new FreeLLMRouter({
+      workersAi: { run: runMock },
+      providerOrder: ["workers_ai"],
+    });
+
+    await router.classifyWasteItem({
+      queryText: "Quali sono gli orari dell'isola ecologica Amia?",
+      municipality: "Verona (AMIA)",
+      wasteRulesText: "Isola Ecologica Basso Acquar: Via B. Avesani 34. Sito: https://www.amiavr.it",
+    });
+
+    expect(capturedSystemPrompts[0]).toContain("NON inventare MAI siti web/URL");
+    expect(capturedSystemPrompts[0]).not.toContain("E presente una foto");
+    expect(capturedSystemPrompts[0]).not.toContain("etichetta");
+
+    await router.classifyWasteItem({
+      queryText: "Dove butto questo?",
+      municipality: "Verona (AMIA)",
+      wasteRulesText: "Plastica e metalli.",
+      media: {
+        kind: "image",
+        mimeType: "image/jpeg",
+        dataBase64: "AQID",
+        filename: "pack.jpg",
+      },
+    });
+
+    expect(capturedSystemPrompts[1]).toContain("NON inventare MAI siti web/URL");
+    expect(capturedSystemPrompts[1]).toContain("E presente una foto");
+    expect(capturedSystemPrompts[1]).toContain("etichetta");
+  });
+
+  it("instructs parseUserIntent to route eco-center hours, contacts, and operator site queries to waste_question", async () => {
+    let capturedUserPrompt = "";
+    const runMock = vi.fn(async (_model: string, input: { messages?: Array<{ role: string; content: string }> }) => {
+      capturedUserPrompt = input.messages?.find((m) => m.role === "user")?.content ?? "";
+      return {
+        response: JSON.stringify({
+          intent: "waste_question",
+          wasteItemQuery: "orari isola ecologica Amia",
+        }),
+      };
+    });
+
+    const router = new FreeLLMRouter({
+      workersAi: { run: runMock },
+      providerOrder: ["workers_ai"],
+    });
+
+    const parsed = await router.parseUserIntent({
+      messageText: "Quali sono gli orari dell'isola ecologica Amia?",
+      hasMedia: false,
+      hasPendingSwapForUser: false,
+    });
+
+    expect(parsed.intent).toBe("waste_question");
+    expect(capturedUserPrompt).toContain("isole ecologiche");
+    expect(capturedUserPrompt).toContain("sito ufficiale");
+    expect(capturedUserPrompt).toContain("numeri verdi");
+  });
 });
