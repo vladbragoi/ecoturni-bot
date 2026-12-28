@@ -3858,4 +3858,181 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(grpAReply).not.toContain("Luglio");
     expect(grpAReply).not.toContain("Scala B Segreta");
   });
+
+  it("answers general waste questions in DM for users with zero group memberships without leaking configured groups", async () => {
+    const db = createInMemoryD1();
+    const localRepo = new CondoRepository(db);
+    const analytics = new AnalyticsService(db, "unlinked-dm-salt");
+    const adapter = new MockAdapter();
+
+    // Seed a secret configured group on another channel
+    const { group: secretGroup } = await localRepo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100999",
+      name: "Condominio Segreto",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    await localRepo.updateGroupOnboarding(secretGroup.id, {
+      municipality: "Comune Segreto",
+      wasteRulesText: "Regola segreta: isola ecologica aperta solo il martedi 14-16.",
+      onboardingState: "active",
+    });
+
+    const classifyCalls: Array<{
+      municipality: string | null;
+      wasteRulesText: string | null;
+      isPrivateChat?: boolean;
+    }> = [];
+
+    const mockLlm: LLMClient = {
+      isConfigured: true,
+      async parseCensusReply() {
+        throw new Error("unused");
+      },
+      async extractMunicipalSchedule() {
+        throw new Error("unused");
+      },
+      async extractExistingCalendar() {
+        throw new Error("unused");
+      },
+      async extractWasteRegulation() {
+        throw new Error("unused");
+      },
+      async summarizeWasteRegulation() {
+        throw new Error("unused");
+      },
+      async classifyWasteItem(params) {
+        classifyCalls.push({
+          municipality: params.municipality,
+          wasteRulesText: params.wasteRulesText,
+          isPrivateChat: params.isPrivateChat,
+        });
+        return "📍 *Isole Ecologiche*\n\n• Per orari esatti locali aggiungi il bot al tuo gruppo condominiale.";
+      },
+      async parseUserIntent(params) {
+        if (/isole ecologiche/i.test(params.messageText)) {
+          return {
+            intent: "waste_question",
+            targetHouseholdHint: null,
+            wasteItemQuery: params.messageText,
+            binFilter: null,
+            targetDateIso: null,
+            municipalityName: null,
+            regulationText: null,
+            conversationalReply: null,
+          };
+        }
+        return {
+          intent: "unknown",
+          targetHouseholdHint: null,
+          wasteItemQuery: null,
+          binFilter: null,
+          targetDateIso: null,
+          municipalityName: null,
+          regulationText: null,
+          conversationalReply: null,
+        };
+      },
+    };
+
+    const waAdapter = {
+      channel: "whatsapp" as const,
+      async sendMessage(msg: Parameters<typeof adapter.sendMessage>[0]) {
+        return adapter.sendMessage(msg);
+      },
+      async sendDirectMessage(userId: string, text: string) {
+        return adapter.sendDirectMessage(userId, text);
+      },
+      async fetchGroupParticipants() {
+        return adapter.fetchGroupParticipants();
+      },
+    };
+
+    const orch = new BotOrchestrator(
+      localRepo,
+      mockLlm,
+      {
+        defaultTimezone: "Europe/Rome",
+        defaultReminderTime: "09:00",
+        publicBaseUrl: "https://ecoturni.example.com",
+        censusDmsPerTick: 2,
+      },
+      analytics
+    );
+
+    const now = new Date("2026-12-28T20:25:00.000Z");
+
+    // 1. Greeting returns welcome message mentioning /inizia
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "wa-greet",
+        chatId: "390001112222@s.whatsapp.net",
+        isGroup: false,
+        senderId: "390001112222@s.whatsapp.net",
+        senderName: "Nuovo Utente",
+        text: "Ciao",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      waAdapter,
+      now
+    );
+    expect(adapter.directMessages.at(-1)?.text).toContain("/inizia");
+    expect(classifyCalls).toHaveLength(0);
+
+    // 2. Waste question runs LLM with strictly neutral null municipality/rules (zero leakage from Telegram group)
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "wa-waste",
+        chatId: "390001112222@s.whatsapp.net",
+        isGroup: false,
+        senderId: "390001112222@s.whatsapp.net",
+        senderName: "Nuovo Utente",
+        text: "Quali sono gli orari delle isole ecologiche?",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      waAdapter,
+      now
+    );
+    expect(classifyCalls).toHaveLength(1);
+    expect(classifyCalls[0]).toEqual({
+      municipality: null,
+      wasteRulesText: null,
+      isPrivateChat: true,
+    });
+    const wasteReply = adapter.directMessages.at(-1)?.text ?? "";
+    expect(wasteReply).toContain("Isole Ecologiche");
+    expect(wasteReply).not.toContain("Comune Segreto");
+    expect(wasteReply).not.toContain("Regola segreta");
+
+    // 3. Group info query is deterministically blocked for privacy
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "wa-priv",
+        chatId: "390001112222@s.whatsapp.net",
+        isGroup: false,
+        senderId: "390001112222@s.whatsapp.net",
+        senderName: "Nuovo Utente",
+        text: "Quanti condomini hai configurati?",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      waAdapter,
+      now
+    );
+    const blockedReply = adapter.directMessages.at(-1)?.text ?? "";
+    expect(blockedReply).toContain("Informazioni condominiali non disponibili in chat privata");
+    expect(blockedReply).not.toContain("Condominio Segreto");
+  });
 });

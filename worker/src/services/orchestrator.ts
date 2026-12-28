@@ -84,6 +84,9 @@ const PRIVATE_CHAT_GROUP_INFO_BLOCKED_REPLY =
 const DM_GROUP_QUERY_RE =
   /\b(?:quanti|quali|elenco|lista|nomi|info|informazioni|dettagli|stato|configuraz\w*|membri|partecipanti)\b[\s\S]{0,40}\b(?:condomin\w*|grupp\w*|nucle[oi]|turn[oi]|calendari\w*|comun[ei])\b|\b(?:condomin\w*|grupp\w*)\b[\s\S]{0,25}\b(?:configurat\w*|attivi|gestit\w*|registrat\w*|salvat\w*|presenti|esistenti)\b|\b(?:a\s+chi\s+tocca|chi\s+(?:è|e)\s+di\s+turno|prossim[oi]\s+turn[oi]|mio\s+turno|che\s+comune\s+(?:è|e)\s+(?:impostato|configurato))\b/i;
 
+const DM_GREETING_ONLY_RE =
+  /^(?:\/(?:start|inizia)(?:@\w+)?|ciao|salve|buongiorno|buonasera|buonanotte|hey|ehi|hello|hi|eccomi)[!.,?\s]*$/i;
+
 function truncatePreview(text: string, maxLen = 220): string {
   const compact = text.replace(/\s+/g, " ").trim();
   if (compact.length <= maxLen) return compact;
@@ -834,32 +837,61 @@ export class BotOrchestrator {
       event.senderId,
       event.channel
     );
-    if (memberships.length === 0) {
-      await this.recordAnalytics({
-        eventType: "message",
-        channel: event.channel,
-        chatScope: "dm",
-        rawUserId: event.senderId,
-        action: "dm_welcome",
-        status: "ok",
-        latencyMs: Date.now() - startedAt,
-      });
-      await adapter.sendDirectMessage(
-        event.senderId,
-        "👋 Ciao! Per iniziare, aggiungimi al gruppo del tuo condominio e scrivi */inizia* (oppure citami nel gruppo)."
-      );
-      return;
-    }
+    let censusTarget: (typeof memberships)[number] | undefined;
+    let group: CondoGroup;
+    let dmWasteCtx: DmWasteContext;
 
-    // Prioritize membership awaiting census confirmation during an active census onboarding
-    const censusTarget = memberships.find(
-      (m) =>
-        m.group.onboardingState === "census_in_progress" &&
-        (m.member.censusStatus === "pending" || m.member.censusStatus === "dm_sent")
-    );
-    const target = censusTarget ?? memberships[0]!;
-    const { group } = target;
-    const dmWasteCtx = this.resolveDmWasteContext(memberships);
+    if (memberships.length === 0) {
+      if (!event.media && (!trimmedDm || DM_GREETING_ONLY_RE.test(trimmedDm))) {
+        await this.recordAnalytics({
+          eventType: "message",
+          channel: event.channel,
+          chatScope: "dm",
+          rawUserId: event.senderId,
+          action: "dm_welcome",
+          status: "ok",
+          latencyMs: Date.now() - startedAt,
+        });
+        await adapter.sendDirectMessage(
+          event.senderId,
+          "👋 Ciao! Per attivare i turni condominiali, aggiungimi al gruppo del tuo condominio e scrivi */inizia* (oppure citami nel gruppo).\n\nQui in chat privata puoi comunque chiedermi dubbi generali sulla raccolta differenziata o inviarmi una foto di un rifiuto!"
+        );
+        return;
+      }
+
+      group = {
+        id: "",
+        channel: event.channel,
+        externalChatId: event.chatId,
+        name: "",
+        publicToken: "",
+        municipality: null,
+        timezone: this.cfg.defaultTimezone,
+        reminderTime: this.cfg.defaultReminderTime,
+        onboardingState: "active",
+        pendingScheduleJson: null,
+        pendingActionJson: null,
+        wasteRulesText: null,
+        wasteRulesSummary: null,
+        lastReminderDate: null,
+      };
+      dmWasteCtx = {
+        municipality: null,
+        wasteRulesText: null,
+        wasteRulesSummary: null,
+        multiMunicipality: false,
+      };
+    } else {
+      // Prioritize membership awaiting census confirmation during an active census onboarding
+      censusTarget = memberships.find(
+        (m) =>
+          m.group.onboardingState === "census_in_progress" &&
+          (m.member.censusStatus === "pending" || m.member.censusStatus === "dm_sent")
+      );
+      const target = censusTarget ?? memberships[0]!;
+      group = target.group;
+      dmWasteCtx = this.resolveDmWasteContext(memberships);
+    }
 
     if (trimmedDm.startsWith("/")) {
       const cmdToken = trimmedDm.split(/\s+/)[0]?.toLowerCase().split("@")[0] ?? "slash";
