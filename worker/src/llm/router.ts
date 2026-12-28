@@ -409,6 +409,7 @@ export class FreeLLMRouter implements LLMClient {
   private readonly openRouterModel: string;
   private readonly providerOrder: LLMProviderName[];
   private readonly onTelemetry?: (event: LLMTelemetryEvent) => void | Promise<void>;
+  private readonly deprioritizedProviders = new Set<LLMProviderName>();
 
   constructor(cfg: LLMRouterConfig) {
     this.geminiApiKey = (cfg.geminiApiKey ?? "").trim();
@@ -498,6 +499,7 @@ export class FreeLLMRouter implements LLMClient {
     media?: MediaAttachment;
     jsonSchema?: Record<string, unknown>;
     maxTokens?: number;
+    hasFallback?: boolean;
   }): Promise<string> {
     const userContent: Array<Record<string, unknown>> = [
       { type: "text", text: params.prompt },
@@ -569,16 +571,28 @@ export class FreeLLMRouter implements LLMClient {
       const attempt = useEnhancedOptions ? 1 : 2;
       const timeoutMs =
         params.media?.kind === "document"
-          ? useEnhancedOptions
-            ? 25_000
-            : 20_000
-          : (params.maxTokens ?? 2048) >= 3000
-            ? useEnhancedOptions
-              ? 18_000
-              : 14_000
+          ? params.hasFallback
+            ? 15_000
             : useEnhancedOptions
-              ? 10_000
-              : 8_000;
+              ? 25_000
+              : 20_000
+          : params.media?.kind === "image"
+            ? params.hasFallback
+              ? 8_000
+              : useEnhancedOptions
+                ? 10_000
+                : 8_000
+            : (params.maxTokens ?? 2048) >= 3000
+              ? params.hasFallback
+                ? 12_000
+                : useEnhancedOptions
+                  ? 18_000
+                  : 14_000
+              : params.hasFallback
+                ? 7_000
+                : useEnhancedOptions
+                  ? 10_000
+                  : 8_000;
 
       let data: {
         model?: string;
@@ -591,12 +605,11 @@ export class FreeLLMRouter implements LLMClient {
         const resp = await sendRequest(useEnhancedOptions, timeoutMs);
         if (!resp.ok) {
           const errBody = await resp.text();
+          const isCompatStatus = resp.status === 400 || resp.status === 404;
+          const isTransientStatus = resp.status === 429 || resp.status >= 500;
           if (
             useEnhancedOptions &&
-            (resp.status === 400 ||
-              resp.status === 404 ||
-              resp.status === 429 ||
-              resp.status >= 500)
+            (isCompatStatus || (isTransientStatus && !params.hasFallback))
           ) {
             console.warn(
               JSON.stringify({
@@ -615,7 +628,7 @@ export class FreeLLMRouter implements LLMClient {
           (err instanceof Error &&
             (err.name === "TimeoutError" || err.name === "AbortError")) ||
           /timeout|aborted/i.test(String(err));
-        if (useEnhancedOptions && isTimeout) {
+        if (useEnhancedOptions && isTimeout && !params.hasFallback) {
           console.warn(
             JSON.stringify({
               message: "openrouter_retry_timeout",
@@ -694,7 +707,7 @@ export class FreeLLMRouter implements LLMClient {
       ? [...new Set([this.workersAiModel, this.workersAiFallbackModel])]
       : [...new Set([this.workersAiTextModel, this.workersAiFallbackModel])];
     const timeoutsMs = isImage
-      ? [14_000, 9_000]
+      ? [11_000, 8_000]
       : (params.maxTokens ?? 2048) >= 3000
         ? [18_000, 14_000]
         : [10_000, 8_000];
@@ -873,23 +886,30 @@ export class FreeLLMRouter implements LLMClient {
       }
     }
 
+    const orderedProviders = [...this.providerOrder].sort((a, b) => {
+      const aDep = this.deprioritizedProviders.has(a) ? 1 : 0;
+      const bDep = this.deprioritizedProviders.has(b) ? 1 : 0;
+      return aDep - bDep;
+    });
+
     const runnable: Array<{
       name: LLMProviderName;
       model: string;
-      run: () => Promise<string>;
+      run: (hasFallback: boolean) => Promise<string>;
     }> = [];
-    for (const provider of this.providerOrder) {
+    for (const provider of orderedProviders) {
       if (provider === "openrouter" && this.openRouterApiKey) {
         runnable.push({
           name: "openrouter",
           model: this.openRouterModel,
-          run: () =>
+          run: (hasFallback) =>
             this.callOpenRouter({
               systemInstruction: params.systemInstruction,
               prompt: effectivePrompt,
               media: effectiveMedia,
               jsonSchema: params.jsonSchema,
               maxTokens: params.maxTokens,
+              hasFallback,
             }),
         });
       } else if (
@@ -929,7 +949,7 @@ export class FreeLLMRouter implements LLMClient {
       const fallbackAvailable = i < runnable.length - 1;
       const startedAt = Date.now();
       try {
-        const result = await step.run();
+        const result = await step.run(fallbackAvailable);
         await this.emitTelemetry({
           operation,
           provider: step.name,
@@ -941,6 +961,10 @@ export class FreeLLMRouter implements LLMClient {
         return result;
       } catch (err) {
         const errorCode = sanitizeErrorCode(err);
+        const msg = err instanceof Error ? err.message : String(err);
+        if (errorCode === "timeout" || /HTTP (?:429|5\d\d)\b/.test(msg)) {
+          this.deprioritizedProviders.add(step.name);
+        }
         await this.emitTelemetry({
           operation,
           provider: step.name,

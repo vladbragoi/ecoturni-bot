@@ -1030,17 +1030,22 @@ export class BotOrchestrator {
     try {
       reply = await this.dispatchNaturalLanguage(group, event, adapter, now, true, dmWasteCtx);
     } catch (err) {
+      const errorCode = sanitizeErrorCode(err);
       await this.recordAnalytics({
         eventType: "natural_language",
         channel: event.channel,
         chatScope: "dm",
         rawUserId: event.senderId,
         action: "dm_nl",
-        status: "error",
+        status: errorCode === "timeout" ? "timeout" : "error",
         latencyMs: Date.now() - startedAt,
-        errorCode: sanitizeErrorCode(err),
+        errorCode,
       });
-      throw err;
+      await adapter.sendDirectMessage(
+        event.senderId,
+        "⏳ I servizi AI gratuiti sono momentaneamente sovraccarichi. Riprova tra qualche secondo!"
+      );
+      return;
     }
     const isBlocked = reply === PRIVATE_CHAT_GROUP_INFO_BLOCKED_REPLY;
     await this.recordAnalytics({

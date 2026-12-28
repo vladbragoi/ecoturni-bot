@@ -1132,7 +1132,7 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     });
 
     expect(answer).toContain("Workers AI fallback");
-    expect(fetchMock).toHaveBeenCalledTimes(2); // attempt 1 + retry on 429
+    expect(fetchMock).toHaveBeenCalledTimes(1); // fast failover on 429 when Workers AI fallback is available
     expect(runMock).toHaveBeenCalledTimes(1);
   });
 
@@ -1518,5 +1518,63 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     expect(capturedSystemPrompt).toContain("year_recap");
     expect(capturedUserPrompt).toContain("year_recap");
     expect(capturedUserPrompt).toContain("com'e andato il mio 2026");
+  });
+
+  it("fails over immediately on OpenRouter timeout when fallback exists and deprioritizes OpenRouter for subsequent calls", async () => {
+    const fetchMock = vi.fn(async () => {
+      throw Object.assign(new Error("The operation was aborted due to timeout"), {
+        name: "TimeoutError",
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const runMock = vi.fn(async (_model: string, input: Record<string, unknown>) => {
+      const sys = String(
+        (input.messages as Array<{ role: string; content: string }>)[0]?.content ?? ""
+      );
+      if (sys.includes("JSON Schema")) {
+        return {
+          response: JSON.stringify({
+            intent: "waste_question",
+            targetHouseholdHint: null,
+            wasteItemQuery: "isole ecologiche",
+            binFilter: null,
+            targetDateIso: null,
+            municipalityName: null,
+            regulationText: null,
+            conversationalReply: null,
+          }),
+        };
+      }
+      return { response: "♻️ *Isole Ecologiche*\n\n• Risposta da Workers AI fallback." };
+    });
+
+    const router = new FreeLLMRouter({
+      openRouterApiKey: "test-openrouter-key",
+      openRouterModel: "openrouter/free",
+      workersAi: { run: runMock },
+      providerOrder: ["openrouter", "workers_ai"],
+    });
+
+    const intent = await router.parseUserIntent({
+      messageText: "Quali sono gli orari delle isole ecologiche?",
+      hasMedia: false,
+      hasPendingSwapForUser: false,
+    });
+    expect(intent.intent).toBe("waste_question");
+    // OpenRouter must only be attempted ONCE (no double timeout retry when Workers AI fallback is available)
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(runMock).toHaveBeenCalledTimes(1);
+
+    // Second call on the same request router skips deprioritized OpenRouter and goes straight to Workers AI
+    const reply = await router.classifyWasteItem({
+      queryText: "isole ecologiche",
+      municipality: "Verona",
+      wasteRulesText: null,
+      isPrivateChat: true,
+    });
+    expect(reply).toContain("Workers AI fallback");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(runMock).toHaveBeenCalledTimes(2);
   });
 });
