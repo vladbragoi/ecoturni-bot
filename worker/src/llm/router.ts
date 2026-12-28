@@ -211,6 +211,7 @@ const REGULATION_JSON_SCHEMA = {
 export interface UserIntentContext {
   todayLabel: string;
   todayIso: string;
+  isPrivateChat?: boolean;
   groupName: string;
   municipality: string | null;
   reminderTime: string;
@@ -259,6 +260,7 @@ export interface LLMClient {
     municipality: string | null;
     wasteRulesText: string | null;
     media?: MediaAttachment;
+    isPrivateChat?: boolean;
   }): Promise<string>;
   parseUserIntent(params: {
     messageText: string;
@@ -1066,9 +1068,13 @@ export class FreeLLMRouter implements LLMClient {
     municipality: string | null;
     wasteRulesText: string | null;
     media?: MediaAttachment;
+    isPrivateChat?: boolean;
   }): Promise<string> {
     const mediaInstruction = params.media
       ? " E presente una foto: leggi anche eventuali simboli o diciture di smaltimento sull'etichetta (es. codici materiale o 'Raccolta Plastica/Carta/Alluminio') e combinali con il regolamento del comune."
+      : "";
+    const privateChatInstruction = params.isPrivateChat
+      ? " Sei in chat privata: non menzionare mai nomi di condomini o gruppi configurati."
       : "";
     const systemInstruction =
       "Sei EcoTurni, assistente AI per la raccolta differenziata condominiale in Italia. " +
@@ -1084,12 +1090,17 @@ export class FreeLLMRouter implements LLMClient {
       "applica le buone pratiche standard italiane avvisando brevemente di verificare in caso di dubbi. " +
       "NON inventare MAI siti web/URL, indirizzi, orari di apertura, email o numeri di telefono che non siano presenti nel regolamento locale salvato: " +
       "se un dato specifico (es. orario o URL) manca, dillo chiaramente senza indovinarlo." +
-      mediaInstruction;
+      mediaInstruction +
+      privateChatInstruction;
 
     const prompt = [
-      `Comune del condominio: ${params.municipality ?? "Non specificato"}`,
+      params.isPrivateChat
+        ? `Comune di riferimento: ${params.municipality ?? "Non specificato"}`
+        : `Comune del condominio: ${params.municipality ?? "Non specificato"}`,
       `Regolamento locale salvato:\n${params.wasteRulesText ?? "(Nessun regolamento caricato)"}`,
-      `Richiesta del condomino: "${params.queryText || "Dove devo buttare l'oggetto mostrato nell'immagine?"}"`,
+      params.isPrivateChat
+        ? `Richiesta utente: "${params.queryText || "Dove devo buttare l'oggetto mostrato nell'immagine?"}"`
+        : `Richiesta del condomino: "${params.queryText || "Dove devo buttare l'oggetto mostrato nell'immagine?"}"`,
     ].join("\n\n");
 
     return this.generate({
@@ -1108,6 +1119,7 @@ export class FreeLLMRouter implements LLMClient {
     context?: UserIntentContext;
     media?: MediaAttachment;
   }): Promise<ParsedUserIntent> {
+    const isPrivateChat = Boolean(params.context?.isPrivateChat);
     const systemInstruction =
       "Sei EcoTurni, assistente condominiale naturale. " +
       "Classifica l'intento del messaggio scegliendo l'azione corretta in JSON. " +
@@ -1120,36 +1132,50 @@ export class FreeLLMRouter implements LLMClient {
       "Usa help SOLO se l'utente chiede esplicitamente cosa sai fare o l'elenco dei comandi. " +
       "Per saluti, ringraziamenti o domande su come funziona EcoTurni, durata del calendario attuale, aggiornamenti automatici, generazione turni o promemoria (es. orario promemoria, comune configurato), " +
       "usa chat e scrivi una conversationalReply precisa, chiara e basata ESCLUSIVAMENTE sui dati in 'Contesto gruppo' e 'Funzionamento reale di EcoTurni': non dire mai 'non ho informazioni' se il dato e nel contesto e non inventare sincronizzazioni automatiche con il Comune. " +
-      "Per conversationalReply su Telegram usa formattazione ariosa da smartphone: breve intestazione con emoji e *grassetto*, riga vuota ed elenco puntato con '• ' quando elenchi piu elementi (es. nuclei condominiali, regole, orari), evitando muri di testo; usa solo *grassetto* singolo (mai ** o #).";
+      "Per conversationalReply su Telegram usa formattazione ariosa da smartphone: breve intestazione con emoji e *grassetto*, riga vuota ed elenco puntato con '• ' quando elenchi piu elementi (es. nuclei condominiali, regole, orari), evitando muri di testo; usa solo *grassetto* singolo (mai ** o #)." +
+      (isPrivateChat
+        ? " MODALITA CHAT PRIVATA (PRIVACY OBBLIGATORIA): sei in una conversazione privata 1-a-1 con l'utente, NON in un gruppo condominiale. NON devi MAI fornire, confermare o modificare informazioni su condomini, gruppi configurati, quanti condomini/gruppi gestisci, nomi di gruppi/nuclei/condomini, comuni configurati, turni, calendario o configurazioni di gruppo. Se l'utente chiede informazioni su condomini, gruppi configurati, nuclei, turni, calendario, comune o configurazione (es. 'quanti condomini hai configurati?', 'quali gruppi gestisci?', 'chi e di turno?', 'che comune e impostato?'), classifica l'intento come uno degli intenti di gruppo dedicati (es. census_status, upcoming_shifts, today_shift, show_calendar_link, update_municipality) cosi verra bloccato in modo deterministico, oppure se usi chat rispondi chiaramente che per privacy in chat privata non puoi fornire informazioni su condomini o gruppi configurati e invitalo a scrivere nel gruppo condominiale. In chat privata puoi rispondere solo a domande generiche su come funziona EcoTurni, saluti, oppure domande sulla raccolta differenziata (waste_question, regulation_summary, regulation_full)."
+        : "");
 
     const contextLines = params.context
-      ? [
-          `Contesto gruppo:`,
-          `- Data di oggi: ${params.context.todayLabel} (${params.context.todayIso}, fuso ${params.context.timezone})`,
-          `- Gruppo: ${params.context.groupName}`,
-          `- Comune: ${params.context.municipality ?? "Non configurato"}`,
-          `- Orario promemoria: ${params.context.reminderTime}`,
-          `- Stato onboarding: ${params.context.onboardingState}`,
-          `- Regolamento rifiuti presente: ${params.context.hasWasteRules ? "si" : "no"}`,
-          `- Modifica in attesa di conferma: ${params.context.pendingActionSummary ?? "nessuna"}`,
-          `- Mittente: ${params.context.senderName} (nucleo: ${params.context.senderHouseholdLabel ?? "non assegnato"})`,
-          `- Nuclei attivi: ${params.context.activeHouseholds.join(", ") || "(nessuno)"}`,
-          params.context.calendarCoverageSummary
-            ? `- Copertura calendario attuale: ${params.context.calendarCoverageSummary}`
-            : "",
-          params.context.collectionRulesSummary &&
-          params.context.collectionRulesSummary.length > 0
-            ? `- Regole raccolta configurate: ${params.context.collectionRulesSummary.join(" | ")}`
-            : "",
-          `- Prossimi turni noti: ${params.context.upcomingShiftsSummary.join(" | ") || "(nessuno)"}`,
-          `Funzionamento reale di EcoTurni:`,
-          `- Generazione turni: 100% deterministica (non AI), rotazione settimanale equa (1 settimana = 1 nucleo familiare tra i soli nuclei partecipanti; coppie/famiglie nello stesso nucleo fanno 1 solo turno) seguendo le regole configurate del Comune (settimanali, settimane ISO pari/dispari e festivita salvate).`,
-          `- Durata e rinnovo automatico: alla configurazione iniziale genera almeno 16 settimane (o 2 settimane per nucleo). Un controllo automatico gira ogni 15 minuti e, quando restano meno di 21 giorni di turni programmati, estende automaticamente il calendario aggiungendo almeno 12 nuove settimane (continuando dal nucleo successivo in rotazione) e invia un avviso nel gruppo con i link aggiornati.`,
-          `- Aggiornamenti: scambi turno, aggiunte/rimozioni di partecipanti o riconfigurazioni confermate aggiornano subito il database, la pagina web (cache 1 min) e il feed .ics (cache 5 min; Google/Apple Calendar ricaricano l'abbonamento .ics periodicamente). EcoTurni NON scarica da solo cambi di calendario dal Comune: se il Comune cambia giorni/volantino, basta inviare il nuovo PDF/foto o testo in chat e confermare.`,
-          `- Promemoria: controllati ogni 15 minuti; nei giorni con raccolta prevista, a partire dall'orario promemoria configurato (${params.context.reminderTime}, fuso ${params.context.timezone}), EcoTurni invia un promemoria nel gruppo taggando i referenti del nucleo di turno (una volta al giorno).`,
-          `- Condomini esterni al gruppo: possono partecipare alla rotazione aggiungendoli manualmente (in linguaggio naturale o con /nuclei aggiungi <nome> e /nuclei rimuovi <nome>, sempre previa conferma); compaiono nel calendario web/PDF e nel feed .ics, e nei promemoria sono indicati come esterni al gruppo.`,
-          `- Importazione calendario esistente: e possibile copiare esattamente un calendario condominiale gia pronto (date/bidoni o settimane assegnate ai nuclei) tramite /importa o linguaggio naturale (da testo, foto o PDF), anche senza membri presenti nel gruppo, sempre previa conferma.`,
-        ].filter(Boolean)
+      ? isPrivateChat
+        ? [
+            `Contesto chat privata (1-a-1 con il bot):`,
+            `- Data di oggi: ${params.context.todayLabel} (${params.context.todayIso}, fuso ${params.context.timezone})`,
+            `- Modalita: chat privata diretta (nessun accesso a dati di condomini o gruppi configurati)`,
+            `- Mittente: ${params.context.senderName}`,
+            `- Regolamento rifiuti disponibile per consultazione: ${params.context.hasWasteRules ? "si" : "no"}`,
+            `Funzionamento reale di EcoTurni:`,
+            `- Generazione turni: 100% deterministica (non AI), rotazione settimanale equa (1 settimana = 1 nucleo familiare tra i soli nuclei partecipanti; coppie/famiglie nello stesso nucleo fanno 1 solo turno) seguendo le regole del Comune configurate nel gruppo.`,
+            `- Privacy in chat privata: in chat diretta EcoTurni non accede ne risponde con dati di condomini o gruppi configurati; tutte le informazioni e modifiche condominiali sono disponibili solo scrivendo nel gruppo del condominio.`,
+          ]
+        : [
+            `Contesto gruppo:`,
+            `- Data di oggi: ${params.context.todayLabel} (${params.context.todayIso}, fuso ${params.context.timezone})`,
+            `- Gruppo: ${params.context.groupName}`,
+            `- Comune: ${params.context.municipality ?? "Non configurato"}`,
+            `- Orario promemoria: ${params.context.reminderTime}`,
+            `- Stato onboarding: ${params.context.onboardingState}`,
+            `- Regolamento rifiuti presente: ${params.context.hasWasteRules ? "si" : "no"}`,
+            `- Modifica in attesa di conferma: ${params.context.pendingActionSummary ?? "nessuna"}`,
+            `- Mittente: ${params.context.senderName} (nucleo: ${params.context.senderHouseholdLabel ?? "non assegnato"})`,
+            `- Nuclei attivi: ${params.context.activeHouseholds.join(", ") || "(nessuno)"}`,
+            params.context.calendarCoverageSummary
+              ? `- Copertura calendario attuale: ${params.context.calendarCoverageSummary}`
+              : "",
+            params.context.collectionRulesSummary &&
+            params.context.collectionRulesSummary.length > 0
+              ? `- Regole raccolta configurate: ${params.context.collectionRulesSummary.join(" | ")}`
+              : "",
+            `- Prossimi turni noti: ${params.context.upcomingShiftsSummary.join(" | ") || "(nessuno)"}`,
+            `Funzionamento reale di EcoTurni:`,
+            `- Generazione turni: 100% deterministica (non AI), rotazione settimanale equa (1 settimana = 1 nucleo familiare tra i soli nuclei partecipanti; coppie/famiglie nello stesso nucleo fanno 1 solo turno) seguendo le regole configurate del Comune (settimanali, settimane ISO pari/dispari e festivita salvate).`,
+            `- Durata e rinnovo automatico: alla configurazione iniziale genera almeno 16 settimane (o 2 settimane per nucleo). Un controllo automatico gira ogni 15 minuti e, quando restano meno di 21 giorni di turni programmati, estende automaticamente il calendario aggiungendo almeno 12 nuove settimane (continuando dal nucleo successivo in rotazione) e invia un avviso nel gruppo con i link aggiornati.`,
+            `- Aggiornamenti: scambi turno, aggiunte/rimozioni di partecipanti o riconfigurazioni confermate aggiornano subito il database, la pagina web (cache 1 min) e il feed .ics (cache 5 min; Google/Apple Calendar ricaricano l'abbonamento .ics periodicamente). EcoTurni NON scarica da solo cambi di calendario dal Comune: se il Comune cambia giorni/volantino, basta inviare il nuovo PDF/foto o testo in chat e confermare.`,
+            `- Promemoria: controllati ogni 15 minuti; nei giorni con raccolta prevista, a partire dall'orario promemoria configurato (${params.context.reminderTime}, fuso ${params.context.timezone}), EcoTurni invia un promemoria nel gruppo taggando i referenti del nucleo di turno (una volta al giorno).`,
+            `- Condomini esterni al gruppo: possono partecipare alla rotazione aggiungendoli manualmente (in linguaggio naturale o con /nuclei aggiungi <nome> e /nuclei rimuovi <nome>, sempre previa conferma); compaiono nel calendario web/PDF e nel feed .ics, e nei promemoria sono indicati come esterni al gruppo.`,
+            `- Importazione calendario esistente: e possibile copiare esattamente un calendario condominiale gia pronto (date/bidoni o settimane assegnate ai nuclei) tramite /importa o linguaggio naturale (da testo, foto o PDF), anche senza membri presenti nel gruppo, sempre previa conferma.`,
+          ].filter(Boolean)
       : [];
 
     const prompt = [

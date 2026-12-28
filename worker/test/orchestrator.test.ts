@@ -645,7 +645,7 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(adapter.groupMessages[0]?.text).toContain("Milano");
   });
 
-  it("routes a PDF sent in DM directly to extractMunicipalSchedule during awaiting_schedule", async () => {
+  it("blocks a PDF sent in DM for privacy during awaiting_schedule without modifying group state", async () => {
     const adapter = new MockAdapter();
     const { group } = await repo.findOrCreateGroup({
       channel: "telegram",
@@ -696,10 +696,13 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     );
 
     expect((await repo.getGroupById(group.id))?.onboardingState).toBe(
-      "awaiting_schedule_confirm"
+      "awaiting_schedule"
     );
     expect(adapter.directMessages).toHaveLength(1);
-    expect(adapter.directMessages[0]?.text).toContain("Milano");
+    expect(adapter.directMessages[0]?.text).toContain("chat privata");
+    expect(adapter.directMessages[0]?.text).toContain("privacy");
+    expect(adapter.directMessages[0]?.text).not.toContain("Milano");
+    expect(adapter.directMessages[0]?.text).not.toContain("EcoTurni DM");
   });
 
   it("routes waste questions during awaiting_schedule to classifyWasteItem instead of extractMunicipalSchedule", async () => {
@@ -1357,7 +1360,7 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     for (const cmd of ["/oggi", "/prossimi", "/calendario", "/nuclei"]) {
       await sendGroup(`cmd-${cmd}`, cmd);
     }
-    // 2. Slash commands in DM MUST also execute deterministically with zero parseUserIntent calls
+    // 2. Group slash commands in DM MUST be deterministically blocked for privacy with zero parseUserIntent calls
     await spyOrchestrator.handleEvent(
       {
         type: "message",
@@ -1377,7 +1380,9 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     );
     expect(parseIntentCalls).toBe(0);
     expect(adapter.groupMessages[0]?.text).toContain("Lunedì 28/12/2026");
-    expect(adapter.directMessages[0]?.text).toContain("Lunedì 28/12/2026");
+    expect(adapter.directMessages[0]?.text).toContain("chat privata");
+    expect(adapter.directMessages[0]?.text).not.toContain("Lunedì 28/12/2026");
+    expect(adapter.directMessages[0]?.text).not.toContain("Famiglia Rossi");
 
     // 3. Natural language: next shift
     await sendGroup("nl-next", "A chi tocca il prossimo turno?", true);
@@ -2756,7 +2761,7 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(adapter.groupMessages.at(-1)?.text).not.toContain("Conferma ancora in attesa");
   });
 
-  it("re-asks pending confirmation in DM for intermediate messages and stops after /confermo", async () => {
+  it("never leaks pending group confirmation or mutates group state from DM messages", async () => {
     const adapter = new MockAdapter();
     const { group } = await repo.findOrCreateGroup({
       channel: "telegram",
@@ -2799,6 +2804,26 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     });
 
     const now = new Date("2026-12-26T10:00:00.000Z");
+    await orchestrator.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "grp-stage-1",
+        chatId: group.externalChatId,
+        chatName: group.name,
+        isGroup: true,
+        senderId: "tg-dm",
+        senderName: "Elena",
+        text: "/comune Vicenza",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      adapter,
+      now
+    );
+    expect(adapter.groupMessages.at(-1)?.text).toContain("Conferma cambio comune");
+
     const sendDm = (id: string, text: string) =>
       orchestrator.handleEvent(
         {
@@ -2818,22 +2843,23 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
         now
       );
 
-    await sendDm("dm-1", "/comune Vicenza");
-    expect(adapter.directMessages.at(-1)?.text).toContain("Conferma cambio comune");
+    for (const [idx, text] of [
+      "/comune Padova",
+      "/oggi",
+      "/confermo",
+      "/dove batteria",
+    ].entries()) {
+      await sendDm(`dm-privacy-${idx}`, text);
+      const reply = adapter.directMessages.at(-1)?.text ?? "";
+      expect(reply).not.toContain("Conferma ancora in attesa");
+      expect(reply).not.toContain("Vicenza");
+      expect(reply).not.toContain("Condominio DM");
+      expect(reply).not.toContain("carta");
+    }
 
-    await sendDm("dm-2", "/oggi");
-    const midDm = adapter.directMessages.at(-1)?.text ?? "";
-    expect(midDm).toContain("carta");
-    expect(midDm).toContain("⏳ *Conferma ancora in attesa:*");
-    expect(midDm).toContain("Vicenza");
-
-    await sendDm("dm-3", "/confermo");
-    const confirmDm = adapter.directMessages.at(-1)?.text ?? "";
-    expect(confirmDm).toContain("Vicenza");
-    expect(confirmDm).not.toContain("Conferma ancora in attesa");
-
-    await sendDm("dm-4", "/oggi");
-    expect(adapter.directMessages.at(-1)?.text).not.toContain("Conferma ancora in attesa");
+    const refreshed = await repo.getGroupById(group.id);
+    expect(refreshed?.municipality).toBe("Verona");
+    expect(refreshed?.pendingActionJson).toContain("Vicenza");
   });
 
   it("re-asks pending peer swap confirmation when target asks another question before accepting", async () => {
@@ -2988,5 +3014,287 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(reply).toContain("Verona (AMIA)");
     expect(reply).toContain("/confermo");
     expect(reply).toContain("/annulla");
+  });
+
+  it("scrubs LLM context and blocks condominium/group queries in direct messages", async () => {
+    const adapter = new MockAdapter();
+    const { group } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "dm-priv-nl-1",
+      name: "Condominio Segreto",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+
+    await repo.upsertParticipants(group.id, [
+      { externalUserId: "tg-priv", displayName: "Marco" },
+    ]);
+    const member = (await repo.getMemberByExternalUser(group.id, "tg-priv"))!;
+    const hh1 = await repo.createHousehold({
+      groupId: group.id,
+      label: "Famiglia Segreta Rossi",
+      participates: true,
+      rotationOrder: 0,
+    });
+    await repo.createHousehold({
+      groupId: group.id,
+      label: "Famiglia Segreta Bianchi",
+      participates: true,
+      rotationOrder: 1,
+    });
+    await repo.assignMemberToHousehold({
+      memberId: member.id,
+      householdId: hh1.id,
+      participates: true,
+      isPrimaryContact: true,
+      censusStatus: "confirmed",
+    });
+    await repo.updateGroupOnboarding(group.id, {
+      onboardingState: "active",
+      municipality: "Verona (AMIA)",
+      pendingActionJson: JSON.stringify({
+        type: "update_municipality",
+        municipality: "Padova",
+        previousMunicipality: "Verona (AMIA)",
+        requestedBy: "Marco",
+        requestedByUserId: "tg-priv",
+        createdAtIso: "2026-12-26T10:00:00.000Z",
+      }),
+    });
+
+    const capturedContexts: Array<Parameters<LLMClient["parseUserIntent"]>[0]["context"]> = [];
+    const capturedPendingSwapFlags: boolean[] = [];
+    const baseLlm = createMockLLM();
+    const spyLlm: LLMClient = {
+      ...baseLlm,
+      async parseUserIntent(params) {
+        capturedContexts.push(params.context);
+        capturedPendingSwapFlags.push(params.hasPendingSwapForUser);
+        if (/quanti condomini/i.test(params.messageText)) {
+          return {
+            intent: "chat",
+            targetHouseholdHint: null,
+            wasteItemQuery: null,
+            binFilter: null,
+            targetDateIso: null,
+            municipalityName: null,
+            regulationText: null,
+            conversationalReply: "Ecco la risposta inventata: Condominio Segreto!",
+          };
+        }
+        if (/quali gruppi/i.test(params.messageText)) {
+          return {
+            intent: "census_status",
+            targetHouseholdHint: null,
+            wasteItemQuery: null,
+            binFilter: null,
+            targetDateIso: null,
+            municipalityName: null,
+            regulationText: null,
+            conversationalReply: null,
+          };
+        }
+        return baseLlm.parseUserIntent(params);
+      },
+    };
+
+    const spyOrchestrator = new BotOrchestrator(repo, spyLlm, {
+      defaultTimezone: "Europe/Rome",
+      defaultReminderTime: "09:00",
+      publicBaseUrl: "https://ecoturni.example.com",
+      censusDmsPerTick: 2,
+    });
+
+    const now = new Date("2026-12-28T09:00:00.000Z");
+    const sendDm = (id: string, text: string) =>
+      spyOrchestrator.handleEvent(
+        {
+          type: "message",
+          channel: "telegram",
+          eventId: id,
+          chatId: "tg-priv",
+          isGroup: false,
+          senderId: "tg-priv",
+          senderName: "Marco",
+          text,
+          isMentioningBot: false,
+          isReplyToBot: false,
+          timestampIso: now.toISOString(),
+        },
+        adapter,
+        now
+      );
+
+    await sendDm("dm-priv-q1", "Quanti condomini hai configurati?");
+    await sendDm("dm-priv-q2", "Quali gruppi gestisci?");
+
+    expect(capturedContexts).toHaveLength(2);
+    for (const ctx of capturedContexts) {
+      expect(ctx?.isPrivateChat).toBe(true);
+      expect(ctx?.groupName).toBe("");
+      expect(ctx?.municipality).toBeNull();
+      expect(ctx?.activeHouseholds).toEqual([]);
+      expect(ctx?.upcomingShiftsSummary).toEqual([]);
+      expect(ctx?.pendingActionSummary).toBeNull();
+      expect(ctx?.senderHouseholdLabel).toBeNull();
+      expect(ctx?.collectionRulesSummary).toEqual([]);
+    }
+    expect(capturedPendingSwapFlags).toEqual([false, false]);
+
+    for (const dm of adapter.directMessages) {
+      expect(dm.text).toContain("chat privata");
+      expect(dm.text).not.toContain("Condominio Segreto");
+      expect(dm.text).not.toContain("Famiglia Segreta Rossi");
+      expect(dm.text).not.toContain("Famiglia Segreta Bianchi");
+      expect(dm.text).not.toContain("Padova");
+    }
+  });
+
+  it("blocks group slash commands in DM and keeps /start generic without mutating D1", async () => {
+    const adapter = new MockAdapter();
+    const { group } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "dm-priv-cmd-1",
+      name: "Condominio Comandi",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+
+    await repo.upsertParticipants(group.id, [
+      { externalUserId: "tg-cmd", displayName: "Sara" },
+    ]);
+    await repo.updateGroupOnboarding(group.id, {
+      onboardingState: "active",
+      municipality: "Verona (AMIA)",
+      wasteRulesText: "Pile e batterie: contenitori dedicati o isola ecologica.",
+    });
+
+    const now = new Date("2026-12-28T09:00:00.000Z");
+    const sendDm = (id: string, text: string) =>
+      orchestrator.handleEvent(
+        {
+          type: "message",
+          channel: "telegram",
+          eventId: id,
+          chatId: "tg-cmd",
+          isGroup: false,
+          senderId: "tg-cmd",
+          senderName: "Sara",
+          text,
+          isMentioningBot: false,
+          isReplyToBot: false,
+          timestampIso: now.toISOString(),
+        },
+        adapter,
+        now
+      );
+
+    await sendDm("cmd-start", "/start");
+    const startReply = adapter.directMessages.at(-1)?.text ?? "";
+    expect(startReply).toContain("Chat privata");
+    expect(startReply).not.toContain("Condominio Comandi");
+    expect(startReply).not.toContain("Verona (AMIA)");
+
+    for (const [idx, cmd] of [
+      "/oggi",
+      "/prossimi",
+      "/calendario",
+      "/nuclei",
+      "/comune Vicenza",
+      "/scambio Mario",
+      "/fatto",
+      "/inizia",
+      "/regolamento aggiorna nuovo testo regolamento completo",
+    ].entries()) {
+      await sendDm(`cmd-blk-${idx}`, cmd);
+      const reply = adapter.directMessages.at(-1)?.text ?? "";
+      expect(reply).toContain("chat privata");
+      expect(reply).not.toContain("Condominio Comandi");
+      expect(reply).not.toContain(group.publicToken);
+    }
+
+    const refreshed = await repo.getGroupById(group.id);
+    expect(refreshed?.municipality).toBe("Verona (AMIA)");
+    expect(refreshed?.pendingActionJson).toBeNull();
+    expect(refreshed?.wasteRulesText).toContain("Pile e batterie");
+  });
+
+  it("allows waste questions and read-only /regolamento in DM without leaking group calendar links or names", async () => {
+    const adapter = new MockAdapter();
+    const { group } = await repo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "dm-priv-waste-1",
+      name: "Condominio Privato Waste",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+
+    await repo.upsertParticipants(group.id, [
+      { externalUserId: "tg-waste", displayName: "Luca" },
+    ]);
+    await repo.updateGroupOnboarding(group.id, {
+      onboardingState: "active",
+      municipality: "Verona (AMIA)",
+      wasteRulesText: "Pile e batterie: contenitori dedicati o isola ecologica.",
+      wasteRulesSummary: "• *Pile e batterie*: contenitori dedicati o isola ecologica.",
+    });
+
+    let lastPrivateFlag: boolean | undefined;
+    const baseLlm = createMockLLM();
+    const spyLlm: LLMClient = {
+      ...baseLlm,
+      async classifyWasteItem(params) {
+        lastPrivateFlag = params.isPrivateChat;
+        return `♻️ *Dove buttare le batterie*\n\n• ${params.queryText}: contenitori dedicati.`;
+      },
+    };
+    const spyOrchestrator = new BotOrchestrator(repo, spyLlm, {
+      defaultTimezone: "Europe/Rome",
+      defaultReminderTime: "09:00",
+      publicBaseUrl: "https://ecoturni.example.com",
+      censusDmsPerTick: 2,
+    });
+
+    const now = new Date("2026-12-28T09:00:00.000Z");
+    const sendDm = (id: string, text: string) =>
+      spyOrchestrator.handleEvent(
+        {
+          type: "message",
+          channel: "telegram",
+          eventId: id,
+          chatId: "tg-waste",
+          isGroup: false,
+          senderId: "tg-waste",
+          senderName: "Luca",
+          text,
+          isMentioningBot: false,
+          isReplyToBot: false,
+          timestampIso: now.toISOString(),
+        },
+        adapter,
+        now
+      );
+
+    await sendDm("dm-w-nl", "Dove posso buttare le batterie?");
+    expect(lastPrivateFlag).toBe(true);
+    expect(adapter.directMessages.at(-1)?.text).toContain("batterie");
+
+    lastPrivateFlag = undefined;
+    await sendDm("dm-w-cmd", "/dove batterie");
+    expect(lastPrivateFlag).toBe(true);
+    expect(adapter.directMessages.at(-1)?.text).toContain("batterie");
+
+    await sendDm("dm-reg-sum", "/regolamento");
+    const sumReply = adapter.directMessages.at(-1)?.text ?? "";
+    expect(sumReply).toContain("Pile e batterie");
+    expect(sumReply).not.toContain(`/c/${group.publicToken}`);
+    expect(sumReply).not.toContain("Condominio Privato Waste");
+
+    await sendDm("dm-reg-full", "/regolamento completo");
+    const fullReply = adapter.directMessages.at(-1)?.text ?? "";
+    expect(fullReply).toContain("Regolamento rifiuti completo");
+    expect(fullReply).not.toContain(`/c/${group.publicToken}`);
+    expect(fullReply).not.toContain("Condominio Privato Waste");
+    expect(fullReply).not.toContain("/regolamento aggiorna");
   });
 });

@@ -1306,4 +1306,73 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     expect(capturedUserPrompt).toContain("sito ufficiale");
     expect(capturedUserPrompt).toContain("numeri verdi");
   });
+
+  it("scrubs group and condominium context in parseUserIntent when isPrivateChat is true", async () => {
+    let capturedSystemPrompt = "";
+    let capturedUserPrompt = "";
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = init?.body ? (JSON.parse(String(init.body)) as {
+        messages?: Array<{ role: string; content: unknown }>;
+      }) : {};
+      const sysContent = body.messages?.find((m) => m.role === "system")?.content;
+      const usrContent = body.messages?.find((m) => m.role === "user")?.content;
+      capturedSystemPrompt = typeof sysContent === "string" ? sysContent : JSON.stringify(sysContent ?? "");
+      capturedUserPrompt = typeof usrContent === "string"
+        ? usrContent
+        : Array.isArray(usrContent)
+          ? usrContent.map((p) => (p && typeof p === "object" && "text" in p ? String((p as { text: unknown }).text) : "")).join("\n")
+          : JSON.stringify(usrContent ?? "");
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  intent: "census_status",
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const router = new FreeLLMRouter({
+      openRouterApiKey: "test-openrouter-key",
+      providerOrder: ["openrouter"],
+    });
+
+    const parsed = await router.parseUserIntent({
+      messageText: "Quanti condomini hai configurati?",
+      hasMedia: false,
+      hasPendingSwapForUser: false,
+      context: {
+        todayLabel: "Lunedì 28/12/2026",
+        todayIso: "2026-12-28",
+        isPrivateChat: true,
+        groupName: "Condominio Segreto",
+        municipality: "Verona (AMIA)",
+        reminderTime: "20:00",
+        timezone: "Europe/Rome",
+        onboardingState: "active",
+        senderName: "Marco",
+        senderHouseholdLabel: "Nucleo Test Alfa",
+        activeHouseholds: ["Nucleo Test Alfa", "Nucleo Test Beta"],
+        upcomingShiftsSummary: ["Lunedì 28/12/2026: Umido (Nucleo Test Alfa)"],
+        hasWasteRules: true,
+        pendingActionSummary: "cambio comune a Padova",
+      },
+    });
+
+    expect(parsed.intent).toBe("census_status");
+    expect(capturedSystemPrompt).toContain("MODALITA CHAT PRIVATA");
+    expect(capturedUserPrompt).not.toContain("Condominio Segreto");
+    expect(capturedUserPrompt).not.toContain("Verona (AMIA)");
+    expect(capturedUserPrompt).not.toContain("Nucleo Test Alfa");
+    expect(capturedUserPrompt).not.toContain("Nucleo Test Beta");
+    expect(capturedUserPrompt).not.toContain("cambio comune a Padova");
+    expect(capturedUserPrompt).toContain("nessun accesso a dati di condomini o gruppi configurati");
+  });
 });

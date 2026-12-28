@@ -58,6 +58,15 @@ const FALLBACK_CONFIRM_RE =
 const FALLBACK_CANCEL_RE =
   /^(annulla|no|no annulla|annullo|lascia stare)$/i;
 
+const PRIVATE_CHAT_GROUP_INFO_BLOCKED_REPLY =
+  `🔒 *Informazioni condominiali non disponibili in chat privata*\n\n` +
+  `Per motivi di privacy, in chat diretta non fornisco né modifico informazioni sui condomini, sui gruppi configurati, sui nuclei o sui turni.\n\n` +
+  `• Per turni, calendario, scambi o configurazioni, scrivimi direttamente nel *gruppo del tuo condominio* citandomi.\n` +
+  `• Qui in privato posso comunque aiutarti con dubbi sulla raccolta differenziata (es. _dove buttare un rifiuto_, foto dell'oggetto o */regolamento*).`;
+
+const DM_GROUP_QUERY_RE =
+  /\b(?:quanti|quali|elenco|lista|nomi|info|informazioni|dettagli|stato|configuraz\w*|membri|partecipanti)\b[\s\S]{0,40}\b(?:condomin\w*|grupp\w*|nucle[oi]|turn[oi]|calendari\w*|comun[ei])\b|\b(?:condomin\w*|grupp\w*)\b[\s\S]{0,25}\b(?:configurat\w*|attivi|gestit\w*|registrat\w*|salvat\w*|presenti|esistenti)\b|\b(?:a\s+chi\s+tocca|chi\s+(?:è|e)\s+di\s+turno|prossim[oi]\s+turn[oi]|mio\s+turno|che\s+comune\s+(?:è|e)\s+(?:impostato|configurato))\b/i;
+
 function truncatePreview(text: string, maxLen = 220): string {
   const compact = text.replace(/\s+/g, " ").trim();
   if (compact.length <= maxLen) return compact;
@@ -451,45 +460,34 @@ export class BotOrchestrator {
       return;
     }
 
-    // Prioritize membership awaiting census confirmation
-    const target = memberships[0]!;
-    const { member, group } = target;
+    // Prioritize membership awaiting census confirmation during an active census onboarding
+    const censusTarget = memberships.find(
+      (m) =>
+        m.group.onboardingState === "census_in_progress" &&
+        (m.member.censusStatus === "pending" || m.member.censusStatus === "dm_sent")
+    );
+    const target = censusTarget ?? memberships[0]!;
+    const { group } = target;
     const trimmedDm = event.text.trim();
 
-    const beforePendingActionJson = group.pendingActionJson;
-    const beforePendingScheduleJson = group.pendingScheduleJson;
-    const beforeOnboardingState = group.onboardingState;
-    const beforePendingSwap = member.householdId
-      ? await this.repo.findPendingSwapForTarget(group.id, member.householdId)
-      : null;
-
     if (trimmedDm.startsWith("/")) {
-      const rawSlashReply = await this.tryExecuteSlashCommand(
+      const slashReply = await this.tryExecuteSlashCommand(
         group,
         event,
         adapter,
         now,
         true
       );
-      const slashReply = await this.appendPendingConfirmationReminderIfNeeded({
-        groupId: group.id,
-        event,
-        reply: rawSlashReply,
-        beforePendingActionJson,
-        beforePendingScheduleJson,
-        beforeOnboardingState,
-        beforePendingSwapId: beforePendingSwap?.id ?? null,
-      });
       if (slashReply) {
         await adapter.sendDirectMessage(event.senderId, slashReply);
       }
       return;
     }
 
-    if (member.censusStatus === "pending" || member.censusStatus === "dm_sent") {
+    if (censusTarget && !DM_GROUP_QUERY_RE.test(trimmedDm)) {
       const { replyText, censusCompleted } = await this.census.handleCensusReply({
-        group,
-        member,
+        group: censusTarget.group,
+        member: censusTarget.member,
         text: event.text,
         mentionedUserIds: event.mentionedUserIds,
         media: event.media,
@@ -497,11 +495,11 @@ export class BotOrchestrator {
       await adapter.sendDirectMessage(event.senderId, replyText);
 
       if (censusCompleted) {
-        const summary = await this.census.getCensusSummary(group.id);
+        const summary = await this.census.getCensusSummary(censusTarget.group.id);
         await adapter.sendMessage({
-          chatId: group.externalChatId,
+          chatId: censusTarget.group.externalChatId,
           text:
-            `🎉 *Censimento completato per ${group.name}!*\n` +
+            `🎉 *Censimento completato per ${censusTarget.group.name}!*\n` +
             `🏠 Nuclei attivi (${summary.activeHouseholds.length}): ${summary.activeHouseholds.map((h) => h.label).join(", ")}\n\n` +
             `📅 Ora invia qui la *foto o il PDF del calendario comunale* (o scrivi giorni e bidoni) citandomi!`,
         });
@@ -509,16 +507,7 @@ export class BotOrchestrator {
       return;
     }
 
-    const rawReply = await this.dispatchNaturalLanguage(group, event, adapter, now, true);
-    const reply = await this.appendPendingConfirmationReminderIfNeeded({
-      groupId: group.id,
-      event,
-      reply: rawReply,
-      beforePendingActionJson,
-      beforePendingScheduleJson,
-      beforeOnboardingState,
-      beforePendingSwapId: beforePendingSwap?.id ?? null,
-    });
+    const reply = await this.dispatchNaturalLanguage(group, event, adapter, now, true);
     if (reply) {
       await adapter.sendDirectMessage(event.senderId, reply);
     }
@@ -718,6 +707,72 @@ export class BotOrchestrator {
     const cmd = cmdToken.toLowerCase().split("@")[0] ?? "";
     const restText = firstWs === -1 ? "" : trimmed.slice(firstWs).trim();
 
+    if (isDm) {
+      if (cmd === "/start" || cmd === "/aiuto" || cmd === "/help" || cmd === "/info") {
+        return this.formatPrivateChatHelpText();
+      }
+      if (cmd === "/dove") {
+        if (!this.llm.isConfigured) {
+          return "⚠️ Funzione AI `/dove` non attiva: configura `GEMINI_API_KEY` o `OPENROUTER_API_KEY`.";
+        }
+        const queryText = combineWithReplyContext(restText, event.replyToText);
+        return this.llm.classifyWasteItem({
+          queryText,
+          municipality: group.municipality,
+          wasteRulesText: group.wasteRulesText,
+          media: event.media,
+          isPrivateChat: true,
+        });
+      }
+      if (cmd === "/regolamento") {
+        if (event.media) {
+          return PRIVATE_CHAT_GROUP_INFO_BLOCKED_REPLY;
+        }
+        const modeToken = restText
+          .replace(/@[a-z0-9_]+/gi, "")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (
+          !modeToken ||
+          (restText.length < 80 &&
+            /^(?:sintesi|breve|riassunto|schema|sintetic[oa])(?:\s+.*)?$/i.test(modeToken))
+        ) {
+          return this.handleSummarizeWasteRegulation(group, { includeGroupLinks: false });
+        }
+        if (
+          restText.length < 80 &&
+          /^(?:tutto|complet[oa]|integrale|estes[oa]|full|leggi|mostra)(?:\s+.*)?$/i.test(
+            modeToken
+          )
+        ) {
+          return this.formatFullWasteRegulation(group, { includeGroupLinks: false });
+        }
+        return PRIVATE_CHAT_GROUP_INFO_BLOCKED_REPLY;
+      }
+      const groupOnlyCommands = new Set([
+        "/inizia",
+        "/censimento",
+        "/nuclei",
+        "/aggiungi_nucleo",
+        "/aggiungi",
+        "/rimuovi_nucleo",
+        "/importa",
+        "/importa_calendario",
+        "/confermo",
+        "/annulla",
+        "/oggi",
+        "/prossimi",
+        "/calendario",
+        "/scambio",
+        "/fatto",
+        "/comune",
+      ]);
+      if (groupOnlyCommands.has(cmd)) {
+        return PRIVATE_CHAT_GROUP_INFO_BLOCKED_REPLY;
+      }
+      return "❓ Comando non riconosciuto. In chat privata posso aiutarti con la raccolta differenziata: scrivi */aiuto* per vedere i comandi disponibili.";
+    }
+
     if (cmd === "/inizia" || cmd === "/start") {
       return this.handleRequestStartCensus(
         group,
@@ -901,11 +956,17 @@ export class BotOrchestrator {
 
     // Bare mention with no text, no quoted text, and no attachment
     if (!trimmed && !event.replyToText && !event.media) {
+      if (isDm) {
+        return "👋 Dimmi pure! In chat privata posso aiutarti con dubbi sulla raccolta differenziata (es. _dove buttare un rifiuto_ o una foto dell'oggetto). Per turni e informazioni sul condominio, scrivimi nel gruppo condominiale!";
+      }
       return "👋 Dimmi pure! Chiedimi a parole tue a chi tocca il prossimo turno, come scambiare un turno, dove buttare un rifiuto o il regolamento del Comune. Se preferisci i comandi rapidi scrivi */aiuto*.";
     }
 
     // Direct multimodal fast-paths (avoid wasting a separate text intent classification call)
     if (event.media?.kind === "document") {
+      if (isDm) {
+        return PRIVATE_CHAT_GROUP_INFO_BLOCKED_REPLY;
+      }
       if (REGULATION_KEYWORD_RE.test(combinedText)) {
         return this.handleUpdateWasteRegulation(
           group,
@@ -935,6 +996,21 @@ export class BotOrchestrator {
     }
 
     if (event.media?.kind === "image") {
+      if (isDm) {
+        if (IMPORT_CALENDAR_RE.test(trimmed) || REGULATION_KEYWORD_RE.test(trimmed)) {
+          return PRIVATE_CHAT_GROUP_INFO_BLOCKED_REPLY;
+        }
+        if (!this.llm.isConfigured) {
+          return "⚠️ Funzione AI per le foto non attiva: configura `GEMINI_API_KEY` o `OPENROUTER_API_KEY`.";
+        }
+        return this.llm.classifyWasteItem({
+          queryText: combinedText,
+          municipality: group.municipality,
+          wasteRulesText: group.wasteRulesText,
+          media: event.media,
+          isPrivateChat: true,
+        });
+      }
       if (
         WASTE_QUESTION_RE.test(trimmed) ||
         (!trimmed && group.onboardingState !== "awaiting_schedule")
@@ -982,9 +1058,11 @@ export class BotOrchestrator {
       }
     }
 
-    const member = await this.repo.getMemberByExternalUser(group.id, event.senderId);
-
     if (!this.llm.isConfigured) {
+      if (isDm) {
+        return this.formatPrivateChatHelpText();
+      }
+      const member = await this.repo.getMemberByExternalUser(group.id, event.senderId);
       if (member?.householdId) {
         const pendingSwap = await this.repo.findPendingSwapForTarget(
           group.id,
@@ -1013,27 +1091,83 @@ export class BotOrchestrator {
         }
       }
       if (group.onboardingState === "census_in_progress" && member) {
-        const { replyText, censusCompleted } = await this.census.handleCensusReply({
+        const { replyText } = await this.census.handleCensusReply({
           group,
           member,
           text: trimmed,
           mentionedUserIds: event.mentionedUserIds,
           media: event.media,
         });
-        if (isDm && censusCompleted) {
-          const summary = await this.census.getCensusSummary(group.id);
-          await adapter.sendMessage({
-            chatId: group.externalChatId,
-            text:
-              `🎉 *Censimento completato per ${group.name}!*\n` +
-              `🏠 Nuclei attivi (${summary.activeHouseholds.length}): ${summary.activeHouseholds.map((h) => h.label).join(", ")}\n\n` +
-              `📅 Ora invia qui la *foto o il PDF del calendario comunale* (o scrivi giorni e bidoni) citandomi!`,
-          });
-        }
         return replyText;
       }
       return this.formatHelpText(group);
     }
+
+    if (isDm) {
+      const { isoDate: todayIso } = getLocalDateTime(now, this.cfg.defaultTimezone);
+      const dmContext: UserIntentContext = {
+        todayLabel: formatItalianDateWithWeekday(todayIso),
+        todayIso,
+        isPrivateChat: true,
+        groupName: "",
+        municipality: null,
+        reminderTime: "",
+        timezone: this.cfg.defaultTimezone,
+        onboardingState: "private_chat",
+        senderName: event.senderName,
+        senderHouseholdLabel: null,
+        activeHouseholds: [],
+        upcomingShiftsSummary: [],
+        hasWasteRules: Boolean(group.wasteRulesText),
+        pendingActionSummary: null,
+        calendarCoverageSummary: null,
+        collectionRulesSummary: [],
+      };
+
+      const dmIntent = await this.llm.parseUserIntent({
+        messageText: trimmed,
+        replyToText: event.replyToText,
+        hasMedia: Boolean(event.media),
+        mediaKind: event.media?.kind,
+        hasPendingSwapForUser: false,
+        context: dmContext,
+      });
+
+      switch (dmIntent.intent) {
+        case "waste_question": {
+          const queryText = combineWithReplyContext(
+            dmIntent.wasteItemQuery ?? trimmed,
+            event.replyToText
+          );
+          return this.llm.classifyWasteItem({
+            queryText,
+            municipality: group.municipality,
+            wasteRulesText: group.wasteRulesText,
+            media: event.media,
+            isPrivateChat: true,
+          });
+        }
+        case "regulation_summary":
+          return this.handleSummarizeWasteRegulation(group, { includeGroupLinks: false });
+        case "regulation_full":
+          return this.formatFullWasteRegulation(group, { includeGroupLinks: false });
+        case "help":
+          return this.formatPrivateChatHelpText();
+        case "chat":
+        case "unknown":
+          if (DM_GROUP_QUERY_RE.test(trimmed)) {
+            return PRIVATE_CHAT_GROUP_INFO_BLOCKED_REPLY;
+          }
+          return (
+            dmIntent.conversationalReply?.trim() ||
+            "👋 Dimmi pure! Qui in chat privata posso aiutarti con dubbi sulla raccolta differenziata. Per informazioni su condomini o turni scrivimi nel gruppo condominiale."
+          );
+        default:
+          return PRIVATE_CHAT_GROUP_INFO_BLOCKED_REPLY;
+      }
+    }
+
+    const member = await this.repo.getMemberByExternalUser(group.id, event.senderId);
 
     // Build compact real D1 context for accurate intent classification and grounded chat replies
     const { isoDate: todayIso } = getLocalDateTime(now, group.timezone);
@@ -2704,11 +2838,22 @@ export class BotOrchestrator {
     );
   }
 
-  private formatFullWasteRegulation(group: CondoGroup): string {
+  private formatFullWasteRegulation(
+    group: CondoGroup,
+    options?: { includeGroupLinks?: boolean }
+  ): string {
+    const includeGroupLinks = options?.includeGroupLinks ?? true;
     if (!group.wasteRulesText) {
+      return includeGroupLinks
+        ? "ℹ️ Nessun regolamento rifiuti caricato.\n" +
+            "Invia */regolamento <testo>* oppure allega o rispondi a un PDF/foto della guida comunale scrivendo */regolamento*."
+        : "ℹ️ Nessun regolamento rifiuti disponibile. Per caricarlo o aggiornarlo, scrivi nel gruppo del tuo condominio.";
+    }
+    if (!includeGroupLinks) {
       return (
-        "ℹ️ Nessun regolamento rifiuti caricato.\n" +
-        "Invia */regolamento <testo>* oppure allega o rispondi a un PDF/foto della guida comunale scrivendo */regolamento*."
+        `📘 *Regolamento rifiuti completo (${group.municipality ?? "Non specificato"})*\n\n` +
+        `${group.wasteRulesText}\n\n` +
+        `📋 Per la scheda sintetica scrivi */regolamento*.`
       );
     }
     const base = this.cfg.publicBaseUrl.replace(/\/+$/, "");
@@ -2722,12 +2867,16 @@ export class BotOrchestrator {
     );
   }
 
-  private async handleSummarizeWasteRegulation(group: CondoGroup): Promise<string> {
+  private async handleSummarizeWasteRegulation(
+    group: CondoGroup,
+    options?: { includeGroupLinks?: boolean }
+  ): Promise<string> {
+    const includeGroupLinks = options?.includeGroupLinks ?? true;
     if (!group.wasteRulesText) {
-      return (
-        "ℹ️ Nessun regolamento rifiuti caricato.\n" +
-        "Invia */regolamento <testo>* oppure allega o rispondi a un PDF/foto della guida comunale scrivendo */regolamento*."
-      );
+      return includeGroupLinks
+        ? "ℹ️ Nessun regolamento rifiuti caricato.\n" +
+            "Invia */regolamento <testo>* oppure allega o rispondi a un PDF/foto della guida comunale scrivendo */regolamento*."
+        : "ℹ️ Nessun regolamento rifiuti disponibile. Per caricarlo o aggiornarlo, scrivi nel gruppo del tuo condominio.";
     }
 
     let summary = group.wasteRulesSummary?.trim() ?? "";
@@ -2767,6 +2916,14 @@ export class BotOrchestrator {
         total = nextLen;
       }
       summary = compactLines.join("\n");
+    }
+
+    if (!includeGroupLinks) {
+      return (
+        `📋 *Regolamento rifiuti — Sintesi (${group.municipality ?? "Non specificato"})*\n\n` +
+        `${summary}\n\n` +
+        `📘 Per il testo completo scrivi */regolamento completo*`
+      );
     }
 
     const base = this.cfg.publicBaseUrl.replace(/\/+$/, "");
@@ -2881,6 +3038,18 @@ export class BotOrchestrator {
       `📄 Nuova lunghezza: *${summary.length}* caratteri${replaceNote}\n` +
       `📝 Anteprima: _"${truncatePreview(summary)}"_\n\n` +
       `✅ Rispondi *"confermo"* (o */confermo*) per salvare, oppure *"annulla"* (o */annulla*) per annullare.`
+    );
+  }
+
+  private formatPrivateChatHelpText(): string {
+    return (
+      `♻️ *EcoTurni AI — Chat privata*\n\n` +
+      `Qui in chat privata posso aiutarti con la *raccolta differenziata*, ad esempio:\n` +
+      `• _"Dove butto le batterie?"_ o una *foto* del rifiuto\n` +
+      `• _"Quali sono gli orari dell'isola ecologica?"_\n` +
+      `• */dove <oggetto>* — Chiedi dove conferire un rifiuto\n` +
+      `• */regolamento* — Consulta il regolamento rifiuti\n\n` +
+      `🔒 Per privacy, in chat privata non fornisco né modifico dati di condomini o gruppi configurati: per turni, calendario e gestione condominiale scrivimi direttamente nel *gruppo del tuo condominio* citandomi.`
     );
   }
 
