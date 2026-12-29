@@ -184,7 +184,7 @@ export class YearRecapService {
         : Promise.resolve({ totalInteractions: 0, wasteQuestions: 0 }),
     ]);
 
-    if (!activity) {
+    if (!activity && interactions.totalInteractions === 0) {
       return {
         stats: null,
         message:
@@ -193,19 +193,22 @@ export class YearRecapService {
       };
     }
 
+    const totalShifts = activity?.totalShifts ?? 0;
+    const completedShifts = activity?.completedShifts ?? 0;
+    const swapsAccepted = activity?.swapsAccepted ?? 0;
     const hasActivity =
-      activity.totalShifts > 0 ||
-      activity.swapsAccepted > 0 ||
+      totalShifts > 0 ||
+      swapsAccepted > 0 ||
       interactions.totalInteractions > 0;
 
     const stats: UserYearRecapStats = {
       year: params.year,
-      displayName: activity.displayName,
-      totalShifts: activity.totalShifts,
-      completedShifts: activity.completedShifts,
-      topBins: activity.topBins,
-      busiestMonth: activity.busiestMonth,
-      swapsAccepted: activity.swapsAccepted,
+      displayName: activity?.displayName ?? "Utente",
+      totalShifts,
+      completedShifts,
+      topBins: activity?.topBins ?? [],
+      busiestMonth: activity?.busiestMonth ?? null,
+      swapsAccepted,
       totalInteractions: interactions.totalInteractions,
       wasteQuestions: interactions.wasteQuestions,
       hasActivity,
@@ -239,7 +242,7 @@ export class YearRecapService {
     const maxPerTick = Math.max(1, Math.floor(params.maxPerTick));
     const pending = await this.repo.listPendingYearEndRecapUsers(
       params.year,
-      maxPerTick * 3
+      Math.max(50, maxPerTick * 10)
     );
 
     let sent = 0;

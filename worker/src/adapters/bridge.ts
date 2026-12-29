@@ -10,7 +10,8 @@ import type {
   GroupParticipant,
   OutgoingMessage,
 } from "../types/channel.js";
-import { signHmacSha256 } from "./crypto.js";
+import { signCanonicalBridgePayload, signHmacSha256 } from "./crypto.js";
+import { normalizeChatMarkdown } from "../web/html.js";
 
 export interface BridgePairingSnapshot {
   status: string;
@@ -45,7 +46,8 @@ export class HttpBridgeAdapter implements ChannelAdapter {
 
   private async postJsonDetailed<T>(
     path: string,
-    body: Record<string, unknown>
+    body: Record<string, unknown>,
+    timeoutMs = 10_000
   ): Promise<BridgeCallResult<T>> {
     if (!this.baseUrl) {
       console.error(
@@ -59,7 +61,11 @@ export class HttpBridgeAdapter implements ChannelAdapter {
     }
 
     const rawBody = JSON.stringify(body);
-    const signature = await signHmacSha256(this.sharedSecret, rawBody);
+    const tsSec = Math.floor(Date.now() / 1000);
+    const [signature, signatureV2] = await Promise.all([
+      signHmacSha256(this.sharedSecret, rawBody),
+      signCanonicalBridgePayload(this.sharedSecret, tsSec, "POST", path, rawBody),
+    ]);
 
     let resp: Response;
     try {
@@ -68,8 +74,11 @@ export class HttpBridgeAdapter implements ChannelAdapter {
         headers: {
           "Content-Type": "application/json",
           "X-EcoTurni-Signature": signature,
+          "X-EcoTurni-Timestamp": String(tsSec),
+          "X-EcoTurni-Signature-V2": signatureV2,
         },
         body: rawBody,
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch {
       console.error(
@@ -90,7 +99,6 @@ export class HttpBridgeAdapter implements ChannelAdapter {
           channel: this.channel,
           path,
           status: resp.status,
-          body: errText.slice(0, 120),
         })
       );
       return {
@@ -100,18 +108,26 @@ export class HttpBridgeAdapter implements ChannelAdapter {
       };
     }
 
-    return { ok: true, data: (await resp.json()) as T };
+    try {
+      return { ok: true, data: (await resp.json()) as T };
+    } catch {
+      return { ok: false, status: 502, error: "invalid_json" };
+    }
   }
 
-  private async postJson<T>(path: string, body: Record<string, unknown>): Promise<T | null> {
-    const res = await this.postJsonDetailed<T>(path, body);
+  private async postJson<T>(
+    path: string,
+    body: Record<string, unknown>,
+    timeoutMs = 10_000
+  ): Promise<T | null> {
+    const res = await this.postJsonDetailed<T>(path, body, timeoutMs);
     return res.ok ? res.data : null;
   }
 
   async sendMessage(msg: OutgoingMessage): Promise<boolean> {
     const res = await this.postJson<{ ok: boolean }>("/api/send", {
       chatId: msg.chatId,
-      text: msg.text,
+      text: normalizeChatMarkdown(msg.text),
       replyToEventId: msg.replyToEventId,
       mentionUserIds: msg.mentionUserIds ?? [],
     });
@@ -121,7 +137,7 @@ export class HttpBridgeAdapter implements ChannelAdapter {
   async sendDirectMessage(externalUserId: string, text: string): Promise<boolean> {
     const res = await this.postJson<{ ok: boolean }>("/api/dm", {
       userId: externalUserId,
-      text,
+      text: normalizeChatMarkdown(text),
     });
     return Boolean(res?.ok);
   }
@@ -139,13 +155,17 @@ export class HttpBridgeAdapter implements ChannelAdapter {
   }
 
   async startQrPairing(): Promise<BridgeCallResult<BridgePairingSnapshot>> {
-    return this.postJsonDetailed<BridgePairingSnapshot>("/api/pairing/start", {});
+    return this.postJsonDetailed<BridgePairingSnapshot>("/api/pairing/start", {}, 25_000);
   }
 
   async requestPairingCode(
     phone: string
   ): Promise<BridgeCallResult<BridgePairingSnapshot>> {
-    return this.postJsonDetailed<BridgePairingSnapshot>("/api/pairing/code", { phone });
+    return this.postJsonDetailed<BridgePairingSnapshot>(
+      "/api/pairing/code",
+      { phone },
+      25_000
+    );
   }
 
   async logoutPairing(): Promise<BridgeCallResult<BridgePairingSnapshot>> {

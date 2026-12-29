@@ -60,7 +60,7 @@ export async function verifyCalendarWebAccess(params: {
   | { ok: false; reason: "missing_signature" | "expired" | "invalid_signature" }
 > {
   const secret = params.signingSecret?.trim() ?? "";
-  if (!secret) return { ok: true };
+  if (!secret) return { ok: false, reason: "invalid_signature" };
 
   if (!params.expParam || !params.sigParam || !/^\d+$/.test(params.expParam)) {
     return { ok: false, reason: "missing_signature" };
@@ -94,7 +94,7 @@ export async function verifyCalendarIcsAccess(params: {
   signingSecret?: string;
 }): Promise<{ ok: true } | { ok: false; reason: "missing_signature" | "invalid_signature" }> {
   const secret = params.signingSecret?.trim() ?? "";
-  if (!secret) return { ok: true };
+  if (!secret) return { ok: false, reason: "invalid_signature" };
 
   if (!params.sigParam || !params.sigParam.trim()) {
     return { ok: false, reason: "missing_signature" };

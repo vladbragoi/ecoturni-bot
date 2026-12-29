@@ -1,0 +1,44 @@
+/**
+ * Shared intent/activation regexes and DM privacy copy.
+ * Single source of truth imported by both `BotOrchestrator` and HTTP webhook routes
+ * to prevent regex drift across entrypoints.
+ */
+
+export const WASTE_QUESTION_RE =
+  /\b(dove\s+(si\s+|posso\s+|lo\s+|la\s+|li\s+|le\s+)?(butt|gett|mett)|dove\s+va\b|che\s+bidone|quale\s+bidone|come\s+(si\s+)?(smalt|differenzi)|cos['’]?è\b)/i;
+
+export const REGULATION_KEYWORD_RE =
+  /\b(regolamento|dizionario|guida\s+(alla\s+)?differenziata|dove\s+lo\s+butto|regole\s+(di\s+)?conferimento)\b/i;
+
+export const IMPORT_CALENDAR_RE =
+  /\b(importa|copia\s+(uguale|esatt\w*|quest\w*)?|turnazione\s+attuale|calendario\s+(esistente|condominiale|turni))\b/i;
+
+export const UNMENTIONED_CONFIRM_CANCEL_RE =
+  /^(confermo|si confermo|sì confermo|ok confermo|procedi|annulla|no annulla|annullo)$/i;
+
+export const FALLBACK_CONFIRM_RE =
+  /^(confermo|si|sì|si confermo|sì confermo|ok confermo|procedi)$/i;
+
+export const FALLBACK_CANCEL_RE =
+  /^(annulla|no|no annulla|annullo|lascia stare)$/i;
+
+export const PRIVATE_CHAT_GROUP_INFO_BLOCKED_REPLY =
+  `🔒 *Informazioni condominiali non disponibili in chat privata*\n\n` +
+  `Per motivi di privacy, in chat diretta non fornisco né modifico informazioni sui condomini, sui gruppi configurati, sui nuclei o sui turni.\n\n` +
+  `• Per turni, calendario, scambi o configurazioni, scrivimi direttamente nel *gruppo del tuo condominio* citandomi.\n` +
+  `• Qui in privato posso comunque aiutarti con dubbi sulla raccolta differenziata (es. _dove buttare un rifiuto_, foto dell'oggetto o */regolamento*).`;
+
+export const DM_GROUP_QUERY_RE =
+  /\b(?:quanti|quali|elenco|lista|nomi|info|informazioni|dettagli|stato|configuraz\w*|membri|partecipanti)\b[\s\S]{0,40}\b(?:condomin\w*|grupp\w*|nucle[oi]|turn[oi]|calendari\w*|comun[ei])\b|\b(?:condomin\w*|grupp\w*)\b[\s\S]{0,25}\b(?:configurat\w*|attivi|gestit\w*|registrat\w*|salvat\w*|presenti|esistenti)\b|\b(?:a\s+chi\s+tocca|chi\s+(?:è|e)\s+di\s+turno|prossim[oi]\s+turn[oi]|mio\s+turno|che\s+comune\s+(?:è|e)\s+(?:impostato|configurato))\b/i;
+
+export const DM_CONDO_SHIFT_BLOCK_RE =
+  /\b(?:turn[oi]|condomin\w*|grupp\w*|nucle[oi]|tocca\s+a|chi\s+(?:è|e)\s+di\s+turno|scambi\w*|calendario\s+condominiale|link\s+calendario|\.ics\b|ics\b)\b/i;
+
+export const DM_PUBLIC_COLLECTION_RE =
+  /\b(?:porta\s+a\s+porta|ritiro|raccolta|passan?o|circoscrizion\w*|quartier\w*|zona|stradari\w*|cassonett\w*|amia|isola\s+ecologica|ecocentro|ecosportello|ecomobile|ingombrant\w*|sfalci)\b/i;
+
+export const DM_GREETING_ONLY_RE =
+  /^(?:\/(?:start|inizia)(?:@\w+)?|ciao|salve|buongiorno|buonasera|buonanotte|hey|ehi|hello|hi|eccomi)[!.,?\s]*$/i;
+
+export const MULTI_MUNICIPALITY_DM_REG_REPLY =
+  "ℹ️ Fai parte di più gruppi in Comuni diversi: per consultare il regolamento del tuo Comune qui in chat privata imposta prima il tuo comune personale con `/comune <Nome>` (es. `/comune NomeComune`), oppure scrivi */regolamento* nel gruppo del condominio interessato.";

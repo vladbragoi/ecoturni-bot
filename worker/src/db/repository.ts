@@ -58,13 +58,27 @@ export function municipalityTokens(name: string): string[] {
   return filtered.length > 0 ? filtered : tokens;
 }
 
+function stripParentheticalSuffix(name: string): string {
+  return name.replace(/\([^)]*\)/g, " ").replace(/\s+/g, " ").trim();
+}
+
 export function municipalitiesMatch(a: string, b: string): boolean {
+  const aBaseTokens = municipalityTokens(stripParentheticalSuffix(a));
+  const bBaseTokens = municipalityTokens(stripParentheticalSuffix(b));
+  if (aBaseTokens.length > 0 && bBaseTokens.length > 0) {
+    if (
+      aBaseTokens.length === bBaseTokens.length &&
+      aBaseTokens.every((t, idx) => t === bBaseTokens[idx])
+    ) {
+      return true;
+    }
+  }
   const aTokens = municipalityTokens(a);
   const bTokens = municipalityTokens(b);
   if (aTokens.length === 0 || bTokens.length === 0) return false;
   return (
-    aTokens.every((t) => bTokens.includes(t)) ||
-    bTokens.every((t) => aTokens.includes(t))
+    aTokens.length === bTokens.length &&
+    aTokens.every((t, idx) => t === bTokens[idx])
   );
 }
 
@@ -85,7 +99,9 @@ const STREET_PREFIX_SET = new Set([
   "viale",
   "piazza",
   "piazzale",
+  "piazzetta",
   "strada",
+  "stradella",
   "stradone",
   "vicolo",
   "corso",
@@ -95,6 +111,8 @@ const STREET_PREFIX_SET = new Set([
   "corte",
   "corticella",
   "salita",
+  "borgo",
+  "galleria",
 ]);
 
 const STREET_CORE_STOPWORDS = new Set([
@@ -139,6 +157,9 @@ export function normalizeStreetName(name: string): string {
     .replace(/\bp\.?\s*zza\b/g, "piazza")
     .replace(/\bs\.?\s*da\b/g, "strada")
     .replace(/\bc\.?\s*da\b/g, "contrada")
+    .replace(/\bv\.?\s*le\b/g, "viale")
+    .replace(/\bc\.?\s*so\b/g, "corso")
+    .replace(/\bl\.?\s*go\b/g, "largo")
     .replace(/[^a-z0-9]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
@@ -147,7 +168,7 @@ export function normalizeStreetName(name: string): string {
 export function extractStreetSearchTerms(queryText: string): string[] {
   if (!queryText.trim()) return [];
   const re =
-    /(?:^|[\s"'(\[.,;:])((?:via|viale|piazza|piazzale|p\.?zza|strada|s\.?da|stradone|vicolo|corso|largo|lungadige|contrada|c\.?da|corte|corticella|salita)\s+[a-zA-ZÀ-ÿ0-9'’.\- ]{2,60})/gi;
+    /(?:^|[\s"'(\[.,;:])((?:via|viale|v\.?le|piazza|piazzale|piazzetta|p\.?zza|strada|stradella|s\.?da|stradone|vicolo|corso|c\.?so|largo|l\.?go|lungadige|contrada|c\.?da|corte|corticella|salita|borgo|galleria)\s+[a-zA-ZÀ-ÿ0-9'’.\- ]{2,60})/gi;
 
   const terms: string[] = [];
   const seen = new Set<string>();
@@ -165,9 +186,10 @@ export function extractStreetSearchTerms(queryText: string): string[] {
     phrase = phrase.split(/[,?!;"\)\]\r\n]/)[0] ?? "";
     phrase = phrase.replace(/\b(?:n\.?|civ\.?|civico)\s*\d.*$/i, "");
     phrase = phrase.replace(
-      /\b(?:quando|passano|passa|ritiro|raccolta|rifiuti|calendario|giorni|orari|zona|circoscrizione|verona|amia|comune|in|questa|questo|dove)\b.*$/i,
+      /\b(?:quando|passano|passa|ritiro|raccolta|rifiuti|calendario|giorni|orari|zona|circoscrizione|comune|questa|questo|dove)\b.*$/i,
       ""
     );
+    phrase = phrase.replace(/\bin\s+(?:questa|questo|che|quale)\b.*$/i, "");
     phrase = phrase.replace(/\s+\d+[a-z]?(?:\s*\/\s*[a-z0-9]+)?\s*$/i, "");
 
     const normalized = normalizeStreetName(phrase);
@@ -450,34 +472,43 @@ export class CondoRepository {
     groupId: string,
     participants: GroupParticipant[]
   ): Promise<number> {
-    let inserted = 0;
-    for (const p of participants) {
-      if (p.isBot) continue;
-      const existing = await this.getMemberByExternalUser(groupId, p.externalUserId);
-      if (existing) {
-        if (p.displayName && p.displayName !== existing.displayName) {
-          await this.db
-            .prepare("UPDATE members SET display_name = ? WHERE id = ?")
-            .bind(p.displayName, existing.id)
-            .run();
-        }
-        continue;
-      }
+    const valid = participants.filter((p) => !p.isBot && p.externalUserId);
+    if (valid.length === 0) return 0;
 
-      await this.db
-        .prepare(
-          `INSERT INTO members (id, group_id, external_user_id, display_name, phone_or_handle, census_status)
-           VALUES (?, ?, ?, ?, ?, 'pending')`
-        )
-        .bind(
-          crypto.randomUUID(),
-          groupId,
-          p.externalUserId,
-          p.displayName || p.externalUserId,
-          p.phoneOrHandle ?? null
-        )
-        .run();
-      inserted++;
+    const existingRows = await this.listMembers(groupId);
+    const existingIds = new Set(existingRows.map((m) => m.externalUserId));
+
+    const stmts: D1PreparedStatement[] = [];
+    let inserted = 0;
+
+    for (const p of valid) {
+      if (!existingIds.has(p.externalUserId)) {
+        inserted++;
+        existingIds.add(p.externalUserId);
+      }
+      const displayName = p.displayName || p.externalUserId;
+      stmts.push(
+        this.db
+          .prepare(
+            `INSERT INTO members (id, group_id, external_user_id, display_name, phone_or_handle, census_status)
+             VALUES (?, ?, ?, ?, ?, 'pending')
+             ON CONFLICT(group_id, external_user_id)
+             DO UPDATE SET
+               display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE members.display_name END,
+               phone_or_handle = COALESCE(excluded.phone_or_handle, members.phone_or_handle)`
+          )
+          .bind(
+            crypto.randomUUID(),
+            groupId,
+            p.externalUserId,
+            displayName,
+            p.phoneOrHandle ?? null
+          )
+      );
+    }
+
+    if (stmts.length > 0) {
+      await this.db.batch(stmts);
     }
     return inserted;
   }
@@ -581,6 +612,15 @@ export class CondoRepository {
       .run();
   }
 
+  async markMemberDmFailed(memberId: string): Promise<void> {
+    await this.db
+      .prepare(
+        `UPDATE members SET census_status = 'dm_failed', dm_sent_at = datetime('now') WHERE id = ? AND census_status = 'pending'`
+      )
+      .bind(memberId)
+      .run();
+  }
+
   async listHouseholds(groupId: string): Promise<Household[]> {
     const { results } = await this.db
       .prepare(
@@ -598,33 +638,63 @@ export class CondoRepository {
     notifyAllMembers?: boolean;
     rotationOrder?: number;
   }): Promise<Household> {
-    let nextOrder = params.rotationOrder;
-    if (nextOrder === undefined) {
-      const existing = await this.listHouseholds(params.groupId);
-      nextOrder = existing.reduce((max, h) => Math.max(max, h.rotationOrder), -1) + 1;
-    }
     const id = crypto.randomUUID();
+    if (params.rotationOrder !== undefined) {
+      await this.db
+        .prepare(
+          `INSERT INTO households (id, group_id, label, participates, rotation_order, notify_all_members)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          id,
+          params.groupId,
+          params.label,
+          params.participates ? 1 : 0,
+          params.rotationOrder,
+          params.notifyAllMembers ? 1 : 0
+        )
+        .run();
+      return {
+        id,
+        groupId: params.groupId,
+        label: params.label,
+        participates: params.participates,
+        rotationOrder: params.rotationOrder,
+        notifyAllMembers: Boolean(params.notifyAllMembers),
+      };
+    }
+
     await this.db
       .prepare(
         `INSERT INTO households (id, group_id, label, participates, rotation_order, notify_all_members)
-         VALUES (?, ?, ?, ?, ?, ?)`
+         VALUES (
+           ?, ?, ?, ?,
+           COALESCE((SELECT MAX(rotation_order) FROM households WHERE group_id = ?), -1) + 1,
+           ?
+         )`
       )
       .bind(
         id,
         params.groupId,
         params.label,
         params.participates ? 1 : 0,
-        nextOrder,
+        params.groupId,
         params.notifyAllMembers ? 1 : 0
       )
       .run();
 
+    const inserted = await this.db
+      .prepare("SELECT * FROM households WHERE id = ?")
+      .bind(id)
+      .first<Record<string, unknown>>();
+
+    if (inserted) return mapHousehold(inserted);
     return {
       id,
       groupId: params.groupId,
       label: params.label,
       participates: params.participates,
-      rotationOrder: nextOrder,
+      rotationOrder: 0,
       notifyAllMembers: Boolean(params.notifyAllMembers),
     };
   }
@@ -710,6 +780,37 @@ export class CondoRepository {
           .bind(householdId);
     const { results } = await stmt.all<Record<string, unknown>>();
     return (results ?? []).map(mapMember);
+  }
+
+  async getHouseholdContactsForGroup(
+    groupId: string
+  ): Promise<Map<string, GroupMember[]>> {
+    const { results } = await this.db
+      .prepare(
+        `SELECT * FROM members
+         WHERE group_id = ? AND household_id IS NOT NULL
+         ORDER BY is_primary_contact DESC, display_name ASC`
+      )
+      .bind(groupId)
+      .all<Record<string, unknown>>();
+    const byHousehold = new Map<string, GroupMember[]>();
+    for (const row of results ?? []) {
+      const member = mapMember(row);
+      if (!member.householdId) continue;
+      const list = byHousehold.get(member.householdId) ?? [];
+      list.push(member);
+      byHousehold.set(member.householdId, list);
+    }
+    return byHousehold;
+  }
+
+  async updateGroupReminderTime(groupId: string, reminderTime: string): Promise<void> {
+    await this.db
+      .prepare(
+        `UPDATE groups SET reminder_time = ?, updated_at = datetime('now') WHERE id = ?`
+      )
+      .bind(reminderTime, groupId)
+      .run();
   }
 
   // --- MUNICIPAL COLLECTION RULES & HOLIDAYS ---
@@ -816,29 +917,33 @@ export class CondoRepository {
         .bind(groupId, fromDateIso),
     ];
 
-    for (const s of shifts) {
+    const ROWS_PER_INSERT = 12; // 12 * 7 = 84 bind params (under D1's 100-param limit)
+    for (let i = 0; i < shifts.length; i += ROWS_PER_INSERT) {
+      const chunk = shifts.slice(i, i + ROWS_PER_INSERT);
+      const placeholders = chunk.map(() => "(?, ?, ?, ?, ?, ?, ?)").join(", ");
+      const binds: unknown[] = [];
+      for (const s of chunk) {
+        binds.push(
+          crypto.randomUUID(),
+          s.groupId,
+          s.shiftDate,
+          s.binName,
+          s.householdId,
+          s.status,
+          s.note
+        );
+      }
       stmts.push(
         this.db
           .prepare(
             `INSERT INTO shifts (id, group_id, shift_date, bin_name, household_id, status, note)
-             VALUES (?, ?, ?, ?, ?, ?, ?)`
+             VALUES ${placeholders}`
           )
-          .bind(
-            crypto.randomUUID(),
-            s.groupId,
-            s.shiftDate,
-            s.binName,
-            s.householdId,
-            s.status,
-            s.note
-          )
+          .bind(...binds)
       );
     }
 
-    const BATCH_SIZE = 80;
-    for (let i = 0; i < stmts.length; i += BATCH_SIZE) {
-      await this.db.batch(stmts.slice(i, i + BATCH_SIZE));
-    }
+    await this.db.batch(stmts);
   }
 
   async getShiftsOnDate(
@@ -1033,15 +1138,33 @@ export class CondoRepository {
     };
   }
 
-  async applySwap(swap: ShiftSwap): Promise<void> {
+  async applySwap(swap: ShiftSwap): Promise<boolean> {
+    if (swap.requesterWeekStart === swap.targetWeekStart) {
+      throw new Error("cannot_swap_same_week");
+    }
     const reqEnd = formatIsoDate(addDays(parseIsoDate(swap.requesterWeekStart), 6));
     const tgtEnd = formatIsoDate(addDays(parseIsoDate(swap.targetWeekStart), 6));
+
+    // Atomic compare-and-swap claim prevents double-accept or overwriting a rejected swap
+    const claim = await this.db
+      .prepare(
+        `UPDATE shift_swaps
+         SET status = 'accepted', resolved_at = datetime('now')
+         WHERE id = ? AND group_id = ? AND status = 'pending'`
+      )
+      .bind(swap.id, swap.groupId)
+      .run();
+    if ((claim.meta?.changes ?? 0) !== 1) {
+      return false;
+    }
 
     await this.db.batch([
       this.db
         .prepare(
-          `UPDATE shifts SET household_id = ?, note = COALESCE(note || ' | ', '') || 'Scambio confermato'
-           WHERE group_id = ? AND household_id = ? AND shift_date BETWEEN ? AND ?`
+          `UPDATE shifts
+           SET household_id = ?,
+               note = CASE WHEN note IS NULL OR note = '' THEN 'Scambio confermato' ELSE note || ' | Scambio confermato' END
+           WHERE group_id = ? AND household_id = ? AND shift_date BETWEEN ? AND ? AND status != 'skipped'`
         )
         .bind(
           swap.targetHouseholdId,
@@ -1052,8 +1175,10 @@ export class CondoRepository {
         ),
       this.db
         .prepare(
-          `UPDATE shifts SET household_id = ?, note = COALESCE(note || ' | ', '') || 'Scambio confermato'
-           WHERE group_id = ? AND household_id = ? AND shift_date BETWEEN ? AND ?`
+          `UPDATE shifts
+           SET household_id = ?,
+               note = CASE WHEN note IS NULL OR note = '' THEN 'Scambio confermato' ELSE note || ' | Scambio confermato' END
+           WHERE group_id = ? AND household_id = ? AND shift_date BETWEEN ? AND ? AND status != 'skipped'`
         )
         .bind(
           swap.requesterHouseholdId,
@@ -1062,12 +1187,8 @@ export class CondoRepository {
           swap.targetWeekStart,
           tgtEnd
         ),
-      this.db
-        .prepare(
-          `UPDATE shift_swaps SET status = 'accepted', resolved_at = datetime('now') WHERE id = ?`
-        )
-        .bind(swap.id),
     ]);
+    return true;
   }
 
   async applyDirectSwap(params: {
@@ -1078,6 +1199,9 @@ export class CondoRepository {
     weekBStart: string;
     note?: string;
   }): Promise<void> {
+    if (params.weekAStart === params.weekBStart) {
+      throw new Error("cannot_swap_same_week");
+    }
     const aEnd = formatIsoDate(addDays(parseIsoDate(params.weekAStart), 6));
     const bEnd = formatIsoDate(addDays(parseIsoDate(params.weekBStart), 6));
     const noteText = params.note ?? "Scambio confermato";
@@ -1087,7 +1211,7 @@ export class CondoRepository {
         .prepare(
           `UPDATE shifts
            SET household_id = ?, note = CASE WHEN note IS NULL OR note = '' THEN ? ELSE note || ' | ' || ? END
-           WHERE group_id = ? AND household_id = ? AND shift_date BETWEEN ? AND ?`
+           WHERE group_id = ? AND household_id = ? AND shift_date BETWEEN ? AND ? AND status = 'scheduled'`
         )
         .bind(
           params.householdBId,
@@ -1102,7 +1226,7 @@ export class CondoRepository {
         .prepare(
           `UPDATE shifts
            SET household_id = ?, note = CASE WHEN note IS NULL OR note = '' THEN ? ELSE note || ' | ' || ? END
-           WHERE group_id = ? AND household_id = ? AND shift_date BETWEEN ? AND ?`
+           WHERE group_id = ? AND household_id = ? AND shift_date BETWEEN ? AND ? AND status = 'scheduled'`
         )
         .bind(
           params.householdAId,
@@ -1112,6 +1236,21 @@ export class CondoRepository {
           params.householdBId,
           params.weekBStart,
           bEnd
+        ),
+      this.db
+        .prepare(
+          `INSERT INTO shift_swaps (
+             id, group_id, requester_household_id, target_household_id,
+             requester_week_start, target_week_start, status, resolved_at
+           ) VALUES (?, ?, ?, ?, ?, ?, 'accepted', datetime('now'))`
+        )
+        .bind(
+          crypto.randomUUID(),
+          params.groupId,
+          params.householdAId,
+          params.householdBId,
+          params.weekAStart,
+          params.weekBStart
         ),
     ]);
   }
@@ -1416,7 +1555,8 @@ export class CondoRepository {
     municipalityName: string;
     wasteRulesText: string;
     wasteRulesSummary?: string | null;
-  }): Promise<void> {
+    verified?: boolean;
+  }): Promise<boolean> {
     const cleanName = params.municipalityName.trim();
     const cleanRules = params.wasteRulesText.trim();
     if (
@@ -1424,26 +1564,32 @@ export class CondoRepository {
       !cleanRules ||
       /^(non specificato|comune|sconosciuto)$/i.test(cleanName)
     ) {
-      return;
+      return false;
     }
 
     const normalizedKey = normalizeMunicipalityKey(cleanName);
-    if (!normalizedKey) return;
+    if (!normalizedKey) return false;
 
+    const verifiedFlag = params.verified ? 1 : 0;
     const cleanSummary = params.wasteRulesSummary?.trim() || null;
-    await this.db
+
+    // Never allow unverified writes to overwrite curated/verified official regulations
+    const res = await this.db
       .prepare(
-        `INSERT INTO municipal_regulations (normalized_key, municipality_name, waste_rules_text, waste_rules_summary, updated_at)
-         VALUES (?, ?, ?, ?, datetime('now'))
+        `INSERT INTO municipal_regulations (normalized_key, municipality_name, waste_rules_text, waste_rules_summary, is_verified, updated_at)
+         VALUES (?, ?, ?, ?, ?, datetime('now'))
          ON CONFLICT(normalized_key)
          DO UPDATE SET
            municipality_name = excluded.municipality_name,
            waste_rules_text = excluded.waste_rules_text,
            waste_rules_summary = excluded.waste_rules_summary,
-           updated_at = datetime('now')`
+           is_verified = MAX(municipal_regulations.is_verified, excluded.is_verified),
+           updated_at = datetime('now')
+         WHERE excluded.is_verified = 1 OR municipal_regulations.is_verified = 0`
       )
-      .bind(normalizedKey, cleanName, cleanRules, cleanSummary)
+      .bind(normalizedKey, cleanName, cleanRules, cleanSummary, verifiedFlag)
       .run();
+    return (res.meta?.changes ?? 0) > 0;
   }
 
   async findMunicipalRegulation(
@@ -1475,11 +1621,12 @@ export class CondoRepository {
       .first<Record<string, unknown>>();
     if (direct) return mapRow(direct);
 
+    // Two-step scan: only fetch lightweight keys/names first, then fetch the winning blob
     const { results } = await this.db
       .prepare(
-        `SELECT normalized_key, municipality_name, waste_rules_text, waste_rules_summary
+        `SELECT normalized_key, municipality_name
          FROM municipal_regulations
-         ORDER BY updated_at DESC
+         ORDER BY is_verified DESC, updated_at DESC
          LIMIT 200`
       )
       .all<Record<string, unknown>>();
@@ -1487,7 +1634,17 @@ export class CondoRepository {
     for (const row of results ?? []) {
       const name = String(row.municipality_name ?? "");
       if (municipalitiesMatch(trimmed, name)) {
-        return mapRow(row);
+        const key = String(row.normalized_key);
+        const full = await this.db
+          .prepare(
+            `SELECT normalized_key, municipality_name, waste_rules_text, waste_rules_summary
+             FROM municipal_regulations
+             WHERE normalized_key = ?
+             LIMIT 1`
+          )
+          .bind(key)
+          .first<Record<string, unknown>>();
+        return full ? mapRow(full) : null;
       }
     }
 
@@ -1582,22 +1739,56 @@ export class CondoRepository {
     const terms = extractStreetSearchTerms(queryText);
     if (terms.length === 0) return [];
 
-    const queryTerms = terms.slice(0, 4);
     const muniPlaceholders = candidateMuniKeys.map(() => "?").join(", ");
-    const whereOr = queryTerms.map(() => "street_normalized LIKE ?").join(" OR ");
-    const binds = [...candidateMuniKeys, ...queryTerms.map((t) => `%${t}%`)];
+    const exactTerms = terms.filter((t) => t.includes(" ")).slice(0, 4);
 
-    const { results } = await this.db
-      .prepare(
-        `SELECT id, municipality_key, street_name, street_normalized, district, zone_name, schedule_summary, notes, source_url
-         FROM municipal_street_schedules
-         WHERE municipality_key IN (${muniPlaceholders}) AND (${whereOr})
-         LIMIT 30`
-      )
-      .bind(...binds)
-      .all<Record<string, unknown>>();
+    // Phase 1: exact or suffix/prefix matches (avoids unordered LIMIT dropping exact hits)
+    let results: Record<string, unknown>[] = [];
+    if (exactTerms.length > 0) {
+      const exactWhere = exactTerms
+        .map(() => "(street_normalized = ? OR street_normalized LIKE ?)")
+        .join(" OR ");
+      const exactBinds: unknown[] = [...candidateMuniKeys];
+      for (const t of exactTerms) {
+        exactBinds.push(t, `%${t}%`);
+      }
+      const exactRes = await this.db
+        .prepare(
+          `SELECT id, municipality_key, street_name, street_normalized, district, zone_name, schedule_summary, notes, source_url
+           FROM municipal_street_schedules
+           WHERE municipality_key IN (${muniPlaceholders}) AND (${exactWhere})
+           LIMIT 30`
+        )
+        .bind(...exactBinds)
+        .all<Record<string, unknown>>();
+      results = exactRes.results ?? [];
+    }
 
-    if (!results || results.length === 0) return [];
+    // Phase 2: fallback to broad token LIKE only if exact phase found fewer than limit rows
+    if (results.length < limit) {
+      const queryTerms = terms.slice(0, 4);
+      const whereOr = queryTerms.map(() => "street_normalized LIKE ?").join(" OR ");
+      const binds = [...candidateMuniKeys, ...queryTerms.map((t) => `%${t}%`)];
+      const broadRes = await this.db
+        .prepare(
+          `SELECT id, municipality_key, street_name, street_normalized, district, zone_name, schedule_summary, notes, source_url
+           FROM municipal_street_schedules
+           WHERE municipality_key IN (${muniPlaceholders}) AND (${whereOr})
+           LIMIT 50`
+        )
+        .bind(...binds)
+        .all<Record<string, unknown>>();
+      const seenIds = new Set(results.map((r) => String(r.id)));
+      for (const row of broadRes.results ?? []) {
+        const rid = String(row.id);
+        if (!seenIds.has(rid)) {
+          seenIds.add(rid);
+          results.push(row);
+        }
+      }
+    }
+
+    if (results.length === 0) return [];
 
     const scoreRow = (streetNorm: string): number => {
       const rowTokens = new Set(streetNorm.split(" ").filter(Boolean));
@@ -1673,5 +1864,31 @@ export class CondoRepository {
       if (out.length >= limit) break;
     }
     return out;
+  }
+
+  // --- WEBHOOK IDEMPOTENCY / DEDUPLICATION ---
+
+  /** Returns true if this (channel, eventId) is new and claimed; false if already processed. */
+  async claimProcessedEvent(channel: string, eventId: string): Promise<boolean> {
+    const cleanChannel = channel.trim().slice(0, 32);
+    const cleanEventId = eventId.trim().slice(0, 180);
+    if (!cleanChannel || !cleanEventId) return true;
+    const res = await this.db
+      .prepare(
+        `INSERT OR IGNORE INTO processed_events (channel, event_id, created_at)
+         VALUES (?, ?, datetime('now'))`
+      )
+      .bind(cleanChannel, cleanEventId)
+      .run();
+    return (res.meta?.changes ?? 0) === 1;
+  }
+
+  async pruneProcessedEvents(retentionDays = 7): Promise<number> {
+    const days = Math.max(1, Math.floor(retentionDays));
+    const res = await this.db
+      .prepare("DELETE FROM processed_events WHERE created_at < datetime('now', ?)")
+      .bind(`-${days} days`)
+      .run();
+    return res.meta?.changes ?? 0;
   }
 }

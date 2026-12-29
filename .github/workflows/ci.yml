@@ -6,9 +6,13 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
   worker:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: worker
@@ -22,10 +26,13 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - name: Verify clean D1 local migrations
+        run: npx wrangler d1 migrations apply ecoturni-db --local
       - run: npx wrangler deploy --dry-run
 
   whatsapp-bridge:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: whatsapp-bridge
@@ -34,11 +41,14 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26"
-      - run: go test -v ./...
+          cache-dependency-path: whatsapp-bridge/go.sum
+      - run: go vet ./...
+      - run: go test -race -v ./...
       - run: CGO_ENABLED=0 go build -o /tmp/ecoturni-bridge .
 
   iac-validate:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: opentofu/setup-opentofu@v1
@@ -51,6 +61,11 @@ jobs:
           tofu validate
       - name: Validate infra/gcp-free-vm
         working-directory: infra/gcp-free-vm
+        run: |
+          tofu init -backend=false
+          tofu validate
+      - name: Validate infra/oci-free-vm
+        working-directory: infra/oci-free-vm
         run: |
           tofu init -backend=false
           tofu validate

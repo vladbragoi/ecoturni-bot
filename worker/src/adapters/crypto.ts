@@ -56,3 +56,58 @@ export async function verifyHmacSha256(
   const expected = await signHmacSha256(secret, payload);
   return timingSafeStringEqual(providedHeader.trim(), expected);
 }
+
+/** Derive a domain-separated subkey from a master secret using HMAC-SHA256. */
+export async function deriveDomainSecret(
+  masterSecret: string,
+  domain: string
+): Promise<string> {
+  const sig = await signHmacSha256(masterSecret, `ecoturni-domain-v1:${domain}`);
+  return sig.replace(/^sha256=/, "");
+}
+
+/** Sign canonical bridge request `${ts}.${METHOD}.${path}.${rawBody}` (HMAC v2). */
+export async function signCanonicalBridgePayload(
+  secret: string,
+  timestampSec: number,
+  method: string,
+  path: string,
+  rawBody: string
+): Promise<string> {
+  const canonical = `${timestampSec}.${method.toUpperCase()}.${path}.${rawBody}`;
+  return signHmacSha256(secret, canonical);
+}
+
+/** Verify canonical bridge request signature (HMAC v2) with bounded clock skew. */
+export async function verifyCanonicalBridgePayload(params: {
+  secret: string;
+  timestampHeader: string | null | undefined;
+  method: string;
+  path: string;
+  rawBody: string;
+  signatureHeader: string | null | undefined;
+  maxSkewSec?: number;
+  nowMs?: number;
+}): Promise<boolean> {
+  if (!params.secret || !params.timestampHeader || !params.signatureHeader) {
+    return false;
+  }
+  const tsRaw = params.timestampHeader.trim();
+  if (!/^\d+$/.test(tsRaw)) return false;
+  const tsSec = Number(tsRaw);
+  if (!Number.isSafeInteger(tsSec)) return false;
+
+  const maxSkew = params.maxSkewSec ?? 300;
+  const nowSec = Math.floor((params.nowMs ?? Date.now()) / 1000);
+  if (Math.abs(nowSec - tsSec) > maxSkew) return false;
+
+  const expected = await signCanonicalBridgePayload(
+    params.secret,
+    tsSec,
+    params.method,
+    params.path,
+    params.rawBody
+  );
+  return timingSafeStringEqual(params.signatureHeader.trim(), expected);
+}
+

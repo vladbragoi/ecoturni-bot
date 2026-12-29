@@ -11,23 +11,14 @@ import {
   parseIsoDate,
 } from "../calendar/engine.js";
 import type { CondoGroup, Household, ShiftWithHousehold } from "../types/domain.js";
+import { ITALIAN_MONTHS, escapeHtml } from "./html.js";
+
+export const CALENDAR_PRINT_SCRIPT =
+  "document.getElementById('print-btn')?.addEventListener('click',()=>window.print());";
+export const CALENDAR_PRINT_SCRIPT_CSP_HASH =
+  "'sha256-SGgPP7SbVnnn4kJuUNCJ96OI5x9OvcDI4Oc6+MiZ+v4='";
 
 const ITALIAN_WEEKDAYS_SHORT = ["Lun", "Mar", "Mer", "Gio", "Ven", "Sab", "Dom"] as const;
-
-const ITALIAN_MONTHS = [
-  "Gennaio",
-  "Febbraio",
-  "Marzo",
-  "Aprile",
-  "Maggio",
-  "Giugno",
-  "Luglio",
-  "Agosto",
-  "Settembre",
-  "Ottobre",
-  "Novembre",
-  "Dicembre",
-] as const;
 
 const ITALIAN_MONTHS_SHORT = [
   "Gen",
@@ -77,15 +68,6 @@ interface ParsedWasteRules {
   intro: string | null;
   sections: ParsedRuleSection[];
   fallbackPlain: string | null;
-}
-
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
 }
 
 function formatHeading(
@@ -302,9 +284,7 @@ export function renderCalendarHtml(params: {
       : "";
 
   const nextShift =
-    params.shifts.length > 0
-      ? (params.shifts.find((s) => s.status === "scheduled") ?? params.shifts[0])
-      : undefined;
+    params.shifts.find((s) => s.status === "scheduled");
 
   const nextShiftHtml = nextShift
     ? (() => {
@@ -1548,7 +1528,7 @@ export function renderCalendarHtml(params: {
         </div>
       </div>
       <div class="actions no-print">
-        <button type="button" class="btn btn-primary" onclick="window.print()">${PRINT_ICON_SVG}<span>Stampa / PDF</span></button>
+        <button type="button" id="print-btn" class="btn btn-primary">${PRINT_ICON_SVG}<span>Stampa / PDF</span></button>
         <a class="btn btn-outline" href="${icsHref}">${CALENDAR_ICON_SVG}<span>Abbonati (.ics)</span></a>
       </div>
     </header>
@@ -1558,6 +1538,7 @@ export function renderCalendarHtml(params: {
     ${rulesHtml}
     <footer>Generato automaticamente da EcoTurni AI</footer>
   </main>
+  <script>${CALENDAR_PRINT_SCRIPT}</script>
 </body>
 </html>`;
 }

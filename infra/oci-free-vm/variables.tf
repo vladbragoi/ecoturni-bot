@@ -50,12 +50,22 @@ variable "arm_ocpus" {
   type        = number
   description = "Number of OCPUs when instance_shape is VM.Standard.A1.Flex (Always Free provides up to 4 OCPUs total)."
   default     = 1
+
+  validation {
+    condition     = var.arm_ocpus >= 1 && var.arm_ocpus <= 4
+    error_message = "arm_ocpus must be between 1 and 4 to stay within OCI Always Free."
+  }
 }
 
 variable "arm_memory_gb" {
   type        = number
   description = "RAM in GB when instance_shape is VM.Standard.A1.Flex (Always Free provides up to 24 GB total)."
   default     = 6
+
+  validation {
+    condition     = var.arm_memory_gb >= 1 && var.arm_memory_gb <= 24
+    error_message = "arm_memory_gb must be between 1 and 24 to stay within OCI Always Free."
+  }
 }
 
 variable "ssh_public_key" {
@@ -67,6 +77,11 @@ variable "ssh_allowed_cidr" {
   type        = string
   description = "CIDR allowed to connect on TCP port 22 (restrict to your IP/32 for tighter security)."
   default     = "0.0.0.0/0"
+
+  validation {
+    condition     = can(cidrhost(var.ssh_allowed_cidr, 0))
+    error_message = "ssh_allowed_cidr must be a valid IPv4/IPv6 CIDR block."
+  }
 }
 
 variable "exposure_mode" {

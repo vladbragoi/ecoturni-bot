@@ -23,6 +23,13 @@ export function formatInGroupMention(channel: string, member: GroupMember): stri
       return `[${safeName}](tg://user?id=${member.externalUserId})`;
     }
   }
+  if (channel === "whatsapp") {
+    const rawId = (member.phoneOrHandle || member.externalUserId).split("@")[0] ?? "";
+    const digits = rawId.replace(/\D/g, "");
+    if (digits.length >= 7) {
+      return `@${digits}`;
+    }
+  }
   return `*${member.displayName}*`;
 }
 
@@ -74,9 +81,23 @@ export class SwapService {
           (s) =>
             s.householdId !== params.requester.householdId &&
             s.status === "scheduled" &&
-            s.householdLabel.toLowerCase().includes(hint)
+            s.householdLabel.toLowerCase().includes(hint) &&
+            getMondayOfWeek(s.shiftDate) !== reqWeekStart
         )
       : undefined;
+
+    if (hint && !targetShift) {
+      const sameWeekHit = upcoming.find(
+        (s) =>
+          s.householdId !== params.requester.householdId &&
+          s.status === "scheduled" &&
+          s.householdLabel.toLowerCase().includes(hint)
+      );
+      if (sameWeekHit) {
+        return `ℹ️ *${sameWeekHit.householdLabel}* risulta già assegnato nella tua stessa settimana (${formatItalianDate(reqWeekStart)}): non è possibile scambiare due turni della stessa settimana.`;
+      }
+      return `ℹ️ Non ho trovato nessun turno futuro per il nucleo *"${params.targetHouseholdHint?.trim()}"*. Verifica il nome con */nuclei*.`;
+    }
 
     if (targetShift && !inGroupHouseholdIds.has(targetShift.householdId)) {
       return `ℹ️ *${targetShift.householdLabel}* è un nucleo esterno non presente nel gruppo e non può confermare uno scambio qui in chat.`;
@@ -164,7 +185,10 @@ export class SwapService {
       return "❌ Proposta di scambio rifiutata. Il calendario resta invariato.";
     }
 
-    await this.repo.applySwap(pending);
+    const applied = await this.repo.applySwap(pending);
+    if (!applied) {
+      return "ℹ️ Questa proposta di scambio è già stata gestita in precedenza.";
+    }
     return (
       `✅ *Scambio Confermato!*\n` +
       `Le settimane del *${formatItalianDate(pending.requesterWeekStart)}* e del *${formatItalianDate(pending.targetWeekStart)}* sono state scambiate e i promemoria aggiornati automaticamente.`

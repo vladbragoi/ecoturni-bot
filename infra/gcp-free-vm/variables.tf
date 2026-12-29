@@ -18,6 +18,11 @@ variable "gcp_zone" {
   description = "Compute Engine zone inside gcp_region."
   type        = string
   default     = "us-east1-b"
+
+  validation {
+    condition     = startswith(var.gcp_zone, "${var.gcp_region}-")
+    error_message = "gcp_zone must reside inside the selected Always Free gcp_region."
+  }
 }
 
 variable "instance_name" {
@@ -52,6 +57,11 @@ variable "bridge_domain" {
 variable "worker_webhook_url" {
   description = "Public HTTPS URL of your Cloudflare Worker (e.g., https://ecoturni-bot.example.workers.dev)."
   type        = string
+
+  validation {
+    condition     = startswith(var.worker_webhook_url, "https://")
+    error_message = "worker_webhook_url must use https://."
+  }
 }
 
 variable "bridge_shared_secret" {

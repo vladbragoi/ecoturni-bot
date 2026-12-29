@@ -96,8 +96,13 @@ trap cleanup EXIT
 
 node -e '
 const fs = require("node:fs");
-const src = fs.readFileSync(process.argv[1], "utf8");
-const cfg = JSON.parse(src);
+const raw = fs.readFileSync(process.argv[1], "utf8");
+// Strip // and /* */ JSONC comments while preserving string literals
+const clean = raw.replace(
+  /"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g,
+  (m) => (m.startsWith("\"") ? m : "")
+);
+const cfg = JSON.parse(clean);
 cfg.d1_databases[0].database_id = process.argv[2];
 cfg.d1_databases[0].database_name = process.argv[3];
 if (process.argv[4]) {
@@ -132,6 +137,7 @@ const keys = [
   "GEMINI_API_KEY",
   "OPENROUTER_API_KEY",
   "BRIDGE_SHARED_SECRET",
+  "BRIDGE_REQUIRE_V2_HMAC",
   "WHATSAPP_BRIDGE_URL",
   "TELEGRAM_BOT_TOKEN",
   "TELEGRAM_WEBHOOK_SECRET",
@@ -164,5 +170,5 @@ fi
 echo "[deploy] Deployment completed successfully!"
 if [ -n "$PUBLIC_BASE_URL" ]; then
   echo "[deploy] Running healthcheck on ${PUBLIC_BASE_URL}/health ..."
-  curl -fsS "${PUBLIC_BASE_URL%/}/health" && echo ""
+  curl -fsS --retry 3 --retry-delay 2 --max-time 10 "${PUBLIC_BASE_URL%/}/health" && echo ""
 fi

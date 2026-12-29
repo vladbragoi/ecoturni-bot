@@ -1,0 +1,279 @@
+/**
+ * Pending confirmation lifecycle helpers: parsing, TTL expiration, human descriptions,
+ * and requester authorization checks for sensitive actions.
+ */
+
+import type { CondoGroup, PendingAction } from "../types/domain.js";
+import { validateExistingCalendar } from "../types/validators.js";
+
+/** Default 30-minute expiration window so stale destructive actions never linger forever. */
+export const PENDING_ACTION_TTL_MS = 30 * 60 * 1000;
+
+export function parsePendingAction(raw: string | null): PendingAction | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return null;
+    if (
+      parsed.type === "update_regulation" &&
+      typeof parsed.wasteRulesText === "string" &&
+      typeof parsed.requestedBy === "string" &&
+      typeof parsed.createdAtIso === "string"
+    ) {
+      return {
+        type: "update_regulation",
+        municipality: typeof parsed.municipality === "string" ? parsed.municipality : null,
+        wasteRulesText: parsed.wasteRulesText,
+        requestedBy: parsed.requestedBy,
+        requestedByUserId:
+          typeof parsed.requestedByUserId === "string"
+            ? parsed.requestedByUserId
+            : undefined,
+        createdAtIso: parsed.createdAtIso,
+      };
+    }
+    if (
+      parsed.type === "update_municipality" &&
+      typeof parsed.municipality === "string" &&
+      typeof parsed.requestedBy === "string" &&
+      typeof parsed.createdAtIso === "string"
+    ) {
+      return {
+        type: "update_municipality",
+        municipality: parsed.municipality,
+        previousMunicipality:
+          typeof parsed.previousMunicipality === "string"
+            ? parsed.previousMunicipality
+            : null,
+        requestedBy: parsed.requestedBy,
+        requestedByUserId:
+          typeof parsed.requestedByUserId === "string"
+            ? parsed.requestedByUserId
+            : undefined,
+        createdAtIso: parsed.createdAtIso,
+      };
+    }
+    if (
+      parsed.type === "restart_census" &&
+      typeof parsed.previousState === "string" &&
+      typeof parsed.requestedBy === "string" &&
+      typeof parsed.createdAtIso === "string"
+    ) {
+      return {
+        type: "restart_census",
+        previousState: parsed.previousState as CondoGroup["onboardingState"],
+        requestedBy: parsed.requestedBy,
+        requestedByUserId:
+          typeof parsed.requestedByUserId === "string"
+            ? parsed.requestedByUserId
+            : undefined,
+        createdAtIso: parsed.createdAtIso,
+      };
+    }
+    if (
+      parsed.type === "census_update" &&
+      typeof parsed.memberId === "string" &&
+      typeof parsed.externalUserId === "string" &&
+      typeof parsed.displayName === "string" &&
+      typeof parsed.requestedBy === "string" &&
+      typeof parsed.createdAtIso === "string" &&
+      parsed.parsed &&
+      typeof parsed.parsed === "object"
+    ) {
+      const p = parsed.parsed as Record<string, unknown>;
+      if (typeof p.participates === "boolean") {
+        return {
+          type: "census_update",
+          memberId: parsed.memberId,
+          externalUserId: parsed.externalUserId,
+          displayName: parsed.displayName,
+          parsed: {
+            participates: p.participates,
+            householdLabel:
+              typeof p.householdLabel === "string" ? p.householdLabel : null,
+            sharedWithNames: Array.isArray(p.sharedWithNames)
+              ? p.sharedWithNames.filter((x): x is string => typeof x === "string")
+              : [],
+            isPrimaryContact:
+              typeof p.isPrimaryContact === "boolean" ? p.isPrimaryContact : true,
+            notifyAllMembers:
+              typeof p.notifyAllMembers === "boolean" ? p.notifyAllMembers : false,
+          },
+          mentionedUserIds: Array.isArray(parsed.mentionedUserIds)
+            ? parsed.mentionedUserIds.filter((x): x is string => typeof x === "string")
+            : [],
+          requestedBy: parsed.requestedBy,
+          requestedByUserId:
+            typeof parsed.requestedByUserId === "string"
+              ? parsed.requestedByUserId
+              : undefined,
+          createdAtIso: parsed.createdAtIso,
+        };
+      }
+    }
+    if (
+      parsed.type === "manage_household" &&
+      (parsed.action === "add" || parsed.action === "remove") &&
+      typeof parsed.label === "string" &&
+      parsed.label.trim() &&
+      typeof parsed.requestedBy === "string" &&
+      typeof parsed.createdAtIso === "string"
+    ) {
+      return {
+        type: "manage_household",
+        action: parsed.action,
+        label: parsed.label.trim(),
+        householdId: typeof parsed.householdId === "string" ? parsed.householdId : null,
+        requestedBy: parsed.requestedBy,
+        requestedByUserId:
+          typeof parsed.requestedByUserId === "string"
+            ? parsed.requestedByUserId
+            : undefined,
+        createdAtIso: parsed.createdAtIso,
+      };
+    }
+    if (
+      parsed.type === "import_calendar" &&
+      parsed.calendar &&
+      typeof parsed.calendar === "object" &&
+      typeof parsed.requestedBy === "string" &&
+      typeof parsed.createdAtIso === "string"
+    ) {
+      return {
+        type: "import_calendar",
+        calendar: validateExistingCalendar(parsed.calendar),
+        requestedBy: parsed.requestedBy,
+        requestedByUserId:
+          typeof parsed.requestedByUserId === "string"
+            ? parsed.requestedByUserId
+            : undefined,
+        createdAtIso: parsed.createdAtIso,
+      };
+    }
+    if (
+      parsed.type === "modify_shift" &&
+      (parsed.mode === "swap" || parsed.mode === "reassign_week") &&
+      typeof parsed.requesterHouseholdId === "string" &&
+      typeof parsed.requesterHouseholdLabel === "string" &&
+      typeof parsed.targetHouseholdId === "string" &&
+      typeof parsed.targetHouseholdLabel === "string" &&
+      typeof parsed.targetWeekStart === "string" &&
+      typeof parsed.shiftSummary === "string" &&
+      typeof parsed.requestedBy === "string" &&
+      typeof parsed.createdAtIso === "string"
+    ) {
+      const lm = parsed.linkMember as Record<string, unknown> | null | undefined;
+      const linkMember =
+        lm &&
+        typeof lm === "object" &&
+        typeof lm.memberId === "string" &&
+        typeof lm.displayName === "string" &&
+        typeof lm.householdId === "string" &&
+        typeof lm.householdLabel === "string"
+          ? {
+              memberId: lm.memberId,
+              displayName: lm.displayName,
+              householdId: lm.householdId,
+              householdLabel: lm.householdLabel,
+            }
+          : null;
+      return {
+        type: "modify_shift",
+        mode: parsed.mode,
+        requesterHouseholdId: parsed.requesterHouseholdId,
+        requesterHouseholdLabel: parsed.requesterHouseholdLabel,
+        requesterWeekStart:
+          typeof parsed.requesterWeekStart === "string"
+            ? parsed.requesterWeekStart
+            : null,
+        targetHouseholdId: parsed.targetHouseholdId,
+        targetHouseholdLabel: parsed.targetHouseholdLabel,
+        targetWeekStart: parsed.targetWeekStart,
+        shiftSummary: parsed.shiftSummary,
+        linkMember,
+        requestedBy: parsed.requestedBy,
+        requestedByUserId:
+          typeof parsed.requestedByUserId === "string"
+            ? parsed.requestedByUserId
+            : undefined,
+        createdAtIso: parsed.createdAtIso,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function isPendingActionExpired(
+  action: PendingAction,
+  now: Date,
+  ttlMs: number = PENDING_ACTION_TTL_MS
+): boolean {
+  const createdMs = Date.parse(action.createdAtIso);
+  if (!Number.isFinite(createdMs)) return false;
+  return now.getTime() - createdMs > ttlMs;
+}
+
+/**
+ * Sensitive personal actions (`census_update`, `modify_shift`) can only be confirmed/cancelled
+ * by their original requester when `requestedByUserId` is recorded.
+ */
+export function isAuthorizedToResolvePendingAction(
+  action: PendingAction,
+  senderId?: string
+): boolean {
+  if (action.type !== "census_update" && action.type !== "modify_shift") {
+    return true;
+  }
+  if (!action.requestedByUserId || !senderId) {
+    return true;
+  }
+  return action.requestedByUserId === senderId;
+}
+
+export function describePendingAction(group: CondoGroup): string | null {
+  const action = parsePendingAction(group.pendingActionJson);
+  if (action) {
+    if (action.type === "update_regulation") {
+      return `aggiornamento regolamento rifiuti (${action.wasteRulesText.length} caratteri${action.municipality ? `, comune ${action.municipality}` : ""})`;
+    }
+    if (action.type === "update_municipality") {
+      return `cambio comune da "${action.previousMunicipality ?? "Non specificato"}" a "${action.municipality}"`;
+    }
+    if (action.type === "restart_census") {
+      return "riavvio del censimento condominiale";
+    }
+    if (action.type === "census_update") {
+      return action.parsed.participates
+        ? `aggiunta/aggiornamento partecipazione di ${action.displayName} al calendario`
+        : `rimozione di ${action.displayName} dal calendario/turni`;
+    }
+    if (action.type === "manage_household") {
+      return action.action === "add"
+        ? `aggiunta del nucleo esterno "${action.label}" al calendario`
+        : `rimozione del nucleo "${action.label}" dal calendario`;
+    }
+    if (action.type === "import_calendar") {
+      return `importazione calendario esistente (${action.calendar.households.length} nuclei, ${action.calendar.explicitShifts.length} turni esatti, ${action.calendar.weeklyAssignments.length} settimane)`;
+    }
+    if (action.type === "modify_shift") {
+      return action.mode === "swap"
+        ? `scambio turno tra ${action.requesterHouseholdLabel} e ${action.targetHouseholdLabel} (${action.shiftSummary})`
+        : `sostituzione turno: ${action.requesterHouseholdLabel} al posto di ${action.targetHouseholdLabel} (${action.shiftSummary})`;
+    }
+  }
+  if (group.pendingScheduleJson) {
+    try {
+      const parsed = JSON.parse(group.pendingScheduleJson) as { municipality?: unknown };
+      const muni =
+        typeof parsed.municipality === "string" && parsed.municipality.trim()
+          ? parsed.municipality.trim()
+          : "Comune";
+      return `riconfigurazione/attivazione calendario comunale (${muni})`;
+    } catch {
+      return "riconfigurazione/attivazione calendario comunale";
+    }
+  }
+  return null;
+}

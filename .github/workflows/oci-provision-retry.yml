@@ -16,6 +16,7 @@ permissions:
 jobs:
   try-provision:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -42,7 +43,7 @@ jobs:
 
       - name: Install OCI SDK
         if: ${{ steps.check_oci.outputs.should_run == 'true' }}
-        run: pip install --quiet oci
+        run: pip install --quiet "oci>=2.140,<3"
 
       - name: Attempt Always Free VM launch (A1.Flex then E2.1.Micro)
         if: ${{ steps.check_oci.outputs.should_run == 'true' }}

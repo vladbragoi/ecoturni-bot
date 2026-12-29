@@ -103,6 +103,42 @@ export interface ParsedUserIntent {
   conversationalReply: string | null;
 }
 
+export function isValidIsoDate(value: string): boolean {
+  if (!ISO_DATE_RE.test(value)) return false;
+  const [yStr, mStr, dStr] = value.split("-");
+  const y = Number(yStr);
+  const m = Number(mStr);
+  const d = Number(dStr);
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return (
+    dt.getUTCFullYear() === y &&
+    dt.getUTCMonth() === m - 1 &&
+    dt.getUTCDate() === d
+  );
+}
+
+export function parseWeekdayInt(raw: unknown): number | null {
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && raw <= 6) {
+    return raw;
+  }
+  if (typeof raw === "string" && /^[0-6]$/.test(raw.trim())) {
+    return Number(raw.trim());
+  }
+  return null;
+}
+
+export function parseStrictFrequency(raw: unknown, label: string): CollectionFrequency {
+  if (raw === undefined || raw === null || raw === "") {
+    return "weekly";
+  }
+  if (typeof raw === "string") {
+    const clean = raw.trim().toLowerCase() as CollectionFrequency;
+    if (VALID_FREQUENCIES.has(clean)) return clean;
+  }
+  throw new Error(`${label}.frequency must be one of weekly, biweekly_even, biweekly_odd`);
+}
+
 function asRecord(value: unknown, label: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error(`${label} must be an object`);
@@ -122,14 +158,16 @@ export function validateCensusReply(raw: unknown): ParsedCensusReply {
   return {
     understood: obj.understood,
     participates: obj.participates,
-    householdLabel: typeof obj.householdLabel === "string" ? obj.householdLabel : null,
-    sharedWithNames: sharedRaw.filter((x): x is string => typeof x === "string"),
+    householdLabel: asNullableTrimmedString(obj.householdLabel),
+    sharedWithNames: sharedRaw
+      .filter((x): x is string => typeof x === "string")
+      .map((s) => s.trim())
+      .filter(Boolean),
     isPrimaryContact:
       typeof obj.isPrimaryContact === "boolean" ? obj.isPrimaryContact : true,
     notifyAllMembers:
       typeof obj.notifyAllMembers === "boolean" ? obj.notifyAllMembers : false,
-    clarificationQuestion:
-      typeof obj.clarificationQuestion === "string" ? obj.clarificationQuestion : null,
+    clarificationQuestion: asNullableTrimmedString(obj.clarificationQuestion),
   };
 }
 
@@ -145,24 +183,16 @@ export function validateMunicipalSchedule(raw: unknown): ExtractedMunicipalSched
 
   const rules = obj.rules.map((item, idx) => {
     const r = asRecord(item, `rules[${idx}]`);
-    if (
-      typeof r.weekday !== "number" ||
-      !Number.isInteger(r.weekday) ||
-      r.weekday < 0 ||
-      r.weekday > 6
-    ) {
+    const weekday = parseWeekdayInt(r.weekday);
+    if (weekday === null) {
       throw new Error(`rules[${idx}].weekday must be integer 0..6`);
     }
     if (typeof r.binName !== "string" || !r.binName.trim()) {
       throw new Error(`rules[${idx}].binName must be non-empty string`);
     }
-    const freq = (
-      typeof r.frequency === "string" && VALID_FREQUENCIES.has(r.frequency as CollectionFrequency)
-        ? r.frequency
-        : "weekly"
-    ) as CollectionFrequency;
+    const freq = parseStrictFrequency(r.frequency, `rules[${idx}]`);
     return {
-      weekday: r.weekday,
+      weekday,
       binName: r.binName.trim(),
       frequency: freq,
       notes: typeof r.notes === "string" ? r.notes : null,
@@ -174,11 +204,11 @@ export function validateMunicipalSchedule(raw: unknown): ExtractedMunicipalSched
   for (const item of holidaysRaw) {
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const h = item as Record<string, unknown>;
-    if (typeof h.originalDate !== "string" || !ISO_DATE_RE.test(h.originalDate)) {
+    if (typeof h.originalDate !== "string" || !isValidIsoDate(h.originalDate)) {
       continue;
     }
     const movedToDate =
-      typeof h.movedToDate === "string" && ISO_DATE_RE.test(h.movedToDate)
+      typeof h.movedToDate === "string" && isValidIsoDate(h.movedToDate)
         ? h.movedToDate
         : null;
     const note =
@@ -210,10 +240,11 @@ function asNullableTrimmedString(value: unknown): string | null {
 
 export function validateUserIntent(raw: unknown): ParsedUserIntent {
   const obj = asRecord(raw, "UserIntent");
-  const intent =
-    typeof obj.intent === "string" && VALID_INTENTS.has(obj.intent as ValidIntent)
-      ? (obj.intent as ValidIntent)
-      : "unknown";
+  const rawIntent = typeof obj.intent === "string" ? obj.intent.trim() : "";
+  if (!rawIntent || !VALID_INTENTS.has(rawIntent as ValidIntent)) {
+    throw new Error(`UserIntent.intent invalid: ${rawIntent || "(empty)"}`);
+  }
+  const intent = rawIntent as ValidIntent;
   const rawDate = asNullableTrimmedString(obj.targetDateIso);
   const rawSwapMode =
     obj.swapMode === "swap" || obj.swapMode === "takeover" ? obj.swapMode : null;
@@ -231,7 +262,7 @@ export function validateUserIntent(raw: unknown): ParsedUserIntent {
     swapMode: rawSwapMode,
     wasteItemQuery: asNullableTrimmedString(obj.wasteItemQuery),
     binFilter: asNullableTrimmedString(obj.binFilter),
-    targetDateIso: rawDate && ISO_DATE_RE.test(rawDate) ? rawDate : null,
+    targetDateIso: rawDate && isValidIsoDate(rawDate) ? rawDate : null,
     municipalityName: asNullableTrimmedString(obj.municipalityName),
     regulationText: asNullableTrimmedString(obj.regulationText),
     recapYear: rawRecapYear,
@@ -280,24 +311,15 @@ export function validateExistingCalendar(raw: unknown): ExtractedExistingCalenda
     for (const item of obj.rules.slice(0, 30)) {
       if (!item || typeof item !== "object" || Array.isArray(item)) continue;
       const r = item as Record<string, unknown>;
-      if (
-        typeof r.weekday !== "number" ||
-        !Number.isInteger(r.weekday) ||
-        r.weekday < 0 ||
-        r.weekday > 6
-      ) {
+      const weekday = parseWeekdayInt(r.weekday);
+      if (weekday === null) {
         continue;
       }
       const binName = asNullableTrimmedString(r.binName);
       if (!binName) continue;
-      const frequency = (
-        typeof r.frequency === "string" &&
-        VALID_FREQUENCIES.has(r.frequency as CollectionFrequency)
-          ? r.frequency
-          : "weekly"
-      ) as CollectionFrequency;
+      const frequency = parseStrictFrequency(r.frequency, "ExistingCalendar.rules");
       rules.push({
-        weekday: r.weekday,
+        weekday,
         binName,
         frequency,
         notes: asNullableTrimmedString(r.notes),
@@ -310,11 +332,11 @@ export function validateExistingCalendar(raw: unknown): ExtractedExistingCalenda
     for (const item of obj.holidays.slice(0, 60)) {
       if (!item || typeof item !== "object" || Array.isArray(item)) continue;
       const h = item as Record<string, unknown>;
-      if (typeof h.originalDate !== "string" || !ISO_DATE_RE.test(h.originalDate)) {
+      if (typeof h.originalDate !== "string" || !isValidIsoDate(h.originalDate)) {
         continue;
       }
       const movedToDate =
-        typeof h.movedToDate === "string" && ISO_DATE_RE.test(h.movedToDate)
+        typeof h.movedToDate === "string" && isValidIsoDate(h.movedToDate)
           ? h.movedToDate
           : null;
       const note = asNullableTrimmedString(h.note) ?? "Eccezione festività";
@@ -332,7 +354,7 @@ export function validateExistingCalendar(raw: unknown): ExtractedExistingCalenda
     for (const item of obj.explicitShifts.slice(0, 400)) {
       if (!item || typeof item !== "object" || Array.isArray(item)) continue;
       const s = item as Record<string, unknown>;
-      if (typeof s.shiftDate !== "string" || !ISO_DATE_RE.test(s.shiftDate)) {
+      if (typeof s.shiftDate !== "string" || !isValidIsoDate(s.shiftDate)) {
         continue;
       }
       const binName = asNullableTrimmedString(s.binName);
@@ -352,7 +374,7 @@ export function validateExistingCalendar(raw: unknown): ExtractedExistingCalenda
     for (const item of obj.weeklyAssignments.slice(0, 104)) {
       if (!item || typeof item !== "object" || Array.isArray(item)) continue;
       const w = item as Record<string, unknown>;
-      if (typeof w.weekStartDate !== "string" || !ISO_DATE_RE.test(w.weekStartDate)) {
+      if (typeof w.weekStartDate !== "string" || !isValidIsoDate(w.weekStartDate)) {
         continue;
       }
       const householdLabelRaw = asNullableTrimmedString(w.householdLabel);

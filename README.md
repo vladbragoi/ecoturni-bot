@@ -95,30 +95,45 @@ Scansiona il QR code mostrato nei log da **WhatsApp > Dispositivi collegati**.
 | *Aggiunta al gruppo* o `/inizia` | Avvia il censimento automatico dei membri (annuncio + DM scaglionati) |
 | `@Bot io e Giulia stiamo insieme, i turni li faccio io` | Registra coppia/famiglia come **1 solo nucleo** |
 | `@Bot non partecipo` | Esenta il membro dalla rotazione |
-| `@Bot` + *Foto/PDF calendario del Comune* | Estrae giorni, bidoni, bisettimanali e festivita |
-| `/confermo` | Conferma il calendario comunale e genera i turni deterministici |
-| `/oggi` | Turni previsti oggi |
-| `/prossimi` | Prossimi 10 turni |
-| `/calendario` | Link pagina Web stampabile PDF + feed `.ics` |
-| `/dove <oggetto>` o *Foto rifiuto + `@Bot`* | Assistente AI differenziata sul regolamento del Comune |
-| `/scambio [nome]` o `@Bot settimana prossima sono via` | Propone e conferma scambio turno con il nucleo successivo |
-| `/fatto` o `@Bot ho gia esposto` | Segna il turno di oggi come completato |
-| `/nuclei` | Stato del censimento e lista dei nuclei attivi |
+| `@Bot` + *Foto/PDF calendario del Comune* | Estrae giorni, bidoni, bisettimanali e festività |
+| `/confermo` / `/annulla` | Conferma o annulla modifiche in attesa (scadenza 30 minuti) |
+| `/oggi` / `/prossimi` / `/mio` | Turni di oggi, prossimi 10 o il tuo prossimo turno |
+| `/calendario` | Link firmato pagina Web stampabile PDF + feed `.ics` (solo gruppo) |
+| `/dove <oggetto o via>` o *Foto rifiuto + `@Bot`* | Assistente AI differenziata & stradario porta a porta |
+| `/regolamento [completo]` | Sintesi (default) o testo integrale del regolamento comunale |
+| `/scambio [nome]` o `@Bot settimana prossima sono via` | Propone e conferma scambio turno atomico tra settimane diverse |
+| `/fatto` | Segna il turno di oggi (o della sera prima dalle 16:00) come completato |
+| `/nuclei [aggiungi|rimuovi <nome>]` | Stato censimento e gestione nuclei (inclusi condomini fuori gruppo) |
+| `/promemoria HH:MM` | Configura l'orario del promemoria giornaliero del gruppo |
+| `/comune <Nome|reset>` *(in DM)* | Imposta o cambia il comune personale per dubbi differenziata in privato |
+| `/riepilogo [anno]` | Riepilogo annuale personale (o aggregato nel gruppo) |
+| `/wa` / `/admin` *(solo admin in DM)* | Link monouso per pairing WhatsApp (zero QR nei log) o dashboard analytics anonima |
+
+---
+
+## Documentazione
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Architettura, flussi dati, modello di sicurezza (HMAC v2, isolamento multi-tenant, CSP) e circuit breaker LLM.
+- [docs/USER_GUIDE.md](docs/USER_GUIDE.md) — Guida completa in italiano per residenti e amministratori.
+- [docs/OPERATIONS_RUNBOOK.md](docs/OPERATIONS_RUNBOOK.md) — Runbook operativo: rotazione segreti, migrazione state OpenTofu remoto e rebuild/deploy del bridge Go su GCP/OCI.
+- [INFRA_AND_DEPLOY.md](INFRA_AND_DEPLOY.md) — Infrastruttura OpenTofu/Terraform Free Tier e pipeline CI/CD.
 
 ---
 
 ## Sviluppo e Test
 
 ```bash
-# Test & typecheck Cloudflare Worker
+# Test, typecheck & verifica migrazioni D1 locali (Cloudflare Worker)
 cd worker
 npm run typecheck
 npm test
+npx wrangler d1 migrations apply ecoturni-db --local
 
-# Test & build Go WhatsApp Bridge
+# Vet, race tests & build statico (Go WhatsApp Bridge)
 cd ../whatsapp-bridge
-go test -v ./...
-go build .
+go vet ./...
+go test -race -v ./...
+CGO_ENABLED=0 go build -o /tmp/ecoturni-bridge .
 ```
 
 ## Licenza

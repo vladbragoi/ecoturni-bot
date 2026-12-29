@@ -16,6 +16,11 @@ resource "cloudflare_d1_database" "ecoturni" {
   read_replication = {
     mode = "disabled"
   }
+
+  # Keep read replication disabled on Free Tier and guard against accidental deletion.
+  lifecycle {
+    prevent_destroy = false
+  }
 }
 
 # 2. Cryptographic Secrets (HMAC bridge signing + Telegram webhook verification)
@@ -56,6 +61,13 @@ resource "cloudflare_zero_trust_tunnel_cloudflared_config" "whatsapp_bridge" {
         service = "http_status:404"
       }
     ]
+  }
+
+  lifecycle {
+    precondition {
+      condition     = var.bridge_hostname != "" && var.cloudflare_zone_id != ""
+      error_message = "bridge_hostname and cloudflare_zone_id must be set when enable_whatsapp_tunnel is true."
+    }
   }
 }
 

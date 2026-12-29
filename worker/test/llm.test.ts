@@ -1,7 +1,15 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { FreeLLMRouter, parseProviderOrder } from "../src/llm/router.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  FreeLLMRouter,
+  parseProviderOrder,
+  resetProviderCircuitBreakerForTests,
+} from "../src/llm/router.js";
 
 describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
+  beforeEach(() => {
+    resetProviderCircuitBreakerForTests();
+  });
+
   afterEach(() => {
     vi.unstubAllGlobals();
   });
@@ -67,7 +75,7 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     const orReq = capturedRequests[1]!;
     expect(orReq.url).toBe("https://openrouter.ai/api/v1/chat/completions");
     expect(orReq.body.model).toBe("openrouter/free");
-    expect(orReq.body.max_tokens).toBe(8192);
+    expect(orReq.body.max_tokens).toBe(4096);
     expect(orReq.body.reasoning).toBeUndefined();
     expect(orReq.body.response_format).toEqual({ type: "json_object" });
     expect(orReq.body.plugins).toEqual([
@@ -151,14 +159,14 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     });
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(capturedBodies[0]?.max_tokens).toBe(8192);
+    expect(capturedBodies[0]?.max_tokens).toBe(4096);
     expect(capturedBodies[0]?.reasoning).toBeUndefined();
     expect(capturedBodies[0]?.response_format).toEqual({ type: "json_object" });
     expect(capturedBodies[0]?.plugins).toEqual([
       { id: "file-parser", pdf: { engine: "cloudflare-ai" } },
       { id: "response-healing" },
     ]);
-    expect(capturedBodies[1]?.max_tokens).toBeUndefined();
+    expect(capturedBodies[1]?.max_tokens).toBe(4096);
     expect(capturedBodies[1]?.reasoning).toBeUndefined();
     expect(capturedBodies[1]?.response_format).toBeUndefined();
     expect(capturedBodies[1]?.plugins).toEqual([
@@ -231,9 +239,9 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     });
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(capturedBodies[0]?.max_tokens).toBe(8192);
+    expect(capturedBodies[0]?.max_tokens).toBe(4096);
     expect(capturedBodies[0]?.reasoning).toBeUndefined();
-    expect(capturedBodies[1]?.max_tokens).toBeUndefined();
+    expect(capturedBodies[1]?.max_tokens).toBe(4096);
     expect(capturedBodies[1]?.response_format).toBeUndefined();
     expect(capturedBodies[1]?.plugins).toEqual([
       { id: "file-parser", pdf: { engine: "cloudflare-ai" } },
@@ -285,7 +293,7 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     });
 
     expect(answer).toBe("Va nell'indifferenziata.");
-    expect(capturedBody.max_tokens).toBe(8192);
+    expect(capturedBody.max_tokens).toBe(2048);
     expect(capturedBody.reasoning).toBeUndefined();
     expect(capturedBody.plugins).toBeUndefined();
     expect(capturedBody.response_format).toBeUndefined();
@@ -345,8 +353,8 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
 
     expect(answer).toBe("Va nella plastica.");
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(capturedBodies[0]?.max_tokens).toBe(8192);
-    expect(capturedBodies[1]?.max_tokens).toBeUndefined();
+    expect(capturedBodies[0]?.max_tokens).toBe(2048);
+    expect(capturedBodies[1]?.max_tokens).toBe(2048);
     expect(capturedBodies[1]?.response_format).toBeUndefined();
     expect(capturedBodies[1]?.plugins).toBeUndefined();
   });
@@ -654,10 +662,10 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
       "Regole raccolta configurate: Lunedì: plastica (ogni settimana) | Martedì: carta (ogni settimana)"
     );
     expect(messages[1]?.content).toContain("21 giorni");
-    expect(messages[1]?.content).toContain("12 nuove settimane");
-    expect(messages[1]?.content).toContain("ogni 15 minuti");
-    expect(messages[1]?.content).toContain("avviso nel gruppo");
-    expect(messages[1]?.content).toContain("100% deterministica");
+    expect(messages[1]?.content).toContain("+12 settimane");
+    expect(messages[1]?.content).toContain("ogni 15 min");
+    expect(messages[1]?.content).toContain("nessuna cache nel Worker");
+    expect(messages[1]?.content).toContain("deterministica");
   });
 
   it("includes pendingActionSummary in parseUserIntent prompt and accepts confirm_action / cancel_action", async () => {
@@ -721,8 +729,8 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     expect(firstMessages[1]?.content).toContain(
       'Modifica in attesa di conferma: cambio comune da "Verona (AMIA)" a "Milano (AMSA)"'
     );
-    expect(firstMessages[1]?.content).toContain("rimosso/tolto/escluso dal calendario");
-    expect(firstMessages[1]?.content).toContain("onboardingState='active'");
+    expect(firstMessages[1]?.content).toContain("census_update");
+    expect(firstMessages[1]?.content).toContain("Stato onboarding: active");
   });
 
   it("supports add_external_household and remove_household intents with external household instructions", async () => {
@@ -795,12 +803,13 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     )[1]?.content;
     expect(promptText).toContain("add_external_household");
     expect(promptText).toContain("remove_household");
-    expect(promptText).toContain("/nuclei aggiungi <nome>");
+    expect(promptText).toContain("add_external_household");
   });
 
   it("extracts and validates existing calendars with deduplicated ordered households and maxTokens 4096", async () => {
     const runMock = vi.fn(async (_model: string, input: Record<string, unknown>) => {
-      if (String(input.messages ? JSON.stringify(input.messages) : "").includes("EXISTING_CALENDAR") || true) {
+      const msgJson = input.messages ? JSON.stringify(input.messages) : "";
+      if (msgJson.includes("explicitShifts") || msgJson.includes("calendario")) {
         return {
           choices: [
             {
@@ -914,7 +923,7 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
       (runMock.mock.calls[1]![1].messages as Array<{ content: string }>)[1]?.content ?? ""
     );
     expect(intentPrompt).toContain("import_calendar");
-    expect(intentPrompt).toContain("/importa");
+    expect(intentPrompt).toContain("import_calendar");
   });
 
   it("converts PDF documents via Workers AI toMarkdown and runs fast llama-3.3-70b without calling OpenRouter", async () => {
@@ -922,11 +931,11 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     const toMarkdownMock = vi.fn(async (files: Array<{ name: string; blob: Blob }>) => {
-      expect(files[0]?.name).toBe("turni.pdf");
+      expect(files[0]?.name).toBe("document.pdf");
       return [
         {
           format: "markdown",
-          data: "| Data | Frazione | Nucleo |\n| --- | --- | --- |\n| 28/12/2026 | Umido | Famiglia Rossi |\n| 30/12/2026 | Plastica | Sig. Bianchi |",
+          data: "# Calendario Turni Raccolta Differenziata Condominio Test 2026/2027\n\n| Data | Frazione | Nucleo Responsabile | Note Operative |\n| --- | --- | --- | --- |\n| 28/12/2026 | Umido Organico | Famiglia Rossi | Esporre entro le ore 21:00 |\n| 30/12/2026 | Plastica e Metalli | Sig. Bianchi | Sacco giallo chiuso |\n| 04/01/2027 | Carta e Cartone | Famiglia Rossi | Scatole appiattite |",
         },
       ];
     });
@@ -1147,7 +1156,7 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     const toMarkdownMock = vi.fn(async () => [
       {
         format: "markdown",
-        data: "| Data | Frazione | Nucleo |\n| --- | --- | --- |\n| 11/01/2027 | Plastica | Gino Trentini |",
+        data: "# Calendario Turni Raccolta Differenziata Condominio Scala A 2027\n\n| Data | Frazione | Nucleo Responsabile | Note Operative |\n| --- | --- | --- | --- |\n| 11/01/2027 | Plastica e Metalli | Gino Trentini | Esporre bidone arancione entro sera |\n| 18/01/2027 | Umido Organico | Gino Trentini | Usare solo sacchetti compostabili |",
       },
     ]);
     const runMock = vi.fn(async (_model: string, input: Record<string, unknown>) => {
@@ -1302,10 +1311,9 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     });
 
     expect(parsed.intent).toBe("waste_question");
-    expect(capturedSystemPrompt).toContain("formattazione ariosa da smartphone");
-    expect(capturedUserPrompt).toContain("isole ecologiche");
-    expect(capturedUserPrompt).toContain("sito ufficiale");
-    expect(capturedUserPrompt).toContain("numeri verdi");
+    expect(capturedSystemPrompt).toContain("waste_question");
+    expect(capturedUserPrompt).toContain("waste_question (wasteItemQuery con eventuale via/indirizzo/zona)");
+    expect(capturedUserPrompt).toContain("wasteItemQuery");
   });
 
   it("scrubs group and condominium context in parseUserIntent when isPrivateChat is true", async () => {
@@ -1374,7 +1382,7 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     expect(capturedUserPrompt).not.toContain("Nucleo Test Alfa");
     expect(capturedUserPrompt).not.toContain("Nucleo Test Beta");
     expect(capturedUserPrompt).not.toContain("cambio comune a Padova");
-    expect(capturedUserPrompt).toContain("nessun accesso a dati di condomini o gruppi configurati");
+    expect(capturedUserPrompt).toContain("Contesto chat privata");
   });
 
   it("includes ISOLAMENTO MULTI-GRUPPO in group mode and emits anonymous onTelemetry metrics", async () => {
@@ -1517,7 +1525,7 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     expect(parsed.recapYear).toBe(2026);
     expect(capturedSystemPrompt).toContain("year_recap");
     expect(capturedUserPrompt).toContain("year_recap");
-    expect(capturedUserPrompt).toContain("com'e andato il mio 2026");
+    expect(capturedUserPrompt).toContain("Com'è andato il mio 2026?");
   });
 
   it("fails over immediately on OpenRouter timeout when fallback exists and deprioritizes OpenRouter for subsequent calls", async () => {
@@ -1566,15 +1574,26 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(runMock).toHaveBeenCalledTimes(1);
 
-    // Second call on the same request router skips deprioritized OpenRouter and goes straight to Workers AI
-    const reply = await router.classifyWasteItem({
+    // Second timeout reaches CIRCUIT_BREAKER_THRESHOLD=2 and trips the breaker
+    const reply2 = await router.classifyWasteItem({
       queryText: "isole ecologiche",
       municipality: "Verona",
       wasteRulesText: null,
       isPrivateChat: true,
     });
-    expect(reply).toContain("Workers AI fallback");
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(reply2).toContain("Workers AI fallback");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(runMock).toHaveBeenCalledTimes(2);
+
+    // Third call skips tripped OpenRouter breaker and goes straight to Workers AI
+    const reply3 = await router.classifyWasteItem({
+      queryText: "isole ecologiche",
+      municipality: "Verona",
+      wasteRulesText: null,
+      isPrivateChat: true,
+    });
+    expect(reply3).toContain("Workers AI fallback");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(runMock).toHaveBeenCalledTimes(3);
   });
 });

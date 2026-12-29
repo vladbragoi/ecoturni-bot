@@ -31,6 +31,21 @@ export interface AnalyticsEventInput {
   latencyMs?: number | null;
   errorCode?: string | null;
   metadata?: AnalyticsMetadata | null;
+  now?: Date;
+}
+
+function mapAnalyticsBinCategory(rawBin: string): string {
+  const norm = rawBin
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+  if (/carta|carton/.test(norm)) return "Carta";
+  if (/plastic|metall|lattin|allumini|multi/.test(norm)) return "Plastica/Metalli";
+  if (/umido|organic|cucin/.test(norm)) return "Umido";
+  if (/vetro/.test(norm)) return "Vetro";
+  if (/secco|indiff|resid/.test(norm)) return "Secco";
+  if (/verde|sfalc|potat|giardin/.test(norm)) return "Verde";
+  return "Altro";
 }
 
 export interface AnalyticsEventRow {
@@ -548,60 +563,72 @@ export class AnalyticsService {
         })
       );
 
-      await this.db
-        .prepare(
-          `INSERT INTO analytics_events (
-             id, event_type, channel, chat_scope, anon_user_id, anon_group_id,
-             action, status, llm_provider, llm_model, latency_ms, error_code, metadata_json
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .bind(
-          crypto.randomUUID(),
-          eventType,
-          channel,
-          chatScope,
-          anonUserId,
-          anonGroupId,
-          action,
-          status,
-          llmProvider,
-          llmModel,
-          latencyMs,
-          errorCode,
-          metadataJson
-        )
-        .run();
+      const nowDate = input.now ?? new Date();
+      const createdAtIso = nowDate.toISOString().replace("T", " ").slice(0, 19);
+      const yearMonth = createdAtIso.slice(0, 7);
 
-      // Permanent monthly rollup (never pruned)
-      await this.db
-        .prepare(
-          `INSERT INTO analytics_monthly_rollups (
-             year_month, event_type, action, channel, chat_scope, status,
-             anon_user_id, anon_group_id, event_count, latency_sum_ms, latency_count, updated_at
-           ) VALUES (
-             strftime('%Y-%m', 'now'), ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, datetime('now')
-           )
-           ON CONFLICT(year_month, event_type, action, channel, chat_scope, status, anon_user_id, anon_group_id)
-           DO UPDATE SET
-             event_count = event_count + 1,
-             latency_sum_ms = latency_sum_ms + excluded.latency_sum_ms,
-             latency_count = latency_count + excluded.latency_count,
-             updated_at = datetime('now')`
-        )
-        .bind(
-          eventType,
-          action ?? "",
-          channel,
-          chatScope,
-          status,
-          anonUserId ?? "",
-          anonGroupId ?? "",
-          latencyMs ?? 0,
-          latencyMs !== null ? 1 : 0
-        )
-        .run();
-    } catch {
-      // Never break user-facing bot flows on telemetry failures
+      await this.db.batch([
+        this.db
+          .prepare(
+            `INSERT INTO analytics_events (
+               id, created_at, event_type, channel, chat_scope, anon_user_id, anon_group_id,
+               action, status, llm_provider, llm_model, latency_ms, error_code, metadata_json
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            crypto.randomUUID(),
+            createdAtIso,
+            eventType,
+            channel,
+            chatScope,
+            anonUserId,
+            anonGroupId,
+            action,
+            status,
+            llmProvider,
+            llmModel,
+            latencyMs,
+            errorCode,
+            metadataJson
+          ),
+        // Permanent monthly rollup (never pruned)
+        this.db
+          .prepare(
+            `INSERT INTO analytics_monthly_rollups (
+               year_month, event_type, action, channel, chat_scope, status,
+               anon_user_id, anon_group_id, event_count, latency_sum_ms, latency_count, updated_at
+             ) VALUES (
+               ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?
+             )
+             ON CONFLICT(year_month, event_type, action, channel, chat_scope, status, anon_user_id, anon_group_id)
+             DO UPDATE SET
+               event_count = event_count + 1,
+               latency_sum_ms = latency_sum_ms + excluded.latency_sum_ms,
+               latency_count = latency_count + excluded.latency_count,
+               updated_at = excluded.updated_at`
+          )
+          .bind(
+            yearMonth,
+            eventType,
+            action ?? "",
+            channel,
+            chatScope,
+            status,
+            anonUserId ?? "",
+            anonGroupId ?? "",
+            latencyMs ?? 0,
+            latencyMs !== null ? 1 : 0,
+            createdAtIso
+          ),
+      ]);
+    } catch (err) {
+      // Never break user-facing bot flows on telemetry failures, but emit a safe diagnostic log
+      console.error(
+        JSON.stringify({
+          message: "analytics_record_failed",
+          error_code: sanitizeErrorCode(err),
+        })
+      );
     }
   }
 
@@ -615,7 +642,13 @@ export class AnalyticsService {
         .bind(modifier)
         .run();
       return Number(res.meta?.changes ?? 0);
-    } catch {
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          message: "analytics_prune_failed",
+          error_code: sanitizeErrorCode(err),
+        })
+      );
       return 0;
     }
   }
@@ -661,8 +694,13 @@ export class AnalyticsService {
           JSON.stringify(safeMetrics)
         )
         .run();
-    } catch {
-      // Never break user-facing recap flows on snapshot failures
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          message: "analytics_snapshot_failed",
+          error_code: sanitizeErrorCode(err),
+        })
+      );
     }
   }
 
@@ -740,7 +778,7 @@ export class AnalyticsService {
           `SELECT latency_ms
            FROM analytics_events
            WHERE ${whereSql} AND latency_ms IS NOT NULL
-           ORDER BY latency_ms ASC
+           ORDER BY created_at DESC
            LIMIT 2000`
         )
         .bind(...bindings)
@@ -951,7 +989,8 @@ export class AnalyticsService {
   /** Aggregated, zero-PII annual report combining permanent rollups, domain metrics, and versioned snapshots. */
   async getAnnualAnalytics(params: { year: number }): Promise<AnnualAnalyticsReport> {
     const year = clampYear(params.year);
-    const yearPrefix = `${year}-%`;
+    const ymStart = `${year}-01`;
+    const ymEnd = `${year}-12`;
     const yearStart = `${year}-01-01`;
     const yearEnd = `${year}-12-31`;
 
@@ -1002,9 +1041,9 @@ export class AnalyticsService {
              COALESCE(SUM(latency_sum_ms), 0) AS latency_sum_ms,
              COALESCE(SUM(latency_count), 0) AS latency_count
            FROM analytics_monthly_rollups
-           WHERE year_month LIKE ?`
+           WHERE year_month >= ? AND year_month <= ?`
         )
-        .bind(yearPrefix)
+        .bind(ymStart, ymEnd)
         .first<Record<string, unknown>>(),
 
       this.db
@@ -1016,11 +1055,11 @@ export class AnalyticsService {
              COUNT(DISTINCT NULLIF(anon_group_id, '')) AS unique_groups,
              COALESCE(SUM(CASE WHEN status IN ('error', 'timeout') THEN event_count ELSE 0 END), 0) AS error_count
            FROM analytics_monthly_rollups
-           WHERE year_month LIKE ?
+           WHERE year_month >= ? AND year_month <= ?
            GROUP BY year_month
            ORDER BY year_month ASC`
         )
-        .bind(yearPrefix)
+        .bind(ymStart, ymEnd)
         .all<Record<string, unknown>>(),
 
       this.db
@@ -1034,12 +1073,12 @@ export class AnalyticsService {
              COALESCE(SUM(latency_sum_ms), 0) AS latency_sum_ms,
              COALESCE(SUM(latency_count), 0) AS latency_count
            FROM analytics_monthly_rollups
-           WHERE year_month LIKE ?
+           WHERE year_month >= ? AND year_month <= ?
            GROUP BY event_type, COALESCE(NULLIF(action, ''), '(none)')
            ORDER BY cnt DESC
            LIMIT 50`
         )
-        .bind(yearPrefix)
+        .bind(ymStart, ymEnd)
         .all<Record<string, unknown>>(),
 
       this.db
@@ -1178,17 +1217,13 @@ export class AnalyticsService {
     for (const r of binsRes.results ?? []) {
       const rawBin = String(r.bin_name ?? "").trim();
       if (!rawBin) continue;
-      const key = rawBin
-        .normalize("NFD")
-        .replace(/[\u0300-\u036f]/g, "")
-        .toLowerCase();
-      const label = rawBin.charAt(0).toUpperCase() + rawBin.slice(1);
+      const label = mapAnalyticsBinCategory(rawBin);
       const cnt = Number(r.cnt ?? 0);
-      const existing = binCounts.get(key);
+      const existing = binCounts.get(label);
       if (existing) {
         existing.count += cnt;
       } else {
-        binCounts.set(key, { label, count: cnt });
+        binCounts.set(label, { label, count: cnt });
       }
     }
     const topBins = Array.from(binCounts.values())
@@ -1284,38 +1319,51 @@ export class AnalyticsService {
   }
 
   /** Exports the complete zero-PII annual analytics dataset (summary, rollups, snapshots). */
-  async exportAnnualDataset(params: { year: number }): Promise<AnnualExportDataset> {
+  async exportAnnualDataset(params: {
+    year: number;
+    dataset?: "all" | "summary" | "rollups" | "snapshots";
+  }): Promise<AnnualExportDataset> {
     const year = clampYear(params.year);
-    const yearPrefix = `${year}-%`;
+    const dataset = params.dataset ?? "all";
+    const ymStart = `${year}-01`;
+    const ymEnd = `${year}-12`;
+
+    const needSummary = dataset === "all" || dataset === "summary";
+    const needRollups = dataset === "all" || dataset === "rollups";
+    const needSnapshots = dataset === "all" || dataset === "snapshots";
 
     const [summary, rollupsRes, snapshotsRes] = await Promise.all([
-      this.getAnnualAnalytics({ year }),
-      this.db
-        .prepare(
-          `SELECT
-             year_month, event_type, action, channel, chat_scope, status,
-             anon_user_id, anon_group_id, event_count, latency_sum_ms, latency_count, updated_at
-           FROM analytics_monthly_rollups
-           WHERE year_month LIKE ?
-           ORDER BY year_month ASC, event_count DESC`
-        )
-        .bind(yearPrefix)
-        .all<Record<string, unknown>>(),
-      this.db
-        .prepare(
-          `SELECT recap_year, anon_user_id, channel, schema_version, delivery_status, metrics_json, computed_at
-           FROM analytics_annual_snapshots
-           WHERE recap_year = ?
-           ORDER BY computed_at DESC`
-        )
-        .bind(year)
-        .all<Record<string, unknown>>(),
+      needSummary ? this.getAnnualAnalytics({ year }) : Promise.resolve(null),
+      needRollups
+        ? this.db
+            .prepare(
+              `SELECT
+                 year_month, event_type, action, channel, chat_scope, status,
+                 anon_user_id, anon_group_id, event_count, latency_sum_ms, latency_count, updated_at
+               FROM analytics_monthly_rollups
+               WHERE year_month >= ? AND year_month <= ?
+               ORDER BY year_month ASC, event_count DESC`
+            )
+            .bind(ymStart, ymEnd)
+            .all<Record<string, unknown>>()
+        : Promise.resolve({ results: [] as Record<string, unknown>[] }),
+      needSnapshots
+        ? this.db
+            .prepare(
+              `SELECT recap_year, anon_user_id, channel, schema_version, delivery_status, metrics_json, computed_at
+               FROM analytics_annual_snapshots
+               WHERE recap_year = ?
+               ORDER BY computed_at DESC`
+            )
+            .bind(year)
+            .all<Record<string, unknown>>()
+        : Promise.resolve({ results: [] as Record<string, unknown>[] }),
     ]);
 
     return {
       year,
       generatedAtIso: new Date().toISOString(),
-      summary,
+      summary: summary as AnnualAnalyticsReport,
       rollups: (rollupsRes.results ?? []).map((r) => ({
         yearMonth: String(r.year_month),
         eventType: String(r.event_type),

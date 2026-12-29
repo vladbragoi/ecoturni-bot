@@ -195,7 +195,6 @@ def main() -> int:
     if not ads:
         print(f"::error::No availability domains returned for region {region}")
         return 1
-    ad_name = ads[0].name
 
     user_data_b64 = build_cloud_init(
         repo_url=repo_url,
@@ -209,103 +208,106 @@ def main() -> int:
         {"shape": "VM.Standard.E2.1.Micro"},
     ]
 
-    results_summary: list[str] = [f"### Tentativo Oracle Cloud Always Free (`{region}` / `{ad_name}`)"]
+    results_summary: list[str] = [f"### Tentativo Oracle Cloud Always Free (`{region}`, {len(ads)} AD)"]
 
-    for candidate in candidates:
-        shape = candidate["shape"]
-        images = compute.list_images(
-            compartment_id=compartment_ocid,
-            operating_system="Canonical Ubuntu",
-            operating_system_version="24.04",
-            shape=shape,
-            sort_by="TIMECREATED",
-            sort_order="DESC",
-            limit=1,
-        ).data
-        if not images:
-            msg = f"No Canonical Ubuntu 24.04 image found for shape {shape}"
-            print(f"::warning::{msg}")
-            results_summary.append(f"- `{shape}`: {msg}")
-            continue
-
-        shape_config = None
-        if shape == "VM.Standard.A1.Flex":
-            shape_config = oci.core.models.LaunchInstanceShapeConfigDetails(
-                ocpus=candidate["ocpus"],
-                memory_in_gbs=candidate["memory_in_gbs"],
-            )
-
-        launch_details = oci.core.models.LaunchInstanceDetails(
-            availability_domain=ad_name,
-            compartment_id=compartment_ocid,
-            display_name=instance_name,
-            shape=shape,
-            shape_config=shape_config,
-            source_details=oci.core.models.InstanceSourceViaImageDetails(
-                source_type="image",
-                image_id=images[0].id,
-                boot_volume_size_in_gbs=50,
-            ),
-            create_vnic_details=oci.core.models.CreateVnicDetails(
-                subnet_id=subnet_ocid,
-                assign_public_ip=True,
-                display_name=f"{instance_name}-vnic",
-            ),
-            metadata={
-                "ssh_authorized_keys": ssh_public_key,
-                "user_data": user_data_b64,
-            },
-            freeform_tags={
-                "app": "ecoturni-bot",
-                "managed_by": "github-actions",
-            },
-        )
-
-        try:
-            launched = compute.launch_instance(launch_details).data
-        except oci.exceptions.ServiceError as exc:
-            err_msg = str(exc.message or "")
-            if "out of host capacity" in err_msg.lower():
-                print(f"::notice::{shape} on {ad_name}: Out of host capacity")
-                results_summary.append(f"- `{shape}`: `Out of host capacity`")
+    for ad in ads:
+        ad_name = ad.name
+        for candidate in candidates:
+            shape = candidate["shape"]
+            images = compute.list_images(
+                compartment_id=compartment_ocid,
+                operating_system="Canonical Ubuntu",
+                operating_system_version="24.04",
+                shape=shape,
+                sort_by="TIMECREATED",
+                sort_order="DESC",
+                limit=1,
+            ).data
+            if not images:
+                msg = f"No Canonical Ubuntu 24.04 image found for shape {shape}"
+                print(f"::warning::{msg}")
+                results_summary.append(f"- `{ad_name}` / `{shape}`: {msg}")
                 continue
-            if exc.status == 429:
-                print(f"::warning::{shape} on {ad_name}: Rate limited (HTTP 429)")
-                results_summary.append(f"- `{shape}`: `HTTP 429 (rate limited)`")
-                append_summary(results_summary)
-                return 0
-            print(f"::error::{shape} launch failed: HTTP {exc.status} {exc.code} - {err_msg}")
-            results_summary.append(f"- `{shape}`: errore `HTTP {exc.status} {exc.code}`")
-            append_summary(results_summary)
-            return 1
 
-        # Wait up to 120s for RUNNING and read public IP
-        public_ip = None
-        for _ in range(24):
-            current = compute.get_instance(launched.id).data
-            if current.lifecycle_state == "RUNNING":
-                public_ip = get_instance_public_ip(compute, network, compartment_ocid, launched.id)
-                break
-            time.sleep(5)
+            shape_config = None
+            if shape == "VM.Standard.A1.Flex":
+                shape_config = oci.core.models.LaunchInstanceShapeConfigDetails(
+                    ocpus=candidate["ocpus"],
+                    memory_in_gbs=candidate["memory_in_gbs"],
+                )
 
-        lines = [
-            "### ✅ VM Oracle Cloud creata!",
-            f"- **Shape:** `{shape}`",
-            f"- **Region / AD:** `{region}` / `{ad_name}`",
-        ]
-        if public_ip:
-            dashed = public_ip.replace(".", "-")
-            bridge_url = f"https://wa-{dashed}.sslip.io"
-            lines.append(f"- **IP Pubblico:** `{public_ip}`")
-            lines.append(f"- **URL Caddy HTTPS (`WHATSAPP_BRIDGE_URL`):** `{bridge_url}`")
-            lines.append(
-                f"- **Prossimo passo:** imposta `WHATSAPP_BRIDGE_URL={bridge_url}` nei GitHub Secrets, "
-                "lancia `Deploy Cloudflare Worker` e scansiona il QR nei log di `ecoturni-whatsapp-bridge`."
+            launch_details = oci.core.models.LaunchInstanceDetails(
+                availability_domain=ad_name,
+                compartment_id=compartment_ocid,
+                display_name=instance_name,
+                shape=shape,
+                shape_config=shape_config,
+                source_details=oci.core.models.InstanceSourceViaImageDetails(
+                    source_type="image",
+                    image_id=images[0].id,
+                    boot_volume_size_in_gbs=50,
+                ),
+                create_vnic_details=oci.core.models.CreateVnicDetails(
+                    subnet_id=subnet_ocid,
+                    assign_public_ip=True,
+                    display_name=f"{instance_name}-vnic",
+                ),
+                metadata={
+                    "ssh_authorized_keys": ssh_public_key,
+                    "user_data": user_data_b64,
+                },
+                freeform_tags={
+                    "app": "ecoturni-bot",
+                    "managed_by": "github-actions",
+                },
             )
-        else:
-            lines.append("- **Nota:** VM avviata ma IP pubblico non ancora assegnato; controlla nella Console OCI.")
-        append_summary(lines)
-        return 0
+
+            try:
+                launched = compute.launch_instance(launch_details).data
+            except oci.exceptions.ServiceError as exc:
+                err_msg = str(exc.message or "")
+                if "out of host capacity" in err_msg.lower():
+                    print(f"::notice::{shape} on {ad_name}: Out of host capacity")
+                    results_summary.append(f"- `{ad_name}` / `{shape}`: `Out of host capacity`")
+                    continue
+                if exc.status == 429:
+                    print(f"::warning::{shape} on {ad_name}: Rate limited (HTTP 429)")
+                    results_summary.append(f"- `{ad_name}` / `{shape}`: `HTTP 429 (rate limited)`")
+                    append_summary(results_summary)
+                    return 0
+                print(f"::error::{shape} launch failed: HTTP {exc.status} {exc.code} - {err_msg}")
+                results_summary.append(f"- `{ad_name}` / `{shape}`: errore `HTTP {exc.status} {exc.code}`")
+                append_summary(results_summary)
+                return 1
+
+            # Wait up to 120s for RUNNING and read public IP
+            public_ip = None
+            for _ in range(24):
+                current = compute.get_instance(launched.id).data
+                if current.lifecycle_state == "RUNNING":
+                    public_ip = get_instance_public_ip(compute, network, compartment_ocid, launched.id)
+                    break
+                time.sleep(5)
+
+            lines = [
+                "### ✅ VM Oracle Cloud creata!",
+                f"- **Shape:** `{shape}`",
+                f"- **Region / AD:** `{region}` / `{ad_name}`",
+            ]
+            if public_ip:
+                dashed = public_ip.replace(".", "-")
+                bridge_url = f"https://wa-{dashed}.sslip.io"
+                lines.append(f"- **IP Pubblico:** `{public_ip}`")
+                lines.append(f"- **URL Caddy HTTPS (`WHATSAPP_BRIDGE_URL`):** `{bridge_url}`")
+                lines.append(
+                    f"- **Prossimo passo:** imposta `WHATSAPP_BRIDGE_URL={bridge_url}` nei GitHub Secrets, "
+                    "lancia `Deploy Cloudflare Worker`, poi invia `/wa` in chat privata Telegram al bot "
+                    "per aprire `/admin/whatsapp` ed effettuare il pairing (QR SVG o codice 8 cifre, zero log)."
+                )
+            else:
+                lines.append("- **Nota:** VM avviata ma IP pubblico non ancora assegnato; controlla nella Console OCI.")
+            append_summary(lines)
+            return 0
 
     results_summary.append("\nNessuna capacità Always Free disponibile al momento; il prossimo check girerà automaticamente.")
     append_summary(results_summary)

@@ -11,15 +11,7 @@ import type {
   AnalyticsMetadata,
   AnnualAnalyticsReport,
 } from "../services/analytics.js";
-
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
+import { escapeHtml } from "./html.js";
 
 function formatMs(value: number | null): string {
   if (value === null || !Number.isFinite(value)) return "—";

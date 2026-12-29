@@ -36,10 +36,11 @@ export class OnboardingService {
     now?: Date;
   }): Promise<string> {
     if (!this.llm.isConfigured) {
-      return "⚠️ Per estrarre automaticamente il calendario comunale da foto, PDF o testo libero serve configurare `GEMINI_API_KEY` (gratuita) o `OPENROUTER_API_KEY`.";
+      return "⚠️ Assistente AI temporaneamente non disponibile. Contatta l'amministratore del bot o riprova più tardi.";
     }
 
-    const currentYear = (params.now ?? new Date()).getUTCFullYear();
+    const now = params.now ?? new Date();
+    const currentYear = now.getUTCFullYear();
     const extracted = await this.llm.extractMunicipalSchedule({
       messageText: params.text,
       currentYear,
@@ -52,20 +53,51 @@ export class OnboardingService {
       pendingScheduleJson: JSON.stringify(extracted),
     });
 
-    return this.formatSchedulePreview(extracted, isReconfiguration);
+    return this.formatSchedulePreview(extracted, isReconfiguration, params.group.timezone, now);
   }
 
   formatSchedulePreview(
     schedule: ExtractedMunicipalSchedule,
-    isReconfiguration = false
+    isReconfiguration = false,
+    timezone = "Europe/Rome",
+    now: Date = new Date()
   ): string {
+    const { isoDate: todayIso } = getLocalDateTime(now, timezone);
+    const previewStart = getNextMonday(todayIso, true);
+    const dummyHouseholds = [
+      { id: "p", groupId: "p", label: "Preview", participates: true, rotationOrder: 0, notifyAllMembers: false },
+    ];
+    const sampleShifts = generateDeterministicShifts({
+      groupId: "p",
+      households: dummyHouseholds,
+      rules: schedule.rules.map((r, i) => ({
+        ...r,
+        id: String(i),
+        groupId: "p",
+        notes: r.notes ?? null,
+      })),
+      holidays: schedule.holidays.map((h, i) => ({
+        ...h,
+        id: String(i),
+        groupId: "p",
+        binName: h.binName ?? null,
+      })),
+      startMondayIso: previewStart,
+      weeksCount: 3,
+    });
+
     const ruleLines = [...schedule.rules]
       .sort((a, b) => a.weekday - b.weekday)
       .map((r) => {
         const day = ITALIAN_WEEKDAYS[r.weekday] ?? `Giorno ${r.weekday}`;
         const freq = FREQ_LABELS[r.frequency] ?? r.frequency;
+        const firstHit =
+          r.frequency !== "weekly"
+            ? sampleShifts.find((s) => s.binName === r.binName && s.status === "scheduled")
+            : undefined;
+        const firstDateHint = firstHit ? ` — es. dal ${formatItalianDate(firstHit.shiftDate)}` : "";
         const note = r.notes ? ` _(${r.notes})_` : "";
-        return `• *${day}*: ${r.binName} (${freq})${note}`;
+        return `• *${day}*: ${r.binName} (${freq}${firstDateHint})${note}`;
       });
 
     const holidayBlock =
@@ -91,7 +123,8 @@ export class OnboardingService {
       header +
       ruleLines.join("\n") +
       holidayBlock +
-      `\n\n✅ Rispondi *"confermo"* (o */confermo*) per applicare, oppure *"annulla"* (o */annulla*) per annullare.`
+      `\n\n_I nuovi turni partiranno da lunedì ${formatItalianDate(previewStart)}._\n` +
+      `✅ Rispondi *"confermo"* (o */confermo*) per applicare, oppure *"annulla"* (o */annulla*) per annullare.`
     );
   }
 
@@ -116,9 +149,21 @@ export class OnboardingService {
       );
     }
 
-    const extracted = MunicipalScheduleSchema.parse(
-      JSON.parse(params.group.pendingScheduleJson)
-    );
+    let extracted: ExtractedMunicipalSchedule;
+    try {
+      extracted = MunicipalScheduleSchema.parse(
+        JSON.parse(params.group.pendingScheduleJson)
+      );
+    } catch {
+      await this.repo.updateGroupOnboarding(params.group.id, {
+        pendingScheduleJson: null,
+        onboardingState:
+          params.group.onboardingState === "awaiting_schedule_confirm"
+            ? "awaiting_schedule"
+            : params.group.onboardingState,
+      });
+      return "⚠️ Il calendario in attesa risultava corrotto o scaduto ed è stato rimosso. Invia di nuovo foto/PDF o giorni e bidoni!";
+    }
 
     await this.repo.replaceMunicipalSchedule(
       params.group.id,
@@ -164,17 +209,6 @@ export class OnboardingService {
       pendingScheduleJson: null,
       wasteRulesText: nextWasteRules,
     });
-    if (
-      nextMunicipality &&
-      !isGenericMunicipality(nextMunicipality) &&
-      nextWasteRules
-    ) {
-      await this.repo.upsertMunicipalRegulation({
-        municipalityName: nextMunicipality,
-        wasteRulesText: nextWasteRules,
-        wasteRulesSummary: null,
-      });
-    }
 
     const { webUrl, icsUrl } = await buildSignedCalendarUrls({
       baseUrl: params.publicBaseUrl,
@@ -185,7 +219,7 @@ export class OnboardingService {
 
     return (
       `🎉 *Calendario Attivato per ${params.group.name}!*\n\n` +
-      `🏛️ Comune: *${extracted.municipality}*\n` +
+      `🏛️ Comune: *${nextMunicipality ?? extracted.municipality}*\n` +
       `🏠 Nuclei in rotazione: *${households.length}* (${households.map((h) => h.label).join(", ")})\n` +
       `📅 Turni generati: *${shifts.length}* a partire dal *${formatItalianDate(startMondayIso)}*\n\n` +
       `🌐 *Calendario Web / Stampa PDF:* ${webUrl}\n` +

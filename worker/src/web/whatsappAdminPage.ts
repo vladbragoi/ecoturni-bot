@@ -8,14 +8,33 @@
  */
 
 import type { BridgePairingSnapshot } from "../adapters/bridge.js";
+import { escapeHtml } from "./html.js";
 
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+function svgToDataUri(svg: string): string {
+  const bytes = new TextEncoder().encode(svg.trim());
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]!);
+  }
+  return `data:image/svg+xml;base64,${btoa(binary)}`;
+}
+
+function formatExpiryItalian(iso?: string): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  try {
+    return new Intl.DateTimeFormat("it-IT", {
+      timeZone: "Europe/Rome",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      day: "2-digit",
+      month: "2-digit",
+    }).format(new Date(ms));
+  } catch {
+    return iso;
+  }
 }
 
 export function isSafeInlineQrSvg(svg?: string): boolean {
@@ -23,8 +42,9 @@ export function isSafeInlineQrSvg(svg?: string): boolean {
   const trimmed = svg.trim();
   if (!trimmed.startsWith("<svg ") || !trimmed.endsWith("</svg>")) return false;
   if (trimmed.length > 150_000) return false;
-  if (/<\s*(script|foreignObject|iframe|object|embed|image|style)/i.test(trimmed)) return false;
-  if (/\b(href|xlink:href)\s*=/i.test(trimmed)) return false;
+  if (trimmed.indexOf("</svg>") !== trimmed.length - 6) return false;
+  if (/<\s*(script|foreignObject|iframe|object|embed|image|style|animate|set|use|meta|form|a\b)/i.test(trimmed)) return false;
+  if (/\b(href|xlink:href|style)\s*=/i.test(trimmed)) return false;
   if (/\bon[a-z]+\s*=/i.test(trimmed)) return false;
   return true;
 }
@@ -226,13 +246,13 @@ export function renderWhatsappAdminPageHtml(params: {
          <li>Vai su <strong>Dispositivi collegati → Collega un dispositivo</strong>.</li>
          <li>Tocca <strong>Collega con il numero di telefono invece</strong> e inserisci il codice sopra.</li>
        </ol>
-       ${snap.pairCodeExpiresAt ? `<p class="meta">Scadenza stimata UTC: <code>${escapeHtml(snap.pairCodeExpiresAt)}</code></p>` : ""}`
+       ${snap.pairCodeExpiresAt ? `<p class="meta">Scadenza stimata (ora italiana): <code>${escapeHtml(formatExpiryItalian(snap.pairCodeExpiresAt))}</code></p>` : ""}`
     : "";
 
   const safeQrHtml = isSafeInlineQrSvg(snap?.qrSvg)
-    ? `<div class="qr-frame">${snap!.qrSvg}</div>
+    ? `<div class="qr-frame"><img src="${svgToDataUri(snap!.qrSvg!)}" alt="WhatsApp QR Code" style="width:100%;height:auto;display:block;" /></div>
        <p class="meta" style="text-align:center;">Scansiona da <strong>WhatsApp → Dispositivi collegati</strong>. Se scade, rigenera il QR.</p>
-       ${snap?.qrExpiresAt ? `<p class="meta" style="text-align:center;">Scadenza stimata UTC: <code>${escapeHtml(snap.qrExpiresAt)}</code></p>` : ""}`
+       ${snap?.qrExpiresAt ? `<p class="meta" style="text-align:center;">Scadenza stimata (ora italiana): <code>${escapeHtml(formatExpiryItalian(snap.qrExpiresAt))}</code></p>` : ""}`
     : "";
 
   const feedbackHtml = [
@@ -287,9 +307,13 @@ export function renderWhatsappAdminPageHtml(params: {
         ? `<section class="card" style="margin-top:1rem;">
             <h2>Gestione sessione attiva</h2>
             <p class="meta">Il bot è già collegato a WhatsApp. Se desideri sostituire il numero, scollega prima la sessione corrente.</p>
-            <form method="post" action="/admin/whatsapp/logout" style="margin-top:0.75rem;">
-              <button type="submit" class="pill danger">Scollega numero WhatsApp</button>
-            </form>
+            <details style="margin-top:0.75rem;">
+              <summary class="pill danger" style="display:inline-flex;cursor:pointer;">Scollega numero WhatsApp</summary>
+              <p class="meta" style="margin:0.65rem 0;">⚠️ Confermi di voler scollegare il numero WhatsApp di produzione? I gruppi smetteranno di ricevere risposte finché non effettui un nuovo abbinamento.</p>
+              <form method="post" action="/admin/whatsapp/logout">
+                <button type="submit" class="pill danger">Conferma scollegamento</button>
+              </form>
+            </details>
           </section>`
         : `<div class="grid">
             <section class="card">

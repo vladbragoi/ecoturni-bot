@@ -64,22 +64,10 @@ export function splitTelegramMessage(text: string, maxLen = 3900): string[] {
   return chunks;
 }
 
+import { normalizeChatMarkdown } from "../web/html.js";
+
 export function normalizeTelegramMarkdown(text: string): string {
-  return text
-    .split(/\r?\n/)
-    .map((line) => {
-      const heading = line.match(/^\s*#{1,6}\s+(.+?)\s*$/);
-      if (heading) {
-        const cleanTitle = heading[1]!.replace(/^\*+|\*+$/g, "").trim();
-        return `*${cleanTitle}*`;
-      }
-      return line.replace(/^([ \t]*)[*-][ \t]+/, "$1• ");
-    })
-    .join("\n")
-    .replace(/\*\*([^*\n]+)\*\*/g, "*$1*")
-    .replace(/__([^_\n]+)__/g, "_$1_")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  return normalizeChatMarkdown(text);
 }
 
 export function escapeTelegramMarkdownTokens(text: string): string {
@@ -99,14 +87,26 @@ export class TelegramAdapter implements ChannelAdapter {
     payload: Record<string, unknown>
   ): Promise<Record<string, unknown> | null> {
     if (!this.botToken) return null;
-    const resp = await fetch(
-      `https://api.telegram.org/bot${this.botToken}/${method}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      }
-    );
+    let resp: Response;
+    try {
+      resp = await fetch(
+        `https://api.telegram.org/bot${this.botToken}/${method}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(10_000),
+        }
+      );
+    } catch {
+      console.error(
+        JSON.stringify({
+          message: "telegram_api_network_error",
+          method,
+        })
+      );
+      return null;
+    }
     if (!resp.ok) {
       const err = await resp.text();
       console.error(
@@ -222,9 +222,13 @@ export class TelegramAdapter implements ChannelAdapter {
     const result = info.result as Record<string, unknown>;
     const filePath = typeof result.file_path === "string" ? result.file_path : "";
     const fileSize = result.file_size;
-    if (!filePath) {
+    if (
+      !filePath ||
+      filePath.includes("..") ||
+      !/^[a-zA-Z0-9._/-]+$/.test(filePath)
+    ) {
       console.error(
-        JSON.stringify({ message: "telegram_getfile_missing_path", fileId: ref.fileId })
+        JSON.stringify({ message: "telegram_getfile_invalid_path", fileId: ref.fileId })
       );
       return undefined;
     }
@@ -239,9 +243,21 @@ export class TelegramAdapter implements ChannelAdapter {
       return undefined;
     }
 
-    const resp = await fetch(
-      `https://api.telegram.org/file/bot${this.botToken}/${filePath}`
-    );
+    let resp: Response;
+    try {
+      resp = await fetch(
+        `https://api.telegram.org/file/bot${this.botToken}/${filePath}`,
+        { signal: AbortSignal.timeout(15_000) }
+      );
+    } catch {
+      console.error(
+        JSON.stringify({
+          message: "telegram_file_download_network_error",
+          fileId: ref.fileId,
+        })
+      );
+      return undefined;
+    }
     if (!resp.ok) {
       console.error(
         JSON.stringify({
@@ -274,7 +290,7 @@ export class TelegramAdapter implements ChannelAdapter {
   }
 }
 
-interface TelegramUpdate {
+export interface TelegramUpdate {
   update_id: number;
   message?: {
     message_id: number;
@@ -425,9 +441,12 @@ export function parseTelegramUpdate(
     };
   }
 
-  const mentionTag = botUsername ? `@${botUsername.toLowerCase()}` : null;
+  const escapedBotName = botUsername
+    ? botUsername.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    : null;
   const isMentioningBot = Boolean(
-    mentionTag && text.toLowerCase().includes(mentionTag)
+    escapedBotName &&
+      new RegExp(`(?:^|\\s|\\/[a-zA-Z0-9_]+)@${escapedBotName}(?=\\b|$)`, "i").test(text)
   );
   const isReplyToBot = Boolean(msg.reply_to_message?.from?.is_bot);
   const rawReplyText = (

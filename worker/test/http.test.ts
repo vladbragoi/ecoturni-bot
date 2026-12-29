@@ -1,8 +1,5 @@
-import { DatabaseSync } from "node:sqlite";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { describe, expect, it } from "vitest";
-import { signHmacSha256 } from "../src/adapters/crypto.js";
+import { describe, expect, it, vi } from "vitest";
+import { deriveDomainSecret, signHmacSha256 } from "../src/adapters/crypto.js";
 import {
   escapeTelegramMarkdownTokens,
   extractTelegramMediaRef,
@@ -15,62 +12,15 @@ import type { CondoGroup, Household, ShiftWithHousehold } from "../src/types/dom
 import { CondoRepository } from "../src/db/repository.js";
 import { AnalyticsService } from "../src/services/analytics.js";
 import { buildSignedCalendarUrls } from "../src/web/calendarAuth.js";
-import { renderCalendarHtml } from "../src/web/calendarPage.js";
-import { vi } from "vitest";
+import {
+  CALENDAR_PRINT_SCRIPT,
+  CALENDAR_PRINT_SCRIPT_CSP_HASH,
+  renderCalendarHtml,
+} from "../src/web/calendarPage.js";
+import { createTestD1 } from "./helpers/d1.js";
 
 function createTestEnv(): { env: Env; waitPromises: Promise<unknown>[] } {
-  const sqlite = new DatabaseSync(":memory:");
-  sqlite.exec(
-    readFileSync(resolve(process.cwd(), "migrations/0001_initial.sql"), "utf-8")
-  );
-  sqlite.exec(
-    readFileSync(resolve(process.cwd(), "migrations/0004_analytics_events.sql"), "utf-8")
-  );
-  sqlite.exec(
-    readFileSync(resolve(process.cwd(), "migrations/0005_year_end_recaps.sql"), "utf-8")
-  );
-  sqlite.exec(
-    readFileSync(resolve(process.cwd(), "migrations/0006_analytics_extensible.sql"), "utf-8")
-  );
-  sqlite.exec(
-    readFileSync(resolve(process.cwd(), "migrations/0007_admin_magic_links.sql"), "utf-8")
-  );
-  sqlite.exec(
-    readFileSync(resolve(process.cwd(), "migrations/0008_user_dm_preferences.sql"), "utf-8")
-  );
-  sqlite.exec(
-    readFileSync(resolve(process.cwd(), "migrations/0009_municipal_regulations.sql"), "utf-8")
-  );
-  sqlite.exec(
-    readFileSync(resolve(process.cwd(), "migrations/0010_municipal_street_schedules.sql"), "utf-8")
-  );
-
-  const makeStmt = (sql: string, bound: unknown[] = []): D1PreparedStatement =>
-    ({
-      bind(...values: unknown[]) {
-        return makeStmt(sql, values);
-      },
-      async first() {
-        return sqlite.prepare(sql).get(...(bound as never[])) ?? null;
-      },
-      async all() {
-        return {
-          results: sqlite.prepare(sql).all(...(bound as never[])),
-          success: true,
-          meta: { changes: 0 },
-        };
-      },
-      async run() {
-        const info = sqlite.prepare(sql).run(...(bound as never[]));
-        return { success: true, meta: { changes: Number(info.changes) }, results: [] };
-      },
-    }) as unknown as D1PreparedStatement;
-
-  const db = {
-    prepare: (sql: string) => makeStmt(sql),
-    batch: async (stmts: D1PreparedStatement[]) =>
-      Promise.all(stmts.map((s) => s.run())),
-  } as unknown as D1Database;
+  const { db } = createTestD1();
 
   const env = {
     DB: db,
@@ -188,16 +138,30 @@ describe("Cloudflare Worker HTTP Routes", () => {
     expect(res.status).toBe(401);
   });
 
-  it("returns 503 on POST /admin/telegram/sync-webhook when Telegram secrets are missing", async () => {
+  it("requires auth on POST /admin/telegram/sync-webhook (401) and returns 503 when authenticated with missing Telegram secrets", async () => {
     const { env, waitPromises } = createTestEnv();
-    const res = await worker.fetch(
+    const unauthRes = await worker.fetch(
       new Request("https://ecoturni.example.com/admin/telegram/sync-webhook", {
         method: "POST",
       }),
       env,
       makeCtx(waitPromises)
     );
-    expect(res.status).toBe(503);
+    expect(unauthRes.status).toBe(401);
+
+    const authedEnv = {
+      ...(env as unknown as Record<string, unknown>),
+      ANALYTICS_DASHBOARD_TOKEN: "sync-admin-token",
+    } as unknown as Env;
+    const missingSecretsRes = await worker.fetch(
+      new Request("https://ecoturni.example.com/admin/telegram/sync-webhook", {
+        method: "POST",
+        headers: { Authorization: "Bearer sync-admin-token" },
+      }),
+      authedEnv,
+      makeCtx(waitPromises)
+    );
+    expect(missingSecretsRes.status).toBe(503);
   });
 
   it("parses Telegram my_chat_member join transitions into group_joined events", () => {
@@ -606,7 +570,11 @@ describe("Public Web Calendar Rendering", () => {
     expect(html).toContain("Plastica");
     expect(html).toContain("Nuclei in rotazione (2)");
     expect(html).not.toContain(">Escluso<");
-    expect(html).not.toContain("<script>");
+    const scripts = html.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi) ?? [];
+    expect(scripts).toHaveLength(1);
+    expect(scripts[0]).toBe(`<script>${CALENDAR_PRINT_SCRIPT}</script>`);
+    expect(CALENDAR_PRINT_SCRIPT_CSP_HASH).toMatch(/^'sha256-[A-Za-z0-9+/=]+'$/);
+    expect(html).not.toContain('onclick="window.print()"');
   });
 
   it("parses structured waste rules into non-exclusive details accordions without headings in summary", () => {
@@ -672,7 +640,9 @@ describe("Public Web Calendar Rendering", () => {
     expect(fallbackHtml).toContain("&lt;script&gt;bad()&lt;/script&gt;");
     expect(fallbackHtml).toContain("&lt;img src=x&gt;");
     expect(fallbackHtml).toContain("&lt;svg/onload=alert(1)&gt;");
-    expect(fallbackHtml).not.toContain("<script>");
+    const fallbackScripts = fallbackHtml.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi) ?? [];
+    expect(fallbackScripts).toHaveLength(1);
+    expect(fallbackScripts[0]).toBe(`<script>${CALENDAR_PRINT_SCRIPT}</script>`);
     expect(fallbackHtml).not.toContain("<img src=x>");
   });
 });
@@ -696,7 +666,7 @@ describe("Signed Group-Only Calendar Access & Privacy Headers", () => {
       reminderTime: "09:00",
     });
 
-    const signingSecret = "test-hmac-secret"; // BRIDGE_SHARED_SECRET fallback in createTestEnv
+    const signingSecret = await deriveDomainSecret("test-hmac-secret", "calendar-signing"); // domain-separated fallback in createTestEnv
 
     // Unsigned HTML -> 403 + strict privacy headers
     const unsignedWeb = await worker.fetch(
@@ -808,24 +778,18 @@ describe("Separate Anonymous Analytics Dashboard & API", () => {
     );
     expect(wrongApiAuth.status).toBe(401);
 
-    // 302 redirect from ?token= stripping token from URL and setting HttpOnly SameSite=Strict cookie
-    const queryRedirect = await worker.fetch(
+    // Query-string ?token= is strictly rejected (prevents URL/Referer/log leakage)
+    const queryRejected = await worker.fetch(
       new Request("https://ecoturni.example.com/admin/analytics?token=super-secret-analytics-token&hours=24"),
       authedEnv,
       makeCtx(waitPromises)
     );
-    expect(queryRedirect.status).toBe(302);
-    expect(queryRedirect.headers.get("Location")).toBe("/admin/analytics?hours=24");
-    const setCookie = queryRedirect.headers.get("Set-Cookie") ?? "";
-    expect(setCookie).toContain("ecoturni_analytics_token=");
-    expect(setCookie).toContain("HttpOnly");
-    expect(setCookie).toContain("SameSite=Strict");
+    expect(queryRejected.status).toBe(401);
 
-    // 200 HTML using cookie
-    const cookieHeader = setCookie.split(";")[0]!;
+    // 200 HTML using X-Analytics-Token header
     const dashRes = await worker.fetch(
       new Request("https://ecoturni.example.com/admin/analytics?hours=24", {
-        headers: { Cookie: cookieHeader },
+        headers: { "X-Analytics-Token": "super-secret-analytics-token" },
       }),
       authedEnv,
       makeCtx(waitPromises)
@@ -1022,7 +986,10 @@ describe("Separate Anonymous Analytics Dashboard & API", () => {
     expect(annualJson.domainMetrics.completedShifts).toBe(2);
     expect(annualJson.domainMetrics.completionRatePct).toBe(67);
     expect(annualJson.domainMetrics.swapsAccepted).toBe(1);
-    expect(annualJson.domainMetrics.topBins[0]).toEqual({ binName: "Plastica", count: 2 });
+    expect(annualJson.domainMetrics.topBins[0]).toEqual({
+      binName: "Plastica/Metalli",
+      count: 2,
+    });
     expect(annualJson.recapDelivery.sent).toBe(1);
     expect(annualJson.recapDelivery.snapshotsCount).toBe(1);
     expect(annualJson.recapDelivery.schemaVersions).toEqual([2]);
@@ -1521,8 +1488,11 @@ describe("Passwordless Admin Magic Link Auth (Telegram & WhatsApp)", () => {
       expect(pageRes.status).toBe(200);
       expect(pageRes.headers.get("Cache-Control")).toContain("no-store");
       expect(pageRes.headers.get("Content-Security-Policy")).toContain("default-src 'none'");
+      expect(pageRes.headers.get("Content-Security-Policy")).toContain("img-src data:");
+      expect(pageRes.headers.get("Content-Security-Policy")).not.toContain("script-src");
       const pageHtml = await pageRes.text();
-      expect(pageHtml).toContain("<svg ");
+      expect(pageHtml).toContain('src="data:image/svg+xml;base64,');
+      expect(pageHtml).not.toContain("<svg ");
       expect(pageHtml).not.toContain("<script");
       expect(bridgeCalls.at(-1)?.sig).toMatch(/^sha256=[0-9a-f]{64}$/);
 

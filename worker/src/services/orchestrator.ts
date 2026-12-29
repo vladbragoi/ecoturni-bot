@@ -36,7 +36,26 @@ import type {
   PendingAction,
   Shift,
 } from "../types/domain.js";
-import { validateExistingCalendar } from "../types/validators.js";
+import {
+  DM_CONDO_SHIFT_BLOCK_RE,
+  DM_GREETING_ONLY_RE,
+  DM_GROUP_QUERY_RE,
+  DM_PUBLIC_COLLECTION_RE,
+  FALLBACK_CANCEL_RE,
+  FALLBACK_CONFIRM_RE,
+  IMPORT_CALENDAR_RE,
+  MULTI_MUNICIPALITY_DM_REG_REPLY,
+  PRIVATE_CHAT_GROUP_INFO_BLOCKED_REPLY,
+  REGULATION_KEYWORD_RE,
+  UNMENTIONED_CONFIRM_CANCEL_RE,
+  WASTE_QUESTION_RE,
+} from "./intentPatterns.js";
+import {
+  describePendingAction,
+  isAuthorizedToResolvePendingAction,
+  isPendingActionExpired,
+  parsePendingAction,
+} from "./pendingActions.js";
 import { CensusService } from "./census.js";
 import { OnboardingService } from "./onboarding.js";
 import { SwapService, formatInGroupMention } from "./swaps.js";
@@ -65,38 +84,6 @@ export interface OrchestratorConfig {
   yearEndRecapsPerTick?: number;
 }
 
-const WASTE_QUESTION_RE =
-  /\b(dove\s+(si\s+|posso\s+|lo\s+|la\s+|li\s+|le\s+)?(butt|gett|mett)|dove\s+va\b|che\s+bidone|quale\s+bidone|come\s+(si\s+)?(smalt|differenzi)|cos['’]?è\b)/i;
-const REGULATION_KEYWORD_RE =
-  /\b(regolamento|dizionario|guida\s+(alla\s+)?differenziata|dove\s+lo\s+butto|regole\s+(di\s+)?conferimento)\b/i;
-const IMPORT_CALENDAR_RE =
-  /\b(importa|copia\s+(uguale|esatt\w*|quest\w*)?|turnazione\s+attuale|calendario\s+(esistente|condominiale|turni))\b/i;
-
-const UNMENTIONED_CONFIRM_CANCEL_RE =
-  /^(confermo|si confermo|sì confermo|ok confermo|procedi|annulla|no annulla|annullo)$/i;
-const FALLBACK_CONFIRM_RE =
-  /^(confermo|si|sì|si confermo|sì confermo|ok confermo|procedi)$/i;
-const FALLBACK_CANCEL_RE =
-  /^(annulla|no|no annulla|annullo|lascia stare)$/i;
-
-const PRIVATE_CHAT_GROUP_INFO_BLOCKED_REPLY =
-  `🔒 *Informazioni condominiali non disponibili in chat privata*\n\n` +
-  `Per motivi di privacy, in chat diretta non fornisco né modifico informazioni sui condomini, sui gruppi configurati, sui nuclei o sui turni.\n\n` +
-  `• Per turni, calendario, scambi o configurazioni, scrivimi direttamente nel *gruppo del tuo condominio* citandomi.\n` +
-  `• Qui in privato posso comunque aiutarti con dubbi sulla raccolta differenziata (es. _dove buttare un rifiuto_, foto dell'oggetto o */regolamento*).`;
-
-const DM_GROUP_QUERY_RE =
-  /\b(?:quanti|quali|elenco|lista|nomi|info|informazioni|dettagli|stato|configuraz\w*|membri|partecipanti)\b[\s\S]{0,40}\b(?:condomin\w*|grupp\w*|nucle[oi]|turn[oi]|calendari\w*|comun[ei])\b|\b(?:condomin\w*|grupp\w*)\b[\s\S]{0,25}\b(?:configurat\w*|attivi|gestit\w*|registrat\w*|salvat\w*|presenti|esistenti)\b|\b(?:a\s+chi\s+tocca|chi\s+(?:è|e)\s+di\s+turno|prossim[oi]\s+turn[oi]|mio\s+turno|che\s+comune\s+(?:è|e)\s+(?:impostato|configurato))\b/i;
-
-const DM_CONDO_SHIFT_BLOCK_RE =
-  /\b(?:turn[oi]|condomin\w*|grupp\w*|nucle[oi]|tocca\s+a|chi\s+(?:è|e)\s+di\s+turno|scambi\w*|calendario\s+condominiale|link\s+calendario|\.ics\b|ics\b)\b/i;
-
-const DM_PUBLIC_COLLECTION_RE =
-  /\b(?:porta\s+a\s+porta|ritiro|raccolta|passan?o|circoscrizion\w*|quartier\w*|zona|stradari\w*|cassonett\w*|amia|isola\s+ecologica|ecocentro|ecosportello|ecomobile|ingombrant\w*|sfalci)\b/i;
-
-const DM_GREETING_ONLY_RE =
-  /^(?:\/(?:start|inizia)(?:@\w+)?|ciao|salve|buongiorno|buonasera|buonanotte|hey|ehi|hello|hi|eccomi)[!.,?\s]*$/i;
-
 function truncatePreview(text: string, maxLen = 220): string {
   const compact = text.replace(/\s+/g, " ").trim();
   if (compact.length <= maxLen) return compact;
@@ -119,202 +106,6 @@ function formatCollectionRuleCompact(rule: {
   return `${day}: ${rule.binName} (${freq})`;
 }
 
-function parsePendingAction(raw: string | null): PendingAction | null {
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== "object") return null;
-    if (
-      parsed.type === "update_regulation" &&
-      typeof parsed.wasteRulesText === "string" &&
-      typeof parsed.requestedBy === "string" &&
-      typeof parsed.createdAtIso === "string"
-    ) {
-      return {
-        type: "update_regulation",
-        municipality: typeof parsed.municipality === "string" ? parsed.municipality : null,
-        wasteRulesText: parsed.wasteRulesText,
-        requestedBy: parsed.requestedBy,
-        requestedByUserId:
-          typeof parsed.requestedByUserId === "string"
-            ? parsed.requestedByUserId
-            : undefined,
-        createdAtIso: parsed.createdAtIso,
-      };
-    }
-    if (
-      parsed.type === "update_municipality" &&
-      typeof parsed.municipality === "string" &&
-      typeof parsed.requestedBy === "string" &&
-      typeof parsed.createdAtIso === "string"
-    ) {
-      return {
-        type: "update_municipality",
-        municipality: parsed.municipality,
-        previousMunicipality:
-          typeof parsed.previousMunicipality === "string"
-            ? parsed.previousMunicipality
-            : null,
-        requestedBy: parsed.requestedBy,
-        requestedByUserId:
-          typeof parsed.requestedByUserId === "string"
-            ? parsed.requestedByUserId
-            : undefined,
-        createdAtIso: parsed.createdAtIso,
-      };
-    }
-    if (
-      parsed.type === "restart_census" &&
-      typeof parsed.previousState === "string" &&
-      typeof parsed.requestedBy === "string" &&
-      typeof parsed.createdAtIso === "string"
-    ) {
-      return {
-        type: "restart_census",
-        previousState: parsed.previousState as CondoGroup["onboardingState"],
-        requestedBy: parsed.requestedBy,
-        requestedByUserId:
-          typeof parsed.requestedByUserId === "string"
-            ? parsed.requestedByUserId
-            : undefined,
-        createdAtIso: parsed.createdAtIso,
-      };
-    }
-    if (
-      parsed.type === "census_update" &&
-      typeof parsed.memberId === "string" &&
-      typeof parsed.externalUserId === "string" &&
-      typeof parsed.displayName === "string" &&
-      typeof parsed.requestedBy === "string" &&
-      typeof parsed.createdAtIso === "string" &&
-      parsed.parsed &&
-      typeof parsed.parsed === "object"
-    ) {
-      const p = parsed.parsed as Record<string, unknown>;
-      if (typeof p.participates === "boolean") {
-        return {
-          type: "census_update",
-          memberId: parsed.memberId,
-          externalUserId: parsed.externalUserId,
-          displayName: parsed.displayName,
-          parsed: {
-            participates: p.participates,
-            householdLabel:
-              typeof p.householdLabel === "string" ? p.householdLabel : null,
-            sharedWithNames: Array.isArray(p.sharedWithNames)
-              ? p.sharedWithNames.filter((x): x is string => typeof x === "string")
-              : [],
-            isPrimaryContact:
-              typeof p.isPrimaryContact === "boolean" ? p.isPrimaryContact : true,
-            notifyAllMembers:
-              typeof p.notifyAllMembers === "boolean" ? p.notifyAllMembers : false,
-          },
-          mentionedUserIds: Array.isArray(parsed.mentionedUserIds)
-            ? parsed.mentionedUserIds.filter((x): x is string => typeof x === "string")
-            : [],
-          requestedBy: parsed.requestedBy,
-          requestedByUserId:
-            typeof parsed.requestedByUserId === "string"
-              ? parsed.requestedByUserId
-              : undefined,
-          createdAtIso: parsed.createdAtIso,
-        };
-      }
-    }
-    if (
-      parsed.type === "manage_household" &&
-      (parsed.action === "add" || parsed.action === "remove") &&
-      typeof parsed.label === "string" &&
-      parsed.label.trim() &&
-      typeof parsed.requestedBy === "string" &&
-      typeof parsed.createdAtIso === "string"
-    ) {
-      return {
-        type: "manage_household",
-        action: parsed.action,
-        label: parsed.label.trim(),
-        householdId: typeof parsed.householdId === "string" ? parsed.householdId : null,
-        requestedBy: parsed.requestedBy,
-        requestedByUserId:
-          typeof parsed.requestedByUserId === "string"
-            ? parsed.requestedByUserId
-            : undefined,
-        createdAtIso: parsed.createdAtIso,
-      };
-    }
-    if (
-      parsed.type === "import_calendar" &&
-      parsed.calendar &&
-      typeof parsed.calendar === "object" &&
-      typeof parsed.requestedBy === "string" &&
-      typeof parsed.createdAtIso === "string"
-    ) {
-      return {
-        type: "import_calendar",
-        calendar: validateExistingCalendar(parsed.calendar),
-        requestedBy: parsed.requestedBy,
-        requestedByUserId:
-          typeof parsed.requestedByUserId === "string"
-            ? parsed.requestedByUserId
-            : undefined,
-        createdAtIso: parsed.createdAtIso,
-      };
-    }
-    if (
-      parsed.type === "modify_shift" &&
-      (parsed.mode === "swap" || parsed.mode === "reassign_week") &&
-      typeof parsed.requesterHouseholdId === "string" &&
-      typeof parsed.requesterHouseholdLabel === "string" &&
-      typeof parsed.targetHouseholdId === "string" &&
-      typeof parsed.targetHouseholdLabel === "string" &&
-      typeof parsed.targetWeekStart === "string" &&
-      typeof parsed.shiftSummary === "string" &&
-      typeof parsed.requestedBy === "string" &&
-      typeof parsed.createdAtIso === "string"
-    ) {
-      const lm = parsed.linkMember as Record<string, unknown> | null | undefined;
-      const linkMember =
-        lm &&
-        typeof lm === "object" &&
-        typeof lm.memberId === "string" &&
-        typeof lm.displayName === "string" &&
-        typeof lm.householdId === "string" &&
-        typeof lm.householdLabel === "string"
-          ? {
-              memberId: lm.memberId,
-              displayName: lm.displayName,
-              householdId: lm.householdId,
-              householdLabel: lm.householdLabel,
-            }
-          : null;
-      return {
-        type: "modify_shift",
-        mode: parsed.mode,
-        requesterHouseholdId: parsed.requesterHouseholdId,
-        requesterHouseholdLabel: parsed.requesterHouseholdLabel,
-        requesterWeekStart:
-          typeof parsed.requesterWeekStart === "string"
-            ? parsed.requesterWeekStart
-            : null,
-        targetHouseholdId: parsed.targetHouseholdId,
-        targetHouseholdLabel: parsed.targetHouseholdLabel,
-        targetWeekStart: parsed.targetWeekStart,
-        shiftSummary: parsed.shiftSummary,
-        linkMember,
-        requestedBy: parsed.requestedBy,
-        requestedByUserId:
-          typeof parsed.requestedByUserId === "string"
-            ? parsed.requestedByUserId
-            : undefined,
-        createdAtIso: parsed.createdAtIso,
-      };
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
 function normalizeHouseholdName(name: string): string {
   return name
     .toLowerCase()
@@ -322,52 +113,6 @@ function normalizeHouseholdName(name: string): string {
     .replace(/[\u0300-\u036f]/g, "")
     .replace(/\s+/g, " ")
     .trim();
-}
-
-function describePendingAction(group: CondoGroup): string | null {
-  const action = parsePendingAction(group.pendingActionJson);
-  if (action) {
-    if (action.type === "update_regulation") {
-      return `aggiornamento regolamento rifiuti (${action.wasteRulesText.length} caratteri${action.municipality ? `, comune ${action.municipality}` : ""})`;
-    }
-    if (action.type === "update_municipality") {
-      return `cambio comune da "${action.previousMunicipality ?? "Non specificato"}" a "${action.municipality}"`;
-    }
-    if (action.type === "restart_census") {
-      return "riavvio del censimento condominiale";
-    }
-    if (action.type === "census_update") {
-      return action.parsed.participates
-        ? `aggiunta/aggiornamento partecipazione di ${action.displayName} al calendario`
-        : `rimozione di ${action.displayName} dal calendario/turni`;
-    }
-    if (action.type === "manage_household") {
-      return action.action === "add"
-        ? `aggiunta del nucleo esterno "${action.label}" al calendario`
-        : `rimozione del nucleo "${action.label}" dal calendario`;
-    }
-    if (action.type === "import_calendar") {
-      return `importazione calendario esistente (${action.calendar.households.length} nuclei, ${action.calendar.explicitShifts.length} turni esatti, ${action.calendar.weeklyAssignments.length} settimane)`;
-    }
-    if (action.type === "modify_shift") {
-      return action.mode === "swap"
-        ? `scambio turno tra ${action.requesterHouseholdLabel} e ${action.targetHouseholdLabel} (${action.shiftSummary})`
-        : `sostituzione turno: ${action.requesterHouseholdLabel} al posto di ${action.targetHouseholdLabel} (${action.shiftSummary})`;
-    }
-  }
-  if (group.pendingScheduleJson) {
-    try {
-      const parsed = JSON.parse(group.pendingScheduleJson) as { municipality?: unknown };
-      const muni =
-        typeof parsed.municipality === "string" && parsed.municipality.trim()
-          ? parsed.municipality.trim()
-          : "Comune";
-      return `riconfigurazione/attivazione calendario comunale (${muni})`;
-    } catch {
-      return "riconfigurazione/attivazione calendario comunale";
-    }
-  }
-  return null;
 }
 
 function formatItalianDateWithWeekday(isoDate: string): string {
@@ -422,8 +167,6 @@ interface DmWasteContext {
   multiMunicipality: boolean;
 }
 
-const MULTI_MUNICIPALITY_DM_REG_REPLY =
-  "ℹ️ Fai parte di più gruppi in Comuni diversi: per consultare il regolamento specifico del tuo Comune, scrivi */regolamento* direttamente nel gruppo del condominio interessato.";
 
 export class BotOrchestrator {
   readonly census: CensusService;
@@ -537,27 +280,35 @@ export class BotOrchestrator {
   ): Promise<DmWasteContext> {
     const cleanPersonal = personalMunicipality?.trim() || null;
     if (cleanPersonal) {
-      const matched =
-        memberships.find(
-          ({ group }) =>
-            Boolean(group.wasteRulesText && group.municipality) &&
-            municipalitiesMatch(cleanPersonal, group.municipality!)
-        )?.group ?? null;
-
-      if (matched) {
+      // 1) Curated public municipal regulations (never leaks other tenants' group data)
+      const shared = await this.repo.findMunicipalRegulation(cleanPersonal);
+      if (shared) {
         return {
-          municipality: matched.municipality ?? cleanPersonal,
-          wasteRulesText: matched.wasteRulesText,
-          wasteRulesSummary: matched.wasteRulesSummary,
+          municipality: shared.municipalityName,
+          wasteRulesText: shared.wasteRulesText,
+          wasteRulesSummary: shared.wasteRulesSummary,
           multiMunicipality: false,
         };
       }
-
-      const shared = await this.repo.findMunicipalRegulation(cleanPersonal);
+      // 2) Fallback ONLY to the user's own group memberships matching the chosen municipality
+      const ownMatch = memberships.find(
+        (m) =>
+          m.group.municipality &&
+          municipalitiesMatch(cleanPersonal, m.group.municipality) &&
+          Boolean(m.group.wasteRulesText)
+      );
+      if (ownMatch) {
+        return {
+          municipality: ownMatch.group.municipality ?? cleanPersonal,
+          wasteRulesText: ownMatch.group.wasteRulesText,
+          wasteRulesSummary: ownMatch.group.wasteRulesSummary,
+          multiMunicipality: false,
+        };
+      }
       return {
-        municipality: shared?.municipalityName ?? cleanPersonal,
-        wasteRulesText: shared?.wasteRulesText ?? null,
-        wasteRulesSummary: shared?.wasteRulesSummary ?? null,
+        municipality: cleanPersonal,
+        wasteRulesText: null,
+        wasteRulesSummary: null,
         multiMunicipality: false,
       };
     }
@@ -1070,7 +821,13 @@ export class BotOrchestrator {
       return;
     }
 
-    if (censusTarget && !DM_GROUP_QUERY_RE.test(trimmedDm)) {
+    if (
+      censusTarget &&
+      !DM_GROUP_QUERY_RE.test(trimmedDm) &&
+      event.media?.kind !== "image" &&
+      !WASTE_QUESTION_RE.test(trimmedDm) &&
+      !REGULATION_KEYWORD_RE.test(trimmedDm)
+    ) {
       const { replyText, censusCompleted } = await this.census.handleCensusReply({
         group: censusTarget.group,
         member: censusTarget.member,
@@ -1381,7 +1138,7 @@ export class BotOrchestrator {
       }
       if (cmd === "/dove") {
         if (!this.llm.isConfigured) {
-          return "⚠️ Funzione AI `/dove` non attiva: configura `GEMINI_API_KEY` o `OPENROUTER_API_KEY`.";
+          return "⚠️ Assistente AI temporaneamente non disponibile. Contatta l'amministratore del bot o riprova più tardi.";
         }
         const queryText = combineWithReplyContext(restText, event.replyToText);
         const municipality = dmWasteCtx ? dmWasteCtx.municipality : group.municipality;
@@ -1549,11 +1306,11 @@ export class BotOrchestrator {
     }
 
     if (cmd === "/confermo") {
-      return this.handleConfirmPending(group, adapter, now, isDm);
+      return this.handleConfirmPending(group, adapter, now, isDm, event.senderId);
     }
 
     if (cmd === "/annulla") {
-      return this.handleCancelPending(group);
+      return this.handleCancelPending(group, now, event.senderId);
     }
 
     if (cmd === "/oggi") {
@@ -1588,8 +1345,27 @@ export class BotOrchestrator {
       return this.formatCalendarLinks(group, now);
     }
 
-    if (cmd === "/admin" || cmd === "/analytics") {
+    if (
+      cmd === "/admin" ||
+      cmd === "/analytics" ||
+      cmd === "/wa" ||
+      cmd === "/whatsapp" ||
+      cmd === "/wa_code"
+    ) {
       return "🔒 L'accesso amministrativo è disponibile solo in chat privata con il bot.";
+    }
+
+    if (cmd === "/promemoria") {
+      const m = restText.match(/^([01]?\d|2[0-3]):([0-5]\d)$/);
+      if (!m) {
+        return (
+          `⏰ *Orario promemoria attuale:* *${group.reminderTime}* (${group.timezone})\n\n` +
+          `Per cambiarlo scrivi */promemoria HH:MM* (es. */promemoria 19:30* per la sera prima o */promemoria 07:30*).`
+        );
+      }
+      const nextTime = `${String(Number(m[1])).padStart(2, "0")}:${m[2]}`;
+      await this.repo.updateGroupReminderTime(group.id, nextTime);
+      return `✅ *Orario promemoria aggiornato:* da ora invierò i promemoria a partire dalle *${nextTime}* (${group.timezone}).`;
     }
 
     if (cmd === "/riepilogo" || cmd === "/wrapped") {
@@ -1605,7 +1381,7 @@ export class BotOrchestrator {
 
     if (cmd === "/dove") {
       if (!this.llm.isConfigured) {
-        return "⚠️ Funzione AI `/dove` non attiva: configura `GEMINI_API_KEY` o `OPENROUTER_API_KEY`.";
+        return "⚠️ Assistente AI temporaneamente non disponibile. Contatta l'amministratore del bot o riprova più tardi.";
       }
       const queryText = combineWithReplyContext(restText, event.replyToText);
       const wasteCtx = await this.resolveGroupWasteContext(group);
@@ -1619,6 +1395,7 @@ export class BotOrchestrator {
         wasteRulesText: wasteCtx.wasteRulesText,
         streetMatchesText,
         media: event.media,
+        channel: event.channel === "whatsapp" ? "whatsapp" : "telegram",
       });
     }
 
@@ -1729,7 +1506,7 @@ export class BotOrchestrator {
           return PRIVATE_CHAT_GROUP_INFO_BLOCKED_REPLY;
         }
         if (!this.llm.isConfigured) {
-          return "⚠️ Funzione AI per le foto non attiva: configura `GEMINI_API_KEY` o `OPENROUTER_API_KEY`.";
+          return "⚠️ Assistente AI per le foto temporaneamente non disponibile. Contatta l'amministratore del bot o riprova più tardi.";
         }
         return this.llm.classifyWasteItem({
           queryText: combinedText,
@@ -1744,7 +1521,7 @@ export class BotOrchestrator {
         (!trimmed && group.onboardingState !== "awaiting_schedule")
       ) {
         if (!this.llm.isConfigured) {
-          return "⚠️ Funzione AI per le foto non attiva: configura `GEMINI_API_KEY` o `OPENROUTER_API_KEY`.";
+          return "⚠️ Assistente AI per le foto temporaneamente non disponibile. Contatta l'amministratore del bot o riprova più tardi.";
         }
         const wasteCtx = await this.resolveGroupWasteContext(group);
         return this.llm.classifyWasteItem({
@@ -1787,6 +1564,39 @@ export class BotOrchestrator {
       }
     }
 
+    // Deterministic fast-paths for exact confirmation/swap keywords avoid redundant LLM calls
+    if (!isDm) {
+      const hasPendingConfirmation = Boolean(
+        group.pendingActionJson ||
+          group.pendingScheduleJson ||
+          group.onboardingState === "awaiting_schedule_confirm"
+      );
+      if (hasPendingConfirmation && UNMENTIONED_CONFIRM_CANCEL_RE.test(trimmed)) {
+        if (FALLBACK_CONFIRM_RE.test(trimmed)) {
+          return this.handleConfirmPending(group, adapter, now, isDm, event.senderId);
+        }
+        if (FALLBACK_CANCEL_RE.test(trimmed)) {
+          return this.handleCancelPending(group, now, event.senderId);
+        }
+      }
+      if (/^(accetto|ok accetto|rifiuto|rifiuto scambio)$/i.test(trimmed)) {
+        const fastMember = await this.repo.getMemberByExternalUser(group.id, event.senderId);
+        if (fastMember?.householdId) {
+          const pendingSwap = await this.repo.findPendingSwapForTarget(
+            group.id,
+            fastMember.householdId
+          );
+          if (pendingSwap) {
+            return this.swaps.resolveSwap({
+              group,
+              responder: fastMember,
+              accept: /^(accetto|ok accetto)$/i.test(trimmed),
+            });
+          }
+        }
+      }
+    }
+
     if (!this.llm.isConfigured) {
       if (isDm) {
         return this.formatPrivateChatHelpText();
@@ -1813,10 +1623,10 @@ export class BotOrchestrator {
       );
       if (hasPendingConfirmation) {
         if (FALLBACK_CONFIRM_RE.test(trimmed)) {
-          return this.handleConfirmPending(group, adapter, now, isDm);
+          return this.handleConfirmPending(group, adapter, now, isDm, event.senderId);
         }
         if (FALLBACK_CANCEL_RE.test(trimmed)) {
-          return this.handleCancelPending(group);
+          return this.handleCancelPending(group, now, event.senderId);
         }
       }
       if (group.onboardingState === "census_in_progress" && member) {
@@ -2153,9 +1963,9 @@ export class BotOrchestrator {
         );
       case "confirm_action":
       case "confirm_schedule":
-        return this.handleConfirmPending(group, adapter, now, isDm);
+        return this.handleConfirmPending(group, adapter, now, isDm, event.senderId);
       case "cancel_action":
-        return this.handleCancelPending(group);
+        return this.handleCancelPending(group, now, event.senderId);
       case "help":
         return this.formatHelpText(group);
       case "chat":
@@ -2340,7 +2150,7 @@ export class BotOrchestrator {
       `📋 *Stato Censimento — ${group.name}*\n` +
       `• Confermati: *${summary.confirmed}* | Esentati: *${summary.exempt}* | In attesa: *${summary.pending}*\n\n` +
       `*Nuclei in rotazione (${summary.activeHouseholds.length}):*\n${householdList}\n\n` +
-      `_Per aggiungere o rimuovere condomini non nel gruppo: \`/nuclei aggiungi <nome>\` · \`/nuclei rimuovi <nome>\`_`
+      `_Per aggiungere o rimuovere condomini non nel gruppo:_ \`/nuclei aggiungi <nome>\` · \`/nuclei rimuovi <nome>\``
     );
   }
 
@@ -2353,7 +2163,7 @@ export class BotOrchestrator {
       `📅 *Calendario Completo — ${group.name}*\n\n` +
       `🌐 Vista Web & Stampa PDF (link firmato, valido 7 giorni):\n${webUrl}\n\n` +
       `📲 Abbonamento Google / Apple Calendar (.ics):\n${icsUrl}\n\n` +
-      `_Per revocare i link precedenti e generarne di nuovi usa \`/calendario rigenera\` nel gruppo._`
+      `_Per revocare i link precedenti e generarne di nuovi usa_ \`/calendario rigenera\` _nel gruppo._`
     );
   }
 
@@ -2366,16 +2176,29 @@ export class BotOrchestrator {
     if (!member?.householdId) {
       return "ℹ️ Non risulti associato a un nucleo attivo.";
     }
-    const { isoDate } = getLocalDateTime(now, group.timezone);
-    const updated = await this.repo.markHouseholdShiftsCompleted(
+    const { isoDate, hhmm } = getLocalDateTime(now, group.timezone);
+    const updatedToday = await this.repo.markHouseholdShiftsCompleted(
       group.id,
       member.householdId,
       isoDate
     );
-    if (updated === 0) {
-      return "ℹ️ Non ci sono turni in sospeso oggi per il tuo nucleo.";
+    if (updatedToday > 0) {
+      return "✅ Ottimo lavoro! Ho segnato il turno di oggi come *completato*. Grazie!";
     }
-    return "✅ Ottimo lavoro! Ho segnato il turno di oggi come *completato*. Grazie!";
+    // Support Italian evening-before exposure (e.g. 19:00–21:00 for next morning pickup)
+    const hour = Number(hhmm.slice(0, 2));
+    if (hour >= 16) {
+      const tomorrowIso = formatIsoDate(addDays(parseIsoDate(isoDate), 1));
+      const updatedTomorrow = await this.repo.markHouseholdShiftsCompleted(
+        group.id,
+        member.householdId,
+        tomorrowIso
+      );
+      if (updatedTomorrow > 0) {
+        return `✅ Ottimo lavoro! Ho segnato il turno di domani (*${formatItalianDate(tomorrowIso)}*) come *completato*. Grazie!`;
+      }
+    }
+    return "ℹ️ Non ci sono turni in sospeso oggi per il tuo nucleo.";
   }
 
   private async handleRequestStartCensus(
@@ -2605,10 +2428,18 @@ export class BotOrchestrator {
     group: CondoGroup,
     adapter: ChannelAdapter,
     now: Date,
-    isDm: boolean
+    isDm: boolean,
+    senderId?: string
   ): Promise<string | null> {
     const pendingAction = parsePendingAction(group.pendingActionJson);
     if (pendingAction) {
+      if (isPendingActionExpired(pendingAction, now)) {
+        await this.repo.updateGroupOnboarding(group.id, { pendingActionJson: null });
+        return "⏳ La modifica in attesa è scaduta (limite 30 minuti) ed è stata annullata per sicurezza. Ripeti la richiesta se necessario.";
+      }
+      if (!isAuthorizedToResolvePendingAction(pendingAction, senderId)) {
+        return `🔒 Solo *${pendingAction.requestedBy}* può confermare questa modifica personale.`;
+      }
       if (pendingAction.type === "update_regulation") {
         const nextMunicipality = pendingAction.municipality ?? group.municipality;
         await this.repo.updateGroupOnboarding(group.id, {
@@ -2618,13 +2449,6 @@ export class BotOrchestrator {
           wasteRulesText: pendingAction.wasteRulesText,
           pendingActionJson: null,
         });
-        if (nextMunicipality) {
-          await this.repo.upsertMunicipalRegulation({
-            municipalityName: nextMunicipality,
-            wasteRulesText: pendingAction.wasteRulesText,
-            wasteRulesSummary: null,
-          });
-        }
         const reply =
           `✅ *Regolamento rifiuti aggiornato!*\n` +
           `🏛️ Comune: *${nextMunicipality ?? "Non specificato"}*\n` +
@@ -3177,7 +3001,7 @@ export class BotOrchestrator {
           now: params.now,
         });
       }
-      return `ℹ️ Indica con quale condomino vuoi scambiare o quale turno vuoi sostituire (es. *"al posto di Gino Trentini"*).`;
+      return `ℹ️ Indica con quale condomino vuoi scambiare o quale turno vuoi sostituire (es. *"al posto di Luca Bianchi"*).`;
     }
 
     if (targetShift.householdId === requesterHousehold.id) {
@@ -3432,7 +3256,7 @@ export class BotOrchestrator {
     }
 
     if (!this.llm.isConfigured) {
-      return "⚠️ Per importare automaticamente un calendario esistente da testo, foto o PDF serve configurare `GEMINI_API_KEY` (gratuita), Workers AI o `OPENROUTER_API_KEY`.";
+      return "⚠️ Assistente AI per l'importazione automatica temporaneamente non disponibile. Contatta l'amministratore del bot o riprova più tardi.";
     }
 
     const { isoDate: todayIso } = getLocalDateTime(now, group.timezone);
@@ -3567,9 +3391,20 @@ export class BotOrchestrator {
     );
   }
 
-  private async handleCancelPending(group: CondoGroup): Promise<string> {
+  private async handleCancelPending(
+    group: CondoGroup,
+    now: Date = new Date(),
+    senderId?: string
+  ): Promise<string> {
     const pendingAction = parsePendingAction(group.pendingActionJson);
     if (pendingAction) {
+      if (isPendingActionExpired(pendingAction, now)) {
+        await this.repo.updateGroupOnboarding(group.id, { pendingActionJson: null });
+        return "ℹ️ La modifica in attesa era già scaduta ed è stata rimossa.";
+      }
+      if (!isAuthorizedToResolvePendingAction(pendingAction, senderId)) {
+        return `🔒 Solo *${pendingAction.requestedBy}* può annullare questa modifica personale.`;
+      }
       await this.repo.updateGroupOnboarding(group.id, {
         pendingActionJson: null,
       });
@@ -3802,7 +3637,7 @@ export class BotOrchestrator {
 
     if (media) {
       if (!this.llm.isConfigured) {
-        return "⚠️ Funzione AI non attiva: configura `GEMINI_API_KEY` o `OPENROUTER_API_KEY`.";
+        return "⚠️ Assistente AI temporaneamente non disponibile. Contatta l'amministratore del bot o riprova più tardi.";
       }
       const parsed = await this.llm.extractWasteRegulation({
         messageText: cleaned,
@@ -3879,10 +3714,11 @@ export class BotOrchestrator {
       `♻️ *EcoTurni AI — Chat privata*\n\n` +
       `Qui in chat privata posso aiutarti con la *raccolta differenziata* e il tuo riepilogo personale:\n` +
       `• _"Dove butto le batterie?"_ o una *foto* del rifiuto\n` +
+      `• _"Abito in via ..., quando passano per il ritiro porta a porta?"_\n` +
       `• _"Quali sono gli orari dell'isola ecologica?"_\n` +
       `• */comune <Nome>* — Imposta o cambia il tuo comune di riferimento (solo per te; */comune reset* per rimuoverlo)\n` +
       `• */dove <oggetto>* — Chiedi dove conferire un rifiuto\n` +
-      `• */regolamento* — Consulta il regolamento rifiuti\n` +
+      `• */regolamento* — Sintesi del regolamento rifiuti (*/regolamento completo* per il testo integrale)\n` +
       `• */riepilogo* — Il tuo bilancio personale dell'anno (es. _"Com'è andato il mio 2026?"_)\n\n` +
       `🔒 Per privacy, in chat privata non fornisco né modifico dati di condomini o gruppi configurati: per turni, calendario e gestione condominiale scrivimi direttamente nel *gruppo del tuo condominio* citandomi.`
     );
@@ -3906,7 +3742,7 @@ export class BotOrchestrator {
       `• _"Importa questo calendario: ..."_ (anche da foto/PDF, copia turni e nuclei così come sono)\n` +
       `• _"Quanti nuclei siamo in rotazione?"_\n\n` +
       `*Comandi rapidi deterministici:*\n` +
-      `/oggi · /prossimi · /calendario · /riepilogo · /dove · /regolamento · /comune · /scambio · /fatto · /nuclei (aggiungi/rimuovi) · /importa · /inizia · /confermo · /annulla`
+      `/oggi · /prossimi · /calendario (rigenera) · /promemoria HH:MM · /riepilogo [anno] · /dove · /regolamento (completo|aggiorna) · /comune · /scambio · /fatto · /nuclei (aggiungi|rimuovi) · /importa · /inizia · /confermo · /annulla`
     );
   }
 
@@ -3931,120 +3767,137 @@ export class BotOrchestrator {
       const adapter = adapterResolver(group.channel);
       if (!adapter) continue;
 
-      // 1. Paced anti-spam census DM dispatch
-      if (group.onboardingState === "census_in_progress") {
-        censusDmsSent += await this.census.dispatchStaggeredDms(
-          group,
-          adapter,
-          this.cfg.censusDmsPerTick
-        );
-      }
-
-      if (group.onboardingState !== "active") continue;
-
-      const { isoDate: todayIso, hhmm } = getLocalDateTime(now, group.timezone);
-
-      // 2. Daily reminder dispatch with persistent deduplication and strictly in-group member mentions
-      if (hhmm >= group.reminderTime && group.lastReminderDate !== todayIso) {
-        const shiftsToday = (await this.repo.getShiftsOnDate(group.id, todayIso)).filter(
-          (s) => s.status === "scheduled"
-        );
-
-        if (shiftsToday.length > 0) {
-          const mentionIds = new Set<string>();
-          const lines = [`🔔 *Promemoria Esposizione — ${formatItalianDate(todayIso)}*`];
-
-          for (const s of shiftsToday) {
-            const contacts = await this.repo.getHouseholdContacts(s.householdId, group.id);
-            const activeContacts = contacts.filter(
-              (c) => c.participates !== false && c.censusStatus !== "exempt"
-            );
-            const notifyTargets = activeContacts.filter((c) => c.isPrimaryContact);
-            const chosenTargets =
-              notifyTargets.length > 0 ? notifyTargets : activeContacts.slice(0, 1);
-            for (const c of chosenTargets) {
-              mentionIds.add(c.externalUserId);
-            }
-            const mentionSuffix =
-              chosenTargets.length > 0
-                ? ` (${chosenTargets.map((c) => formatInGroupMention(group.channel, c)).join(", ")})`
-                : "";
-            const externalTag = contacts.length === 0 ? " _(esterno al gruppo)_" : "";
-            const note = s.note ? ` _(${s.note})_` : "";
-            lines.push(
-              `• 🗑️ *${s.binName}* — 🏠 *${s.householdLabel}*${mentionSuffix}${externalTag}${note}`
-            );
-          }
-
-          lines.push("\n_Rispondi con `/fatto` (o citami dicendo \"fatto\") quando hai esposto!_");
-
-          const ok = await adapter.sendMessage({
-            chatId: group.externalChatId,
-            text: lines.join("\n"),
-            mentionUserIds: Array.from(mentionIds),
-          });
-          if (ok) {
-            remindersSent++;
-          }
+      try {
+        // 1. Paced anti-spam census DM dispatch
+        if (group.onboardingState === "census_in_progress") {
+          censusDmsSent += await this.census.dispatchStaggeredDms(
+            group,
+            adapter,
+            this.cfg.censusDmsPerTick
+          );
         }
 
-        await this.repo.updateGroupOnboarding(group.id, {
-          lastReminderDate: todayIso,
-        });
-      }
+        if (group.onboardingState !== "active") continue;
 
-      // 3. Auto-extend calendar deterministically when < 21 days of upcoming shifts remain
-      const coverage = await this.repo.getUpcomingShiftCoverage(group.id, todayIso);
-      const daysRemaining = coverage.lastDate
-        ? Math.floor(
-            (Date.parse(coverage.lastDate) - Date.parse(todayIso)) / 86400000
-          )
-        : -1;
+        const { isoDate: todayIso, hhmm } = getLocalDateTime(now, group.timezone);
 
-      if (daysRemaining < 21) {
-        const households = (await this.repo.listHouseholds(group.id)).filter(
-          (h) => h.participates
-        );
-        const rules = await this.repo.listCollectionRules(group.id);
-        const holidays = await this.repo.listHolidayOverrides(group.id);
+        // 2. Daily reminder dispatch with persistent deduplication and batched in-group member mentions
+        if (hhmm >= group.reminderTime && group.lastReminderDate !== todayIso) {
+          const shiftsToday = (await this.repo.getShiftsOnDate(group.id, todayIso)).filter(
+            (s) => s.status === "scheduled"
+          );
 
-        if (households.length > 0 && rules.length > 0) {
-          const nextStartMonday = coverage.lastDate
-            ? getNextMonday(coverage.lastDate, false)
-            : getNextMonday(todayIso, true);
-          const lastIdx = coverage.lastHouseholdId
-            ? households.findIndex((h) => h.id === coverage.lastHouseholdId)
-            : -1;
-          const nextIdx = lastIdx >= 0 ? (lastIdx + 1) % households.length : 0;
-
-          const newShifts = generateDeterministicShifts({
-            groupId: group.id,
-            households,
-            rules,
-            holidays,
-            startMondayIso: nextStartMonday,
-            weeksCount: Math.max(12, households.length * 2),
-            startHouseholdIndex: nextIdx,
-          });
-
-          await this.repo.replaceFutureShifts(group.id, nextStartMonday, newShifts);
-          extendedGroups++;
-
-          if (newShifts.length > 0) {
-            const firstNewDate = newShifts[0]!.shiftDate;
-            const lastNewDate = newShifts[newShifts.length - 1]!.shiftDate;
-            const { webUrl, icsUrl } = await this.getCalendarUrls(group, now);
-            await adapter.sendMessage({
-              chatId: group.externalChatId,
-              text:
-                `📅 *Nuova turnazione generata automaticamente!*\n\n` +
-                `• Periodo aggiunto: dal *${formatItalianDate(firstNewDate)}* al *${formatItalianDate(lastNewDate)}*\n` +
-                `• Esposizioni programmate: *${newShifts.length}* su *${households.length}* nuclei attivi\n\n` +
-                `🌐 *Calendario Web / Stampa PDF:* ${webUrl}\n` +
-                `📲 *Abbonamento Google / Apple Calendar (.ics):* ${icsUrl}`,
+          if (shiftsToday.length === 0) {
+            await this.repo.updateGroupOnboarding(group.id, {
+              lastReminderDate: todayIso,
             });
+          } else {
+            const contactsByHousehold = await this.repo.getHouseholdContactsForGroup(group.id);
+            const mentionIds = new Set<string>();
+            const lines = [`🔔 *Promemoria Esposizione — ${formatItalianDate(todayIso)}*`];
+
+            for (const s of shiftsToday) {
+              const contacts = contactsByHousehold.get(s.householdId) ?? [];
+              const activeContacts = contacts.filter(
+                (c) => c.participates !== false && c.censusStatus !== "exempt"
+              );
+              const notifyTargets = activeContacts.filter((c) => c.isPrimaryContact);
+              const chosenTargets =
+                notifyTargets.length > 0 ? notifyTargets : activeContacts.slice(0, 1);
+              for (const c of chosenTargets) {
+                mentionIds.add(c.externalUserId);
+              }
+              const mentionSuffix =
+                chosenTargets.length > 0
+                  ? ` (${chosenTargets.map((c) => formatInGroupMention(group.channel, c)).join(", ")})`
+                  : "";
+              const externalTag = contacts.length === 0 ? " _(esterno al gruppo)_" : "";
+              const note = s.note ? ` _(${s.note})_` : "";
+              lines.push(
+                `• 🗑️ *${s.binName}* — 🏠 *${s.householdLabel}*${mentionSuffix}${externalTag}${note}`
+              );
+            }
+
+            lines.push(`\n_Rispondi con_ \`/fatto\` _(o citami dicendo "fatto") quando hai esposto!_`);
+
+            const ok = await adapter.sendMessage({
+              chatId: group.externalChatId,
+              text: lines.join("\n"),
+              mentionUserIds: Array.from(mentionIds),
+            });
+            // Persist lastReminderDate ONLY on successful delivery so transient outages retry next tick
+            if (ok) {
+              remindersSent++;
+              await this.repo.updateGroupOnboarding(group.id, {
+                lastReminderDate: todayIso,
+              });
+            }
           }
         }
+
+        // 3. Auto-extend calendar deterministically when < 21 days of upcoming shifts remain
+        const coverage = await this.repo.getUpcomingShiftCoverage(group.id, todayIso);
+        const daysRemaining = coverage.lastDate
+          ? Math.floor(
+              (Date.parse(coverage.lastDate) - Date.parse(todayIso)) / 86400000
+            )
+          : -1;
+
+        if (daysRemaining < 21) {
+          const households = (await this.repo.listHouseholds(group.id)).filter(
+            (h) => h.participates
+          );
+          const rules = await this.repo.listCollectionRules(group.id);
+          const holidays = await this.repo.listHolidayOverrides(group.id);
+
+          if (households.length > 0 && rules.length > 0) {
+            const nextStartMonday = coverage.lastDate
+              ? getNextMonday(coverage.lastDate, false)
+              : getNextMonday(todayIso, true);
+            const lastIdx = coverage.lastHouseholdId
+              ? households.findIndex((h) => h.id === coverage.lastHouseholdId)
+              : -1;
+            const nextIdx = lastIdx >= 0 ? (lastIdx + 1) % households.length : 0;
+
+            const newShifts = generateDeterministicShifts({
+              groupId: group.id,
+              households,
+              rules,
+              holidays,
+              startMondayIso: nextStartMonday,
+              weeksCount: Math.max(12, households.length * 2),
+              startHouseholdIndex: nextIdx,
+            });
+
+            await this.repo.replaceFutureShifts(group.id, nextStartMonday, newShifts);
+            extendedGroups++;
+
+            if (newShifts.length > 0) {
+              const firstNewDate = newShifts[0]!.shiftDate;
+              const lastNewDate = newShifts[newShifts.length - 1]!.shiftDate;
+              const { webUrl, icsUrl } = await this.getCalendarUrls(group, now);
+              await adapter.sendMessage({
+                chatId: group.externalChatId,
+                text:
+                  `📅 *Nuova turnazione generata automaticamente!*\n\n` +
+                  `• Periodo aggiunto: dal *${formatItalianDate(firstNewDate)}* al *${formatItalianDate(lastNewDate)}*\n` +
+                  `• Esposizioni programmate: *${newShifts.length}* su *${households.length}* nuclei attivi\n\n` +
+                  `🌐 *Calendario Web / Stampa PDF:* ${webUrl}\n` +
+                  `📲 *Abbonamento Google / Apple Calendar (.ics):* ${icsUrl}`,
+              });
+            }
+          }
+        }
+      } catch (err) {
+        await this.recordAnalytics({
+          eventType: "cron_error",
+          channel: group.channel,
+          chatScope: "group",
+          rawGroupId: group.id,
+          action: "group_tick",
+          status: "error",
+          errorCode: sanitizeErrorCode(err),
+        });
       }
     }
 
@@ -4060,8 +3913,14 @@ export class BotOrchestrator {
       });
     }
 
-    await this.analytics?.pruneOldEvents(400);
-    await this.adminAuth?.pruneExpiredMagicLinks();
+    // Run retention cleanup once daily (03:00–03:14 UTC) instead of every 15-minute tick
+    if (now.getUTCHours() === 3 && now.getUTCMinutes() < 15) {
+      await this.analytics?.pruneOldEvents(400);
+      await this.adminAuth?.pruneExpiredMagicLinks();
+      await this.adminAuth?.pruneExpiredSessions();
+      await this.repo.pruneProcessedEvents(7);
+    }
+
     await this.recordAnalytics({
       eventType: "cron_tick",
       channel: "cron",

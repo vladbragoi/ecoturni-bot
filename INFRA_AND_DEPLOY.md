@@ -65,17 +65,22 @@ Imposta nei **Repository Secrets** di GitHub (`Settings > Secrets and variables 
 | `D1_DATABASE_ID` | Secret | Si* | UUID del DB D1 (*creato automaticamente se lanci `workflow_dispatch` con `apply_opentofu=true`) |
 | `GEMINI_API_KEY` | Secret | Consigliato | Chiave gratuita Gemini API |
 | `OPENROUTER_API_KEY` | Secret | Opzionale | Fallback OpenRouter Free |
-| `BRIDGE_SHARED_SECRET` | Secret | Se usi WhatsApp | Segreto HMAC condiviso col Go Bridge |
+| `BRIDGE_SHARED_SECRET` | Secret | Se usi WhatsApp | Segreto HMAC condiviso col Go Bridge (v1/v2) |
+| `BRIDGE_REQUIRE_V2_HMAC` | Secret | Opzionale | Imposta `"true"` dopo aver aggiornato il Go Bridge al binario con firma canonica v2 |
 | `WHATSAPP_BRIDGE_URL` | Secret | Se usi WhatsApp | URL HTTPS del Go Bridge (es. `https://wa-bridge.tuodominio.it`) |
 | `TELEGRAM_BOT_TOKEN` | Secret | Opzionale | Per il canale Telegram nativo serverless |
-| `TELEGRAM_WEBHOOK_SECRET` | Secret | Opzionale | Secret token webhook Telegram |
+| `TELEGRAM_WEBHOOK_SECRET` | Secret | Consigliato | Obbligatorio (fail-closed) per `/webhook/telegram` |
+| `CALENDAR_SIGNING_SECRET` | Secret | Consigliato | Firma URL `/c/<token>` e `.ics` (altrimenti derivata via domain separation) |
+| `ANALYTICS_SALT` | Secret | Consigliato | Salt stabile per pseudo-anonimizzazione analytics |
+| `ADMIN_SESSION_SECRET` | Secret | Consigliato | Firma sessioni admin (altrimenti derivata via domain separation) |
+| `ADMIN_TELEGRAM_USER_IDS` | Secret | Consigliato | ID immutabili Telegram degli admin abilitati a `/admin` e `/wa` |
 | `PUBLIC_BASE_URL` | Variable | Consigliato | URL pubblico del Worker (es. `https://ecoturni-bot.<subdominio>.workers.dev`) |
 
 Una volta configurati, ogni `git push` su `main` che modifica `worker/` aggiornerà automaticamente D1 e il Worker in produzione.
 
 ---
 
-## 3. VM Gratuita in Europa per il Go WhatsApp Bridge (Consigliata — Oracle Cloud Always Free)
+## 3. VM Gratuita in Europa per il Go WhatsApp Bridge (Oracle Cloud Always Free)
 
 ### Opzione 3A: Console Web OCI + script 1-comando (più veloce)
 1. Su Oracle Cloud crea una VM Always Free **Ubuntu 24.04** (`VM.Standard.E2.1.Micro` 1 GB RAM oppure `VM.Standard.A1.Flex` ARM) in `eu-milan-1` o `eu-frankfurt-1`.
@@ -84,11 +89,8 @@ Una volta configurati, ogni `git push` su `main` che modifica `worker/` aggiorne
    ```bash
    curl -fsSL https://raw.githubusercontent.com/vladbragoi/ecoturni-bot/main/scripts/setup-oci-whatsapp-bridge.sh | sudo bash
    ```
-   Lo script crea automaticamente 2 GB di swap (sulle VM da 1 GB), installa Docker, clona il repository, genera un `BRIDGE_SHARED_SECRET` sicuro se non fornito, configura HTTPS (`caddy` con `wa-<ip>.sslip.io` Let's Encrypt gratis, `tunnel` oppure `quick-tunnel`) e avvia il bridge.
-4. Scansiona il QR code una volta dai log:
-   ```bash
-   sudo docker logs -f ecoturni-whatsapp-bridge
-   ```
+   Lo script crea automaticamente 2 GB di swap (sulle VM da 1 GB), installa Docker dal repository ufficiale firmato, clona il repository, configura HTTPS (`caddy`, `tunnel` o `quick-tunnel`) e avvia il container non-root (`10001:10001`, `read_only`, `cap_drop: ALL`).
+4. Effettua il pairing **senza mostrare QR code nei log**: invia `/wa` in chat privata Telegram al bot (da un account amministratore) e apri il link monouso `/admin/whatsapp` (QR SVG isolato o codice 8 cifre).
 5. Imposta nei **Repository Secrets** di GitHub `WHATSAPP_BRIDGE_URL` e `BRIDGE_SHARED_SECRET` e lancia un deploy del Worker (`workflow_dispatch` su `Deploy Cloudflare Worker`).
 
 ### Opzione 3B: Provisioning automatico con OpenTofu / Terraform
@@ -98,32 +100,25 @@ nano infra/oci-free-vm/terraform.tfvars
 
 tofu -chdir=infra/oci-free-vm init
 tofu -chdir=infra/oci-free-vm apply
-
-# Mostra URL suggerito e comando per scansionare il QR code:
 tofu -chdir=infra/oci-free-vm output
 ```
+
+> **Migrazione `terraform.tfstate` locale a backend remoto:** se disponi di un file locale non tracciato `infra/oci-free-vm/terraform.tfstate` (che contiene stato VCN/subnet OCI reale), **non eliminarlo**. Configura un blocco `backend "s3"` (compatibile Cloudflare R2 Free Tier 10 GB o OCI Object Storage) e migra in sicurezza con `tofu -chdir=infra/oci-free-vm init -migrate-state`. Vedi [docs/OPERATIONS_RUNBOOK.md](docs/OPERATIONS_RUNBOOK.md).
 
 ---
 
 ## 4. VM Gratuita Alternativa per il Go WhatsApp Bridge (GCP Always Free)
 
-Se vuoi far girare il bridge WhatsApp in Cloud a **€0/mese** invece che su Raspberry Pi / Home Assistant:
-
 ```bash
-# Recupera i segreti generati da Cloudflare IaC
 export BRIDGE_SECRET="$(tofu -chdir=infra/cloudflare output -raw bridge_shared_secret)"
 export TUNNEL_TOKEN="$(tofu -chdir=infra/cloudflare output -raw whatsapp_tunnel_token)"
 
-# Configura la VM Always Free (us-west1, e2-micro, 30 GB Standard Disk)
 cp infra/gcp-free-vm/terraform.tfvars.example infra/gcp-free-vm/terraform.tfvars
 nano infra/gcp-free-vm/terraform.tfvars
 
 gcloud auth application-default login
 tofu -chdir=infra/gcp-free-vm init
 tofu -chdir=infra/gcp-free-vm apply
-
-# Apri i log della VM per scansionare il QR code di WhatsApp la prima volta:
-eval "$(tofu -chdir=infra/gcp-free-vm output -raw ssh_command)"
 ```
 
-> **Sicurezza Zero-Porte:** attivando `enable_whatsapp_tunnel = true` in `infra/cloudflare/`, la VM apre solo connessioni in uscita tramite `cloudflared` — non serve aprire porte HTTP/HTTPS sul firewall né gestire certificati TLS manualmente.
+> **Sicurezza Zero-Porte:** attivando `enable_whatsapp_tunnel = true` in `infra/cloudflare/`, la VM apre solo connessioni in uscita tramite `cloudflared` (`TUNNEL_TOKEN` passato via ambiente, non visibile in `ps`) — nessuna porta HTTP/HTTPS aperta sul firewall.

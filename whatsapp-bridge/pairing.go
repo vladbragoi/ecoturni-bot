@@ -33,6 +33,7 @@ type PairingSnapshot struct {
 }
 
 type pairingState struct {
+	sessionID         uint64
 	status            string
 	qrSVG             string
 	qrExpiresAt       time.Time
@@ -40,6 +41,10 @@ type pairingState struct {
 	pairCodeExpiresAt time.Time
 	lastError         string
 	cancel            context.CancelFunc
+}
+
+func (b *Bridge) isPairedClient() bool {
+	return b.client != nil && b.client.Store != nil && b.client.Store.ID != nil
 }
 
 func renderQRSVG(code string) (string, error) {
@@ -208,9 +213,12 @@ func (b *Bridge) getPairingSnapshot() PairingSnapshot {
 }
 
 func (b *Bridge) startQRSessionLocked(ctx context.Context, clearPairCode bool) (<-chan struct{}, error) {
-	if b.client.Store.ID != nil {
+	if b.isPairedClient() {
 		b.markPaired()
 		return nil, errAlreadyPaired
+	}
+	if b.client == nil || b.client.Store == nil {
+		return nil, errors.New("bridge_not_ready")
 	}
 
 	b.pairMu.Lock()
@@ -218,6 +226,8 @@ func (b *Bridge) startQRSessionLocked(ctx context.Context, clearPairCode bool) (
 		b.pairing.cancel()
 		b.pairing.cancel = nil
 	}
+	b.pairing.sessionID++
+	mySessionID := b.pairing.sessionID
 	b.pairMu.Unlock()
 
 	if b.client.IsConnected() {
@@ -230,8 +240,10 @@ func (b *Bridge) startQRSessionLocked(ctx context.Context, clearPairCode bool) (
 	if err != nil {
 		cancel()
 		b.pairMu.Lock()
-		b.pairing.status = "error"
-		b.pairing.lastError = "qr_channel_failed"
+		if b.pairing.sessionID == mySessionID {
+			b.pairing.status = "error"
+			b.pairing.lastError = "qr_channel_failed"
+		}
 		b.pairMu.Unlock()
 		return nil, err
 	}
@@ -239,8 +251,10 @@ func (b *Bridge) startQRSessionLocked(ctx context.Context, clearPairCode bool) (
 	if err := b.client.Connect(); err != nil {
 		cancel()
 		b.pairMu.Lock()
-		b.pairing.status = "error"
-		b.pairing.lastError = "connect_failed"
+		if b.pairing.sessionID == mySessionID {
+			b.pairing.status = "error"
+			b.pairing.lastError = "connect_failed"
+		}
 		b.pairMu.Unlock()
 		return nil, err
 	}
@@ -258,7 +272,7 @@ func (b *Bridge) startQRSessionLocked(ctx context.Context, clearPairCode bool) (
 	b.pairMu.Unlock()
 
 	firstCodeCh := make(chan struct{})
-	go func() {
+	go func(sessionID uint64) {
 		signaled := false
 		signal := func() {
 			if !signaled {
@@ -275,8 +289,10 @@ func (b *Bridge) startQRSessionLocked(ctx context.Context, clearPairCode bool) (
 				if err != nil {
 					log.Printf("[bridge] QR SVG encoding failed: %v", err)
 					b.pairMu.Lock()
-					b.pairing.status = "error"
-					b.pairing.lastError = "qr_encode_failed"
+					if b.pairing.sessionID == sessionID {
+						b.pairing.status = "error"
+						b.pairing.lastError = "qr_encode_failed"
+					}
 					b.pairMu.Unlock()
 					signal()
 					continue
@@ -286,8 +302,8 @@ func (b *Bridge) startQRSessionLocked(ctx context.Context, clearPairCode bool) (
 					ttl = 45 * time.Second
 				}
 				b.pairMu.Lock()
-				// Keep an active 8-digit code intact if user requested code pairing on this socket
-				if b.pairing.pairCode == "" {
+				// Ignore stale session events and keep active 8-digit code intact
+				if b.pairing.sessionID == sessionID && b.pairing.pairCode == "" {
 					b.pairing.status = "awaiting_qr"
 					b.pairing.qrSVG = svg
 					b.pairing.qrExpiresAt = time.Now().UTC().Add(ttl)
@@ -305,12 +321,14 @@ func (b *Bridge) startQRSessionLocked(ctx context.Context, clearPairCode bool) (
 				signal()
 			case "timeout":
 				b.pairMu.Lock()
-				b.pairing.qrSVG = ""
-				b.pairing.qrExpiresAt = time.Time{}
-				b.pairing.pairCode = ""
-				b.pairing.pairCodeExpiresAt = time.Time{}
-				if b.client.Store.ID == nil {
-					b.pairing.status = "timeout"
+				if b.pairing.sessionID == sessionID {
+					b.pairing.qrSVG = ""
+					b.pairing.qrExpiresAt = time.Time{}
+					b.pairing.pairCode = ""
+					b.pairing.pairCodeExpiresAt = time.Time{}
+					if !b.isPairedClient() {
+						b.pairing.status = "timeout"
+					}
 				}
 				b.pairMu.Unlock()
 				log.Println("[bridge] WhatsApp pairing window timed out")
@@ -324,7 +342,7 @@ func (b *Bridge) startQRSessionLocked(ctx context.Context, clearPairCode bool) (
 					log.Println("[bridge] WhatsApp pairing error (no detail)")
 				}
 				b.pairMu.Lock()
-				if b.client.Store.ID == nil {
+				if b.pairing.sessionID == sessionID && !b.isPairedClient() {
 					b.pairing.status = "error"
 					b.pairing.lastError = errCode
 					b.pairing.qrSVG = ""
@@ -334,7 +352,7 @@ func (b *Bridge) startQRSessionLocked(ctx context.Context, clearPairCode bool) (
 				signal()
 			default:
 				b.pairMu.Lock()
-				if b.client.Store.ID == nil {
+				if b.pairing.sessionID == sessionID && !b.isPairedClient() {
 					b.pairing.status = "error"
 					b.pairing.lastError = evt.Event
 					b.pairing.qrSVG = ""
@@ -345,20 +363,20 @@ func (b *Bridge) startQRSessionLocked(ctx context.Context, clearPairCode bool) (
 				signal()
 			}
 		}
-	}()
+	}(mySessionID)
 
 	_ = ctx
 	return firstCodeCh, nil
 }
 
 func (b *Bridge) startQRSession(ctx context.Context) (PairingSnapshot, error) {
-	if b.client.Store.ID != nil {
+	if b.isPairedClient() {
 		return b.getPairingSnapshot(), nil
 	}
 	b.pairOpMu.Lock()
 	defer b.pairOpMu.Unlock()
 
-	if b.client.Store.ID != nil {
+	if b.isPairedClient() {
 		return b.getPairingSnapshot(), nil
 	}
 	firstCodeCh, err := b.startQRSessionLocked(ctx, true)
@@ -389,7 +407,7 @@ func (b *Bridge) requestPairCode(ctx context.Context, rawPhone string) (PairingS
 	b.pairOpMu.Lock()
 	defer b.pairOpMu.Unlock()
 
-	if b.client.Store.ID != nil {
+	if b.isPairedClient() {
 		return b.getPairingSnapshot(), errAlreadyPaired
 	}
 
@@ -437,20 +455,23 @@ func (b *Bridge) logoutSession(ctx context.Context) (PairingSnapshot, error) {
 	defer b.pairOpMu.Unlock()
 
 	b.pairMu.Lock()
+	b.pairing.sessionID++
 	if b.pairing.cancel != nil {
 		b.pairing.cancel()
 		b.pairing.cancel = nil
 	}
 	b.pairMu.Unlock()
 
-	if b.client.Store.ID != nil {
-		if err := b.client.Logout(ctx); err != nil {
-			log.Printf("[bridge] Logout RPC failed, forcing local disconnect/delete: %v", err)
+	if b.client != nil {
+		if b.isPairedClient() {
+			if err := b.client.Logout(ctx); err != nil {
+				log.Printf("[bridge] Logout RPC failed, forcing local disconnect/delete: %v", err)
+				b.client.Disconnect()
+				_ = b.client.Store.Delete(ctx)
+			}
+		} else {
 			b.client.Disconnect()
-			_ = b.client.Store.Delete(ctx)
 		}
-	} else {
-		b.client.Disconnect()
 	}
 
 	b.markLoggedOut("")

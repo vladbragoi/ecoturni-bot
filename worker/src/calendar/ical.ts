@@ -14,15 +14,57 @@ function escapeIcsText(value: string): string {
     .replace(/\r?\n/g, "\\n");
 }
 
+function sanitizeIcsHeaderValue(value: string): string {
+  return value.replace(/[\r\n]+/g, " ").trim();
+}
+
 function toIcsDate(isoDate: string): string {
   return isoDate.replace(/-/g, "");
 }
 
+function slugifyBin(binName: string): string {
+  return binName
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32) || "rifiuti";
+}
+
+/** Fold an iCalendar content line to at most 75 UTF-8 octets per RFC 5545 §3.1. */
+function foldIcsLine(line: string): string {
+  const encoder = new TextEncoder();
+  const maxBytes = 75;
+  if (encoder.encode(line).byteLength <= maxBytes) return line;
+
+  const parts: string[] = [];
+  let current = "";
+  let currentBytes = 0;
+
+  for (const ch of line) {
+    const chBytes = encoder.encode(ch).byteLength;
+    const limit = parts.length === 0 ? maxBytes : maxBytes - 1;
+    if (currentBytes + chBytes > limit && current.length > 0) {
+      parts.push(current);
+      current = ch;
+      currentBytes = chBytes;
+    } else {
+      current += ch;
+      currentBytes += chBytes;
+    }
+  }
+  if (current.length > 0) parts.push(current);
+  return parts.join("\r\n ");
+}
+
 export function generateIcalFeed(
   group: CondoGroup,
-  shifts: ShiftWithHousehold[]
+  shifts: ShiftWithHousehold[],
+  now: Date = new Date()
 ): string {
   const calName = escapeIcsText(`Turni Rifiuti - ${group.name}`);
+  const timezone = sanitizeIcsHeaderValue(group.timezone || "Europe/Rome");
   const lines: string[] = [
     "BEGIN:VCALENDAR",
     "VERSION:2.0",
@@ -30,10 +72,10 @@ export function generateIcalFeed(
     "CALSCALE:GREGORIAN",
     "METHOD:PUBLISH",
     `X-WR-CALNAME:${calName}`,
-    `X-WR-TIMEZONE:${group.timezone}`,
+    `X-WR-TIMEZONE:${timezone}`,
   ];
 
-  const dtStamp = new Date().toISOString().replace(/[-:]/g, "").split(".")[0] + "Z";
+  const dtStamp = now.toISOString().replace(/[-:]/g, "").split(".")[0] + "Z";
 
   for (const shift of shifts) {
     if (shift.status === "skipped") continue;
@@ -44,19 +86,26 @@ export function generateIcalFeed(
       `Turno esposizione ${shift.binName} assegnato a ${shift.householdLabel}` +
         (shift.note ? `\nNota: ${shift.note}` : "")
     );
+    const uid = `${group.id}-${shift.shiftDate}-${slugifyBin(shift.binName)}@ecoturni.local`;
 
     lines.push(
       "BEGIN:VEVENT",
-      `UID:${shift.id}@ecoturni.local`,
+      `UID:${uid}`,
       `DTSTAMP:${dtStamp}`,
       `DTSTART;VALUE=DATE:${dtStart}`,
       `DTEND;VALUE=DATE:${dtEnd}`,
       `SUMMARY:${summary}`,
       `DESCRIPTION:${description}`,
+      "BEGIN:VALARM",
+      "ACTION:DISPLAY",
+      `DESCRIPTION:${escapeIcsText(`Promemoria esposizione ${shift.binName}`)}`,
+      "TRIGGER:-PT12H",
+      "END:VALARM",
       "END:VEVENT"
     );
   }
 
   lines.push("END:VCALENDAR");
-  return lines.join("\r\n") + "\r\n";
+  return lines.map(foldIcsLine).join("\r\n") + "\r\n";
 }
+

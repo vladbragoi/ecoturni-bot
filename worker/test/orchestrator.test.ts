@@ -1,6 +1,3 @@
-import { DatabaseSync } from "node:sqlite";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { signHmacSha256, verifyHmacSha256 } from "../src/adapters/crypto.js";
 import { CondoRepository, extractStreetSearchTerms } from "../src/db/repository.js";
@@ -9,84 +6,10 @@ import { AnalyticsService } from "../src/services/analytics.js";
 import { BotOrchestrator } from "../src/services/orchestrator.js";
 import type { ChannelAdapter, GroupParticipant, OutgoingMessage } from "../src/types/channel.js";
 import { renderCalendarHtml } from "../src/web/calendarPage.js";
+import { createTestD1 } from "./helpers/d1.js";
 
-/**
- * Minimal in-memory SQLite shim implementing Cloudflare D1Database interface
- * using Node 22 built-in `node:sqlite` for fast deterministic integration tests.
- */
 function createInMemoryD1(): D1Database {
-  const sqlite = new DatabaseSync(":memory:");
-  const migrationSql = readFileSync(
-    resolve(process.cwd(), "migrations/0001_initial.sql"),
-    "utf-8"
-  );
-  sqlite.exec(migrationSql);
-  sqlite.exec(
-    readFileSync(resolve(process.cwd(), "migrations/0004_analytics_events.sql"), "utf-8")
-  );
-  sqlite.exec(
-    readFileSync(resolve(process.cwd(), "migrations/0005_year_end_recaps.sql"), "utf-8")
-  );
-  sqlite.exec(
-    readFileSync(resolve(process.cwd(), "migrations/0006_analytics_extensible.sql"), "utf-8")
-  );
-  sqlite.exec(
-    readFileSync(resolve(process.cwd(), "migrations/0007_admin_magic_links.sql"), "utf-8")
-  );
-  sqlite.exec(
-    readFileSync(resolve(process.cwd(), "migrations/0008_user_dm_preferences.sql"), "utf-8")
-  );
-  sqlite.exec(
-    readFileSync(resolve(process.cwd(), "migrations/0009_municipal_regulations.sql"), "utf-8")
-  );
-  sqlite.exec(
-    readFileSync(resolve(process.cwd(), "migrations/0010_municipal_street_schedules.sql"), "utf-8")
-  );
-
-  const makeStmt = (sql: string, bound: unknown[] = []): D1PreparedStatement => {
-    const stmtObj = {
-      bind(...values: unknown[]) {
-        return makeStmt(sql, values);
-      },
-      async first<T = unknown>() {
-        const prepared = sqlite.prepare(sql);
-        const row = prepared.get(...(bound as never[]));
-        return (row ?? null) as T | null;
-      },
-      async all<T = unknown>() {
-        const prepared = sqlite.prepare(sql);
-        const rows = prepared.all(...(bound as never[]));
-        return {
-          results: rows as T[],
-          success: true,
-          meta: { changes: 0 },
-        };
-      },
-      async run() {
-        const prepared = sqlite.prepare(sql);
-        const info = prepared.run(...(bound as never[]));
-        return {
-          success: true,
-          meta: { changes: Number(info.changes) },
-          results: [],
-        };
-      },
-    };
-    return stmtObj as unknown as D1PreparedStatement;
-  };
-
-  return {
-    prepare(sql: string) {
-      return makeStmt(sql);
-    },
-    async batch(statements: D1PreparedStatement[]) {
-      const results = [];
-      for (const s of statements) {
-        results.push(await s.run());
-      }
-      return results;
-    },
-  } as unknown as D1Database;
+  return createTestD1().db;
 }
 
 class MockAdapter implements ChannelAdapter {
@@ -600,7 +523,10 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
       shifts: [],
       icsUrl: "https://example.com/c/abc.ics",
     });
-    expect(html).not.toContain("<script>");
+    const scripts = html.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi) ?? [];
+    expect(scripts).toHaveLength(1);
+    expect(scripts[0]).toContain("document.getElementById('print-btn')?.addEventListener('click'");
+    expect(html).not.toContain('onclick="window.print()"');
     expect(html).toContain("&lt;script&gt;");
   });
 
@@ -4352,6 +4278,15 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
       now
     );
 
+    // Group-level /confermo must NOT pollute the shared cross-tenant municipal_regulations table
+    expect(await localRepo.findMunicipalRegulation("Verona")).toBeNull();
+
+    // Seed the curated, verified public municipal regulation (admin/migration path)
+    await localRepo.upsertMunicipalRegulation({
+      municipalityName: "Verona (AMIA)",
+      wasteRulesText: amiaRules,
+      verified: true,
+    });
     const storedReg = await localRepo.findMunicipalRegulation("Verona");
     expect(storedReg?.municipalityName).toBe("Verona (AMIA)");
     expect(storedReg?.wasteRulesText).toBe(amiaRules);

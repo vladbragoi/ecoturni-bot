@@ -63,13 +63,18 @@ function tryDeterministicCensusParse(text: string): ParsedCensusReply | null {
   }
 
   const trimmed = text.trim();
-  if (!/\b(scambi\w*|al\s+posto\s+di|sostitu\w*|tocca|toccher[aà])\b/i.test(trimmed)) {
+  const hasSwapOrNegation =
+    /\b(scambi\w*|al\s+posto\s+di|sostitu\w*|tocca|toccher[aà]|non|vacanza|anzian\w*|esent\w*|posso|esclud\w*|togl\w*|rimuov\w*)\b/i.test(
+      trimmed
+    );
+  if (!hasSwapOrNegation) {
     const claimMatch =
       trimmed.match(/^partecipo\s+come\s+(.+)$/i) ??
       trimmed.match(/^(?:io\s+sono|sono\s+io)\s+(.+)$/i) ??
       trimmed.match(/^(.+?)\s+sono\s+io$/i);
     const claimedLabel = claimMatch?.[1]?.replace(/[.!]+$/, "").trim();
-    if (claimedLabel && claimedLabel.length <= 80) {
+    const wordCount = claimedLabel ? claimedLabel.split(/\s+/).length : 0;
+    if (claimedLabel && claimedLabel.length <= 40 && wordCount >= 1 && wordCount <= 4) {
       return {
         understood: true,
         participates: true,
@@ -110,14 +115,23 @@ export class CensusService {
       onboardingState: "census_in_progress",
     });
 
+    const memberCountLabel =
+      allMembers.length === 1
+        ? "1 membro rilevato"
+        : `${allMembers.length} membri rilevati`;
+    const introLine =
+      params.group.channel === "telegram"
+        ? `Su Telegram ogni condomino può rispondere *direttamente qui* citandomi (per privacy non posso scrivere in privato a chi non mi ha ancora avviato) per indicare:`
+        : `Sto contattando in privato ciascun membro (in modo graduale) per chiedere:`;
+
     const welcomeMessage =
       `♻️ *Ciao ${params.group.name}! Sono EcoTurni AI.*\n\n` +
       `Gestisco in automatico i turni dei bidoni e i dubbi sulla differenziata senza bisogno di fogli Excel o configurazioni manuali.\n\n` +
-      `📋 *Step 1 — Censimento rapido (${allMembers.length} membri rilevati)*\n` +
-      `Sto contattando in privato ciascun membro (in modo graduale) per chiedere:\n` +
+      `📋 *Step 1 — Censimento rapido (${memberCountLabel})*\n` +
+      `${introLine}\n` +
       `1️⃣ Se partecipa ai turni di esposizione\n` +
       `2️⃣ Se condivide l'appartamento con qualcuno nel gruppo (coppie/famiglie fanno *un solo turno* in due!)\n\n` +
-      `💬 Puoi anche rispondere *subito qui* citandomi, es:\n` +
+      `💬 Esempi rapidi citandomi:\n` +
       `• _"Partecipo da solo"_\n` +
       `• _"Io e Giulia siamo insieme (Int. 4), i turni li faccio io"_\n` +
       `• _"Non partecipo / esentato"_\n\n` +
@@ -157,6 +171,8 @@ export class CensusService {
       if (ok) {
         await this.repo.markMemberDmSent(member.id);
         sent++;
+      } else {
+        await this.repo.markMemberDmFailed(member.id);
       }
     }
 
@@ -181,7 +197,7 @@ export class CensusService {
         return {
           parsed: null,
           errorReply:
-            "❓ Non ho capito bene. Rispondi semplicemente *Sì* (partecipo da solo), *No* (esentato), oppure attiva una chiave LLM gratuita per risposte in linguaggio naturale.",
+            "❓ Non ho capito bene. Rispondi semplicemente *Sì* (partecipo da solo) oppure *No* (esentato). L'assistente AI è momentaneamente non disponibile.",
         };
       }
       parsed = await this.llm.parseCensusReply({
@@ -292,19 +308,34 @@ export class CensusService {
       }
     }
 
-    // 2b. Check explicit householdLabel FIRST (e.g., "partecipo come Vladislav Bragoi" or "Int. 4")
+    // 2b. Check explicit householdLabel FIRST (only unlinked/external or own household to prevent hijacking)
     if (!targetHousehold && parsed.householdLabel) {
       const normLabel = normalizeName(parsed.householdLabel);
-      targetHousehold =
-        existingHouseholds.find((h) => normalizeName(h.label) === normLabel) ?? null;
-      if (!targetHousehold) {
-        const subMatches = existingHouseholds.filter((h) => {
-          if (!h.participates) return false;
+      if (normLabel.length >= 2) {
+        const candidates = existingHouseholds.filter((h) => {
           const normExisting = normalizeName(h.label);
-          return normExisting.includes(normLabel) || normLabel.includes(normExisting);
+          return (
+            normExisting === normLabel ||
+            (h.participates &&
+              (normExisting.includes(normLabel) || normLabel.includes(normExisting)))
+          );
         });
-        if (subMatches.length === 1) {
-          targetHousehold = subMatches[0]!;
+        const exactMatch = candidates.find((h) => normalizeName(h.label) === normLabel);
+        const picked = exactMatch ?? (candidates.length === 1 ? candidates[0] : undefined);
+        if (picked) {
+          const existingContacts = await this.repo.getHouseholdContacts(
+            picked.id,
+            params.group.id
+          );
+          const otherActiveContacts = existingContacts.filter(
+            (m) =>
+              m.id !== params.member.id &&
+              m.participates !== false &&
+              m.censusStatus !== "exempt"
+          );
+          if (otherActiveContacts.length === 0) {
+            targetHousehold = picked;
+          }
         }
       }
     }
@@ -465,12 +496,16 @@ export class CensusService {
 
     for (const rawName of sharedNames) {
       const needle = normalizeName(rawName);
-      if (needle.length < 2) continue;
-      const hit = candidates.find((c) => {
+      if (needle.length < 3) continue;
+      const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const tokenRe = new RegExp(`(?:^|\\s)${escaped}(?:$|\\s)`);
+      const matches = candidates.filter((c) => {
         const hay = normalizeName(c.displayName);
-        return hay === needle || hay.includes(needle) || needle.includes(hay);
+        return hay === needle || tokenRe.test(hay);
       });
-      if (hit) matched.set(hit.id, hit);
+      if (matches.length === 1) {
+        matched.set(matches[0]!.id, matches[0]!);
+      }
     }
 
     return Array.from(matched.values());
@@ -509,10 +544,11 @@ export class CensusService {
     group: CondoGroup
   ): Promise<{ completed: boolean; summarySuffix: string }> {
     const summary = await this.getCensusSummary(group.id);
+    const minHouseholdsToAutoComplete = group.channel === "telegram" ? 2 : 1;
     if (
       summary.total > 0 &&
       summary.pending === 0 &&
-      summary.activeHouseholds.length > 0 &&
+      summary.activeHouseholds.length >= minHouseholdsToAutoComplete &&
       group.onboardingState === "census_in_progress"
     ) {
       await this.repo.updateGroupOnboarding(group.id, {

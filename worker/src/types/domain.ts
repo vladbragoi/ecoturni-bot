@@ -8,7 +8,7 @@ export type OnboardingState =
   | "awaiting_schedule_confirm"
   | "active";
 
-export type CensusStatus = "pending" | "dm_sent" | "confirmed" | "exempt";
+export type CensusStatus = "pending" | "dm_sent" | "dm_failed" | "confirmed" | "exempt";
 export type CollectionFrequency = "weekly" | "biweekly_even" | "biweekly_odd";
 export type ShiftStatus = "scheduled" | "completed" | "skipped";
 export type SwapStatus = "pending" | "accepted" | "rejected" | "expired";

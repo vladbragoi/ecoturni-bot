@@ -5,11 +5,17 @@
 
 import { Hono } from "hono";
 import { HttpBridgeAdapter } from "./adapters/bridge.js";
-import { timingSafeStringEqual, verifyHmacSha256 } from "./adapters/crypto.js";
+import {
+  deriveDomainSecret,
+  timingSafeStringEqual,
+  verifyCanonicalBridgePayload,
+  verifyHmacSha256,
+} from "./adapters/crypto.js";
 import {
   TelegramAdapter,
   extractTelegramMediaRef,
   parseTelegramUpdate,
+  type TelegramUpdate,
 } from "./adapters/telegram.js";
 import { getLocalDateTime } from "./calendar/engine.js";
 import { generateIcalFeed } from "./calendar/ical.js";
@@ -31,6 +37,7 @@ import {
   formatAnnualExportCsv,
   sanitizeErrorCode,
 } from "./services/analytics.js";
+import { IMPORT_CALENDAR_RE, REGULATION_KEYWORD_RE } from "./services/intentPatterns.js";
 import { BotOrchestrator } from "./services/orchestrator.js";
 import type { ChannelAdapter, ChannelWebhookEvent } from "./types/channel.js";
 import { validateBridgeEvent } from "./types/validators.js";
@@ -45,7 +52,10 @@ import {
   verifyCalendarIcsAccess,
   verifyCalendarWebAccess,
 } from "./web/calendarAuth.js";
-import { renderCalendarHtml } from "./web/calendarPage.js";
+import {
+  CALENDAR_PRINT_SCRIPT_CSP_HASH,
+  renderCalendarHtml,
+} from "./web/calendarPage.js";
 import { renderWhatsappAdminPageHtml } from "./web/whatsappAdminPage.js";
 
 /** Runtime secrets and optional bindings configured via Wrangler (never stored in plain text for secrets). */
@@ -54,6 +64,7 @@ export interface WorkerSecrets {
   OPENROUTER_API_KEY?: string;
   LLM_PROVIDER_ORDER?: string;
   BRIDGE_SHARED_SECRET?: string;
+  BRIDGE_REQUIRE_V2_HMAC?: string;
   WHATSAPP_BRIDGE_URL?: string;
   TELEGRAM_BOT_TOKEN?: string;
   TELEGRAM_WEBHOOK_SECRET?: string;
@@ -73,49 +84,64 @@ export interface WorkerSecrets {
 
 export type AppEnv = Env & WorkerSecrets;
 
+const DEFAULT_STRICT_CSP =
+  "default-src 'none'; base-uri 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'";
+const CALENDAR_HTML_CSP = `default-src 'none'; base-uri 'none'; style-src 'unsafe-inline'; script-src ${CALENDAR_PRINT_SCRIPT_CSP_HASH}; img-src data:; form-action 'self'; frame-ancestors 'none'`;
+const WHATSAPP_ADMIN_CSP =
+  "default-src 'none'; base-uri 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; frame-ancestors 'none'";
+
 const STRICT_PRIVACY_HEADERS: Record<string, string> = {
   "Cache-Control": "private, no-store",
   "X-Robots-Tag": "noindex, nofollow, noarchive",
   "Referrer-Policy": "no-referrer",
   "X-Frame-Options": "DENY",
-  "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+  "Content-Security-Policy": DEFAULT_STRICT_CSP,
 };
 
-function resolveCalendarSigningSecret(env: AppEnv): string {
-  return (
-    env.CALENDAR_SIGNING_SECRET ||
+async function resolveCalendarSigningSecret(env: AppEnv): Promise<string> {
+  const dedicated = env.CALENDAR_SIGNING_SECRET?.trim();
+  if (dedicated) return dedicated;
+  const fallback = (env.TELEGRAM_WEBHOOK_SECRET || env.BRIDGE_SHARED_SECRET || "").trim();
+  if (!fallback) return "";
+  return deriveDomainSecret(fallback, "calendar-signing");
+}
+
+async function resolveAnalyticsSalt(env: AppEnv): Promise<string> {
+  const dedicated = env.ANALYTICS_SALT?.trim();
+  if (dedicated) return dedicated;
+  const fallback = (
+    env.ANALYTICS_DASHBOARD_TOKEN ||
     env.TELEGRAM_WEBHOOK_SECRET ||
     env.BRIDGE_SHARED_SECRET ||
     ""
   ).trim();
+  if (!fallback) return "ecoturni-anon-v1";
+  return deriveDomainSecret(fallback, "analytics-salt");
 }
 
-function resolveAnalyticsSalt(env: AppEnv): string {
-  return (
-    env.ANALYTICS_SALT ||
-    env.ANALYTICS_DASHBOARD_TOKEN ||
-    env.TELEGRAM_WEBHOOK_SECRET ||
-    env.BRIDGE_SHARED_SECRET ||
-    "ecoturni-anon-v1"
-  ).trim();
-}
-
-function resolveAdminSessionSecret(env: AppEnv): string {
-  return (
-    env.ADMIN_SESSION_SECRET ||
+async function resolveAdminSessionSecret(env: AppEnv): Promise<string> {
+  const dedicated = env.ADMIN_SESSION_SECRET?.trim();
+  if (dedicated) return dedicated;
+  const fallback = (
     env.CALENDAR_SIGNING_SECRET ||
     env.TELEGRAM_WEBHOOK_SECRET ||
     env.BRIDGE_SHARED_SECRET ||
     env.ANALYTICS_DASHBOARD_TOKEN ||
     ""
   ).trim();
+  if (!fallback) return "";
+  return deriveDomainSecret(fallback, "admin-session");
 }
 
-function buildAdminAuth(env: AppEnv): AdminAuthService {
+async function buildAdminAuth(env: AppEnv): Promise<AdminAuthService> {
+  const [sessionSecret, analyticsSalt] = await Promise.all([
+    resolveAdminSessionSecret(env),
+    resolveAnalyticsSalt(env),
+  ]);
   return new AdminAuthService(env.DB, {
     publicBaseUrl: env.PUBLIC_BASE_URL || "http://localhost:8787",
-    sessionSecret: resolveAdminSessionSecret(env),
-    analyticsSalt: resolveAnalyticsSalt(env),
+    sessionSecret,
+    analyticsSalt,
     allowlist: parseAdminAllowlist(env),
   });
 }
@@ -127,10 +153,48 @@ function readCookieValue(cookieHeader: string | undefined, name: string): string
     if (idx === -1) continue;
     const key = part.slice(0, idx).trim();
     if (key === name) {
-      return decodeURIComponent(part.slice(idx + 1).trim());
+      try {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      } catch {
+        return null;
+      }
     }
   }
   return null;
+}
+
+function isSameOriginPost(c: {
+  req: {
+    url: string;
+    header: (name: string) => string | undefined;
+  };
+  env: AppEnv;
+}): boolean {
+  const secFetchSite = c.req.header("Sec-Fetch-Site")?.trim().toLowerCase();
+  if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+    return false;
+  }
+  const originHeader = c.req.header("Origin")?.trim();
+  if (!originHeader) {
+    return true;
+  }
+  let parsedOrigin: string;
+  try {
+    parsedOrigin = new URL(originHeader).origin;
+  } catch {
+    return false;
+  }
+  const reqOrigin = new URL(c.req.url).origin;
+  if (parsedOrigin === reqOrigin) return true;
+  const publicBase = c.env.PUBLIC_BASE_URL?.trim();
+  if (publicBase) {
+    try {
+      if (parsedOrigin === new URL(publicBase).origin) return true;
+    } catch {
+      // Ignore invalid PUBLIC_BASE_URL
+    }
+  }
+  return false;
 }
 
 async function authenticateAnalyticsRequest(params: {
@@ -139,8 +203,7 @@ async function authenticateAnalyticsRequest(params: {
   authHeader?: string;
   tokenHeader?: string;
   cookieHeader?: string;
-  queryToken?: string;
-}): Promise<{ status: 200; fromQuery: boolean } | { status: 401 | 503 }> {
+}): Promise<{ status: 200 } | { status: 401 | 503 }> {
   const expected = params.env.ANALYTICS_DASHBOARD_TOKEN?.trim() ?? "";
   const magicConfigured = params.adminAuth.isConfigured();
   if (!expected && !magicConfigured) {
@@ -150,17 +213,15 @@ async function authenticateAnalyticsRequest(params: {
   // 1) Passwordless admin session cookie issued via one-time /admin magic link
   const sessionCookie = readCookieValue(params.cookieHeader, ADMIN_SESSION_COOKIE_NAME);
   if (sessionCookie && (await params.adminAuth.verifySessionCookie(sessionCookie))) {
-    return { status: 200, fromQuery: false };
+    return { status: 200 };
   }
 
-  // 2) Optional legacy/API static token fallback (only when ANALYTICS_DASHBOARD_TOKEN is set)
+  // 2) Optional static API token fallback (headers or cookie only — query strings are rejected)
   if (!expected) {
     return { status: 401 };
   }
 
   let candidate = "";
-  let fromQuery = false;
-
   if (params.authHeader && /^Bearer\s+/i.test(params.authHeader)) {
     candidate = params.authHeader.replace(/^Bearer\s+/i, "").trim();
   } else if (params.tokenHeader && params.tokenHeader.trim()) {
@@ -169,9 +230,6 @@ async function authenticateAnalyticsRequest(params: {
     const cookieVal = readCookieValue(params.cookieHeader, "ecoturni_analytics_token");
     if (cookieVal) {
       candidate = cookieVal;
-    } else if (params.queryToken && params.queryToken.trim()) {
-      candidate = params.queryToken.trim();
-      fromQuery = true;
     }
   }
 
@@ -180,25 +238,32 @@ async function authenticateAnalyticsRequest(params: {
   }
 
   const ok = await timingSafeStringEqual(candidate, expected);
-  return ok ? { status: 200, fromQuery } : { status: 401 };
+  return ok ? { status: 200 } : { status: 401 };
 }
 
-function applyPrivacyHeaders(headers: Headers): Headers {
+function applyPrivacyHeaders(headers: Headers, cspOverride?: string): Headers {
   for (const [key, value] of Object.entries(STRICT_PRIVACY_HEADERS)) {
     headers.set(key, value);
+  }
+  if (cspOverride) {
+    headers.set("Content-Security-Policy", cspOverride);
   }
   return headers;
 }
 
-function buildOrchestrator(env: AppEnv): {
+async function buildOrchestrator(env: AppEnv): Promise<{
   repo: CondoRepository;
   analytics: AnalyticsService;
   adminAuth: AdminAuthService;
   orchestrator: BotOrchestrator;
-} {
+}> {
+  const [analyticsSalt, calendarSigningSecret, adminAuth] = await Promise.all([
+    resolveAnalyticsSalt(env),
+    resolveCalendarSigningSecret(env),
+    buildAdminAuth(env),
+  ]);
   const repo = new CondoRepository(env.DB);
-  const analytics = new AnalyticsService(env.DB, resolveAnalyticsSalt(env));
-  const adminAuth = buildAdminAuth(env);
+  const analytics = new AnalyticsService(env.DB, analyticsSalt);
   const llm = new FreeLLMRouter({
     geminiApiKey: env.GEMINI_API_KEY,
     geminiModel: env.GEMINI_MODEL,
@@ -231,7 +296,7 @@ function buildOrchestrator(env: AppEnv): {
       defaultReminderTime: env.DEFAULT_REMINDER_TIME || "09:00",
       publicBaseUrl: env.PUBLIC_BASE_URL || "http://localhost:8787",
       censusDmsPerTick: Math.max(1, Number.parseInt(env.CENSUS_DMS_PER_TICK || "3", 10) || 3),
-      calendarSigningSecret: resolveCalendarSigningSecret(env),
+      calendarSigningSecret,
     },
     analytics,
     adminAuth,
@@ -263,25 +328,48 @@ function resolveAdapter(channel: string, env: AppEnv): ChannelAdapter | null {
 
 const app = new Hono<{ Bindings: AppEnv }>();
 
+app.use("*", async (c, next) => {
+  await next();
+  if (!c.res.headers.has("X-Content-Type-Options")) {
+    c.res.headers.set("X-Content-Type-Options", "nosniff");
+  }
+  if (!c.res.headers.has("Strict-Transport-Security")) {
+    c.res.headers.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  }
+  if (!c.res.headers.has("Permissions-Policy")) {
+    c.res.headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  }
+});
+
 app.get("/health", async (c) => {
-  return c.json({
-    status: "ok",
-    service: "ecoturni-bot",
-    llmConfigured: Boolean(c.env.GEMINI_API_KEY || c.env.AI || c.env.OPENROUTER_API_KEY),
-    llmProviderOrder: parseProviderOrder(c.env.LLM_PROVIDER_ORDER),
-    geminiConfigured: Boolean(c.env.GEMINI_API_KEY),
-    openRouterConfigured: Boolean(c.env.OPENROUTER_API_KEY),
-    workersAi: Boolean(c.env.AI),
-    channels: {
-      whatsappBridge: Boolean(c.env.WHATSAPP_BRIDGE_URL && c.env.BRIDGE_SHARED_SECRET),
-      telegram: Boolean(c.env.TELEGRAM_BOT_TOKEN),
+  let dbOk = true;
+  try {
+    await c.env.DB.prepare("SELECT 1").first();
+  } catch {
+    dbOk = false;
+  }
+  return c.json(
+    {
+      status: dbOk ? "ok" : "degraded",
+      service: "ecoturni-bot",
+      db: dbOk,
+      llmConfigured: Boolean(c.env.GEMINI_API_KEY || c.env.AI || c.env.OPENROUTER_API_KEY),
+      llmProviderOrder: parseProviderOrder(c.env.LLM_PROVIDER_ORDER),
+      geminiConfigured: Boolean(c.env.GEMINI_API_KEY),
+      openRouterConfigured: Boolean(c.env.OPENROUTER_API_KEY),
+      workersAi: Boolean(c.env.AI),
+      channels: {
+        whatsappBridge: Boolean(c.env.WHATSAPP_BRIDGE_URL && c.env.BRIDGE_SHARED_SECRET),
+        telegram: Boolean(c.env.TELEGRAM_BOT_TOKEN),
+      },
     },
-  });
+    dbOk ? 200 : 503
+  );
 });
 
 // Passwordless one-time magic link confirmation screen (read-only so link-preview crawlers cannot burn the token)
 app.get("/admin/login", async (c) => {
-  const adminAuth = buildAdminAuth(c.env);
+  const adminAuth = await buildAdminAuth(c.env);
   if (!adminAuth.isConfigured()) {
     return new Response(
       "Accesso amministrativo Magic Link non configurato.",
@@ -316,7 +404,13 @@ app.get("/admin/login", async (c) => {
 
 // Passwordless one-time magic link redemption (only POST consumes the token atomically)
 app.post("/admin/login", async (c) => {
-  const adminAuth = buildAdminAuth(c.env);
+  if (!isSameOriginPost(c)) {
+    return new Response("Richiesta cross-origin rifiutata.", {
+      status: 403,
+      headers: applyPrivacyHeaders(new Headers({ "Content-Type": "text/plain; charset=utf-8" })),
+    });
+  }
+  const adminAuth = await buildAdminAuth(c.env);
   if (!adminAuth.isConfigured()) {
     return new Response(
       "Accesso amministrativo Magic Link non configurato.",
@@ -327,7 +421,7 @@ app.post("/admin/login", async (c) => {
     );
   }
 
-  const analytics = new AnalyticsService(c.env.DB, resolveAnalyticsSalt(c.env));
+  const analytics = new AnalyticsService(c.env.DB, await resolveAnalyticsSalt(c.env));
   const rawBody = await c.req.text();
   const formParams = new URLSearchParams(rawBody);
   const bodyToken = formParams.get("m")?.trim() ?? "";
@@ -375,7 +469,17 @@ app.post("/admin/login", async (c) => {
   return new Response(null, { status: 303, headers });
 });
 
-app.post("/admin/logout", async () => {
+app.post("/admin/logout", async (c) => {
+  if (!isSameOriginPost(c)) {
+    return new Response("Richiesta cross-origin rifiutata.", {
+      status: 403,
+      headers: applyPrivacyHeaders(new Headers({ "Content-Type": "text/plain; charset=utf-8" })),
+    });
+  }
+  const adminAuth = await buildAdminAuth(c.env);
+  const sessionCookie = readCookieValue(c.req.header("Cookie"), ADMIN_SESSION_COOKIE_NAME);
+  await adminAuth.revokeSessionCookie(sessionCookie);
+
   const headers = applyPrivacyHeaders(new Headers({ Location: "/admin/analytics" }));
   headers.append(
     "Set-Cookie",
@@ -389,14 +493,13 @@ app.post("/admin/logout", async () => {
 });
 
 app.get("/admin/whatsapp", async (c) => {
-  const adminAuth = buildAdminAuth(c.env);
+  const adminAuth = await buildAdminAuth(c.env);
   const auth = await authenticateAnalyticsRequest({
     env: c.env,
     adminAuth,
     authHeader: c.req.header("Authorization"),
     tokenHeader: c.req.header("X-Analytics-Token"),
     cookieHeader: c.req.header("Cookie"),
-    queryToken: c.req.query("token"),
   });
 
   if (auth.status === 503) {
@@ -409,10 +512,18 @@ app.get("/admin/whatsapp", async (c) => {
     );
   }
   if (auth.status === 401) {
-    return new Response(renderAnalyticsUnauthorizedHtml(), {
-      status: 401,
-      headers: applyPrivacyHeaders(new Headers({ "Content-Type": "text/html; charset=utf-8" })),
-    });
+    return new Response(
+      renderAnalyticsUnauthorizedHtml(
+        "Accesso richiesto per gestire WhatsApp Bridge. Invia /wa in chat privata al bot (da un account amministratore) per ricevere un link monouso."
+      ),
+      {
+        status: 401,
+        headers: applyPrivacyHeaders(
+          new Headers({ "Content-Type": "text/html; charset=utf-8" }),
+          WHATSAPP_ADMIN_CSP
+        ),
+      }
+    );
   }
 
   const bridge = resolveWhatsappBridge(c.env);
@@ -437,12 +548,21 @@ app.get("/admin/whatsapp", async (c) => {
 
   return new Response(html, {
     status: 200,
-    headers: applyPrivacyHeaders(new Headers({ "Content-Type": "text/html; charset=utf-8" })),
+    headers: applyPrivacyHeaders(
+      new Headers({ "Content-Type": "text/html; charset=utf-8" }),
+      WHATSAPP_ADMIN_CSP
+    ),
   });
 });
 
 app.post("/admin/whatsapp/qr", async (c) => {
-  const adminAuth = buildAdminAuth(c.env);
+  if (!isSameOriginPost(c)) {
+    return new Response("Richiesta cross-origin rifiutata.", {
+      status: 403,
+      headers: applyPrivacyHeaders(new Headers({ "Content-Type": "text/plain; charset=utf-8" })),
+    });
+  }
+  const adminAuth = await buildAdminAuth(c.env);
   const auth = await authenticateAnalyticsRequest({
     env: c.env,
     adminAuth,
@@ -475,7 +595,13 @@ app.post("/admin/whatsapp/qr", async (c) => {
 });
 
 app.post("/admin/whatsapp/pair-code", async (c) => {
-  const adminAuth = buildAdminAuth(c.env);
+  if (!isSameOriginPost(c)) {
+    return new Response("Richiesta cross-origin rifiutata.", {
+      status: 403,
+      headers: applyPrivacyHeaders(new Headers({ "Content-Type": "text/plain; charset=utf-8" })),
+    });
+  }
+  const adminAuth = await buildAdminAuth(c.env);
   const auth = await authenticateAnalyticsRequest({
     env: c.env,
     adminAuth,
@@ -523,7 +649,13 @@ app.post("/admin/whatsapp/pair-code", async (c) => {
 });
 
 app.post("/admin/whatsapp/logout", async (c) => {
-  const adminAuth = buildAdminAuth(c.env);
+  if (!isSameOriginPost(c)) {
+    return new Response("Richiesta cross-origin rifiutata.", {
+      status: 403,
+      headers: applyPrivacyHeaders(new Headers({ "Content-Type": "text/plain; charset=utf-8" })),
+    });
+  }
+  const adminAuth = await buildAdminAuth(c.env);
   const auth = await authenticateAnalyticsRequest({
     env: c.env,
     adminAuth,
@@ -555,14 +687,13 @@ app.post("/admin/whatsapp/logout", async (c) => {
 
 // Separate authenticated anonymous analytics & debugging dashboard
 app.get("/admin/analytics", async (c) => {
-  const adminAuth = buildAdminAuth(c.env);
+  const adminAuth = await buildAdminAuth(c.env);
   const auth = await authenticateAnalyticsRequest({
     env: c.env,
     adminAuth,
     authHeader: c.req.header("Authorization"),
     tokenHeader: c.req.header("X-Analytics-Token"),
     cookieHeader: c.req.header("Cookie"),
-    queryToken: c.req.query("token"),
   });
 
   if (auth.status === 503) {
@@ -582,19 +713,6 @@ app.get("/admin/analytics", async (c) => {
     });
   }
 
-  if (auth.status === 200 && auth.fromQuery) {
-    const cleanUrl = new URL(c.req.url);
-    cleanUrl.searchParams.delete("token");
-    const tokenVal = c.req.query("token")!.trim();
-    const headers = applyPrivacyHeaders(
-      new Headers({
-        Location: cleanUrl.pathname + cleanUrl.search,
-        "Set-Cookie": `ecoturni_analytics_token=${encodeURIComponent(tokenVal)}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=28800`,
-      })
-    );
-    return new Response(null, { status: 302, headers });
-  }
-
   const hoursRaw = Number.parseInt(c.req.query("hours") ?? "168", 10);
   const hours = Number.isFinite(hoursRaw) ? Math.min(8760, Math.max(1, hoursRaw)) : 168;
   const currentYear = new Date().getUTCFullYear();
@@ -607,7 +725,7 @@ app.get("/admin/analytics", async (c) => {
   const anonUserFilter = c.req.query("anon_user_id") || undefined;
   const anonGroupFilter = c.req.query("anon_group_id") || undefined;
 
-  const analytics = new AnalyticsService(c.env.DB, resolveAnalyticsSalt(c.env));
+  const analytics = new AnalyticsService(c.env.DB, await resolveAnalyticsSalt(c.env));
   const [data, annual] = await Promise.all([
     analytics.getDashboardData({
       hours,
@@ -640,14 +758,13 @@ app.get("/admin/analytics", async (c) => {
 });
 
 app.get("/api/analytics", async (c) => {
-  const adminAuth = buildAdminAuth(c.env);
+  const adminAuth = await buildAdminAuth(c.env);
   const auth = await authenticateAnalyticsRequest({
     env: c.env,
     adminAuth,
     authHeader: c.req.header("Authorization"),
     tokenHeader: c.req.header("X-Analytics-Token"),
     cookieHeader: c.req.header("Cookie"),
-    queryToken: c.req.query("token"),
   });
 
   if (auth.status === 503) {
@@ -668,7 +785,7 @@ app.get("/api/analytics", async (c) => {
   const limitRaw = Number.parseInt(c.req.query("limit") ?? "50", 10);
   const limit = Number.isFinite(limitRaw) ? Math.min(100, Math.max(1, limitRaw)) : 50;
 
-  const analytics = new AnalyticsService(c.env.DB, resolveAnalyticsSalt(c.env));
+  const analytics = new AnalyticsService(c.env.DB, await resolveAnalyticsSalt(c.env));
   const data = await analytics.getDashboardData({
     hours,
     status: c.req.query("status") || undefined,
@@ -686,14 +803,13 @@ app.get("/api/analytics", async (c) => {
 });
 
 app.get("/api/analytics/annual", async (c) => {
-  const adminAuth = buildAdminAuth(c.env);
+  const adminAuth = await buildAdminAuth(c.env);
   const auth = await authenticateAnalyticsRequest({
     env: c.env,
     adminAuth,
     authHeader: c.req.header("Authorization"),
     tokenHeader: c.req.header("X-Analytics-Token"),
     cookieHeader: c.req.header("Cookie"),
-    queryToken: c.req.query("token"),
   });
 
   if (auth.status === 503) {
@@ -714,7 +830,7 @@ app.get("/api/analytics/annual", async (c) => {
   const year =
     Number.isFinite(yearRaw) && yearRaw >= 2020 && yearRaw <= 2100 ? yearRaw : currentYear;
 
-  const analytics = new AnalyticsService(c.env.DB, resolveAnalyticsSalt(c.env));
+  const analytics = new AnalyticsService(c.env.DB, await resolveAnalyticsSalt(c.env));
   const report = await analytics.getAnnualAnalytics({ year });
 
   return new Response(JSON.stringify(report), {
@@ -724,14 +840,13 @@ app.get("/api/analytics/annual", async (c) => {
 });
 
 app.get("/api/analytics/export", async (c) => {
-  const adminAuth = buildAdminAuth(c.env);
+  const adminAuth = await buildAdminAuth(c.env);
   const auth = await authenticateAnalyticsRequest({
     env: c.env,
     adminAuth,
     authHeader: c.req.header("Authorization"),
     tokenHeader: c.req.header("X-Analytics-Token"),
     cookieHeader: c.req.header("Cookie"),
-    queryToken: c.req.query("token"),
   });
 
   if (auth.status === 503) {
@@ -757,8 +872,8 @@ app.get("/api/analytics/export", async (c) => {
     rawDataset === "rollups" || rawDataset === "snapshots" ? rawDataset : "all";
   const format = (c.req.query("format") ?? "json").toLowerCase() === "csv" ? "csv" : "json";
 
-  const analytics = new AnalyticsService(c.env.DB, resolveAnalyticsSalt(c.env));
-  const exportData = await analytics.exportAnnualDataset({ year });
+  const analytics = new AnalyticsService(c.env.DB, await resolveAnalyticsSalt(c.env));
+  const exportData = await analytics.exportAnnualDataset({ year, dataset });
 
   if (format === "csv") {
     const csvDataset = dataset === "snapshots" ? "snapshots" : "rollups";
@@ -799,7 +914,11 @@ app.get("/c/:tokenWithExt", async (c) => {
   const token = isIcs ? raw.slice(0, -4) : raw;
 
   const repo = new CondoRepository(c.env.DB);
-  const analytics = new AnalyticsService(c.env.DB, resolveAnalyticsSalt(c.env));
+  const [analyticsSalt, signingSecret] = await Promise.all([
+    resolveAnalyticsSalt(c.env),
+    resolveCalendarSigningSecret(c.env),
+  ]);
+  const analytics = new AnalyticsService(c.env.DB, analyticsSalt);
   const group = await repo.getGroupByPublicToken(token);
   if (!group) {
     await analytics.record({
@@ -815,7 +934,6 @@ app.get("/c/:tokenWithExt", async (c) => {
     });
   }
 
-  const signingSecret = resolveCalendarSigningSecret(c.env);
   if (isIcs) {
     const check = await verifyCalendarIcsAccess({
       group,
@@ -910,20 +1028,48 @@ app.get("/c/:tokenWithExt", async (c) => {
 
   return new Response(html, {
     status: 200,
-    headers: applyPrivacyHeaders(new Headers({ "Content-Type": "text/html; charset=utf-8" })),
+    headers: applyPrivacyHeaders(
+      new Headers({ "Content-Type": "text/html; charset=utf-8" }),
+      CALENDAR_HTML_CSP
+    ),
   });
 });
 
 // Generic signed webhook for WhatsApp Go Bridge (or any interchangeable channel bridge)
 app.post("/webhook/bridge/:channel", async (c) => {
   const channel = c.req.param("channel");
+  if (channel !== "whatsapp") {
+    return c.json({ error: "unsupported_channel" }, 404);
+  }
+  const contentLength = Number.parseInt(c.req.header("Content-Length") ?? "0", 10);
+  if (Number.isFinite(contentLength) && contentLength > 9_000_000) {
+    return c.json({ error: "payload_too_large" }, 413);
+  }
+
   const secret = c.env.BRIDGE_SHARED_SECRET ?? "";
   const rawBody = await c.req.text();
+  const tsHeader = c.req.header("X-EcoTurni-Timestamp");
+  const sigV2Header = c.req.header("X-EcoTurni-Signature-V2");
   const signature = c.req.header("X-EcoTurni-Signature");
 
-  const valid = await verifyHmacSha256(secret, rawBody, signature);
+  let valid = false;
+  if (tsHeader && sigV2Header) {
+    valid = await verifyCanonicalBridgePayload({
+      secret,
+      timestampHeader: tsHeader,
+      method: "POST",
+      path: new URL(c.req.url).pathname,
+      rawBody,
+      signatureHeader: sigV2Header,
+    });
+  } else if (c.env.BRIDGE_REQUIRE_V2_HMAC === "true") {
+    valid = false;
+  } else {
+    valid = await verifyHmacSha256(secret, rawBody, signature);
+  }
+
   if (!valid) {
-    const analytics = new AnalyticsService(c.env.DB, resolveAnalyticsSalt(c.env));
+    const analytics = new AnalyticsService(c.env.DB, await resolveAnalyticsSalt(c.env));
     await analytics.record({
       eventType: "webhook_error",
       channel,
@@ -946,9 +1092,13 @@ app.post("/webhook/bridge/:channel", async (c) => {
     );
   }
 
+  if (parsedEvent.channel !== channel) {
+    return c.json({ error: "channel_mismatch" }, 400);
+  }
+
   if (parsedEvent.type === "bridge_disconnected") {
-    const analytics = new AnalyticsService(c.env.DB, resolveAnalyticsSalt(c.env));
-    const adminAuth = buildAdminAuth(c.env);
+    const analytics = new AnalyticsService(c.env.DB, await resolveAnalyticsSalt(c.env));
+    const adminAuth = await buildAdminAuth(c.env);
     await analytics.record({
       eventType: "webhook_error",
       channel,
@@ -991,14 +1141,21 @@ app.post("/webhook/bridge/:channel", async (c) => {
     return c.json({ error: "adapter_not_configured", channel }, 503);
   }
 
-  const { analytics, orchestrator } = buildOrchestrator(c.env);
+  const { repo, analytics, orchestrator } = await buildOrchestrator(c.env);
+  const claimed = await repo.claimProcessedEvent(channel, parsedEvent.eventId);
+  if (!claimed) {
+    return c.json({ ok: true, duplicate: true }, 202);
+  }
+
   c.executionCtx.waitUntil(
     orchestrator.handleEvent(parsedEvent, adapter).catch(async (err) => {
+      const errorMsg = err instanceof Error ? err.message : String(err);
       const errorCode = sanitizeErrorCode(err);
       await analytics.record({
         eventType: "webhook_error",
         channel,
-        chatScope: "webhook",
+        chatScope: parsedEvent.type === "message" ? (parsedEvent.isGroup ? "group" : "dm") : "webhook",
+        rawUserId: parsedEvent.type === "message" ? parsedEvent.senderId : null,
         action: "bridge_event_processing_failed",
         status: errorCode === "timeout" ? "timeout" : "error",
         errorCode,
@@ -1010,6 +1167,20 @@ app.post("/webhook/bridge/:channel", async (c) => {
           error_code: errorCode,
         })
       );
+      if (parsedEvent.type === "message") {
+        const isTimeout =
+          (err instanceof Error &&
+            (err.name === "TimeoutError" || err.name === "AbortError")) ||
+          /timeout|aborted/i.test(errorMsg);
+        const userMessage = isTimeout
+          ? "⏱️ Il servizio AI ha impiegato troppo tempo a rispondere. Riprova tra qualche secondo!"
+          : errorMsg.includes("HTTP 429")
+            ? "⚠️ Limite temporaneo del servizio AI raggiunto. Riprova tra un minuto."
+            : "⚠️ Si è verificato un errore temporaneo nell'elaborazione della richiesta. Riprova tra poco.";
+        await adapter
+          .sendMessage({ chatId: parsedEvent.chatId, text: userMessage })
+          .catch(() => {});
+      }
     })
   );
 
@@ -1018,22 +1189,28 @@ app.post("/webhook/bridge/:channel", async (c) => {
 
 // Native 100% Serverless Telegram webhook
 app.post("/webhook/telegram", async (c) => {
-  const expectedSecret = c.env.TELEGRAM_WEBHOOK_SECRET ?? "";
+  const expectedSecret = c.env.TELEGRAM_WEBHOOK_SECRET?.trim() ?? "";
+  if (!expectedSecret) {
+    return c.json({ error: "telegram_webhook_secret_not_configured" }, 503);
+  }
   const providedSecret = c.req.header("X-Telegram-Bot-Api-Secret-Token") ?? "";
-  if (expectedSecret) {
-    const ok = await timingSafeStringEqual(providedSecret, expectedSecret);
-    if (!ok) {
-      const analytics = new AnalyticsService(c.env.DB, resolveAnalyticsSalt(c.env));
-      await analytics.record({
-        eventType: "webhook_error",
-        channel: "telegram",
-        chatScope: "webhook",
-        action: "invalid_telegram_secret",
-        status: "blocked",
-        errorCode: "http_401",
-      });
-      return c.json({ error: "unauthorized" }, 401);
-    }
+  const ok = await timingSafeStringEqual(providedSecret, expectedSecret);
+  if (!ok) {
+    const analytics = new AnalyticsService(c.env.DB, await resolveAnalyticsSalt(c.env));
+    await analytics.record({
+      eventType: "webhook_error",
+      channel: "telegram",
+      chatScope: "webhook",
+      action: "invalid_telegram_secret",
+      status: "blocked",
+      errorCode: "http_401",
+    });
+    return c.json({ error: "unauthorized" }, 401);
+  }
+
+  const contentLength = Number.parseInt(c.req.header("Content-Length") ?? "0", 10);
+  if (Number.isFinite(contentLength) && contentLength > 2_000_000) {
+    return c.json({ error: "payload_too_large" }, 413);
   }
 
   const adapter = resolveAdapter("telegram", c.env);
@@ -1041,14 +1218,29 @@ app.post("/webhook/telegram", async (c) => {
     return c.json({ error: "telegram_not_configured" }, 503);
   }
 
-  const body = await c.req.json();
-  const event = parseTelegramUpdate(body, c.env.TELEGRAM_BOT_USERNAME);
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid_json" }, 400);
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return c.json({ error: "invalid_payload" }, 400);
+  }
+  const update = body as TelegramUpdate;
+
+  const event = parseTelegramUpdate(update, c.env.TELEGRAM_BOT_USERNAME);
   if (!event) {
     return c.json({ ok: true, ignored: true });
   }
-  const mediaRef = extractTelegramMediaRef(body);
+  const mediaRef = extractTelegramMediaRef(update);
 
-  const { repo, analytics, orchestrator } = buildOrchestrator(c.env);
+  const { repo, analytics, orchestrator } = await buildOrchestrator(c.env);
+  const claimed = await repo.claimProcessedEvent("telegram", event.eventId);
+  if (!claimed) {
+    return c.json({ ok: true, duplicate: true });
+  }
+
   const processEvent = async () => {
     try {
       if (event.type === "message") {
@@ -1077,13 +1269,10 @@ app.post("/webhook/telegram", async (c) => {
                 .filter(Boolean)
                 .join(" ");
               const isRegulationPdf =
-                /^\/regolamento\b|\b(regolamento|dizionario|guida\s+(alla\s+)?differenziata|regole\s+(di\s+)?conferimento)\b/i.test(
-                  pdfHintText
-                );
+                /^\/regolamento\b/i.test(pdfHintText) || REGULATION_KEYWORD_RE.test(pdfHintText);
               const isImportCalendarPdf =
-                /^\/importa(?:_calendario)?\b|\b(importa|copia\s+(uguale|esatt\w*|quest\w*)?|turnazione\s+attuale|calendario\s+(esistente|condominiale|turni))\b/i.test(
-                  pdfHintText
-                );
+                /^\/importa(?:_calendario)?\b/i.test(pdfHintText) ||
+                IMPORT_CALENDAR_RE.test(pdfHintText);
               const ackText = isRegulationPdf
                 ? "⏳ Ho ricevuto il PDF, sto leggendo il regolamento comunale dei rifiuti (può richiedere 15–30 secondi)..."
                 : isImportCalendarPdf
@@ -1132,17 +1321,13 @@ app.post("/webhook/telegram", async (c) => {
           /timeout|aborted/i.test(errorMsg);
         if (isTimeout) {
           userMessage =
-            "⏱️ Il modello AI gratuito ha impiegato troppo tempo a rispondere. Riprova tra qualche secondo!";
-        } else if (errorMsg.includes("HTTP 402") || errorMsg.includes("prepayment credits")) {
-          userMessage = errorMsg.includes("OpenRouter")
-            ? "⚠️ Errore AI (OpenRouter HTTP 402): crediti insufficienti o funzione a pagamento richiesta su OpenRouter."
-            : "⚠️ Errore AI (Gemini HTTP 402): i crediti prepagati del progetto Google AI Studio risultano esauriti. Per usare il piano gratuito disattiva la fatturazione sul progetto AI Studio (o usa una chiave di un progetto Free Tier) oppure aggiungi OPENROUTER_API_KEY gratuito su Cloudflare.";
+            "⏱️ Il servizio AI ha impiegato troppo tempo a rispondere. Riprova tra qualche secondo!";
         } else if (errorMsg.includes("HTTP 429")) {
           userMessage =
-            "⚠️ Limite temporaneo del modello AI raggiunto (429). Riprova tra un minuto.";
+            "⚠️ Limite temporaneo del servizio AI raggiunto. Riprova tra un minuto.";
         } else {
           userMessage =
-            "⚠️ Si è verificato un errore temporaneo nell'elaborazione della richiesta AI. Riprova tra poco.";
+            "⚠️ Si è verificato un errore temporaneo nell'elaborazione della richiesta. Riprova tra poco.";
         }
         await adapter
           .sendMessage({ chatId: event.chatId, text: userMessage })
@@ -1151,12 +1336,7 @@ app.post("/webhook/telegram", async (c) => {
     }
   };
 
-  if (mediaRef?.kind === "document") {
-    await processEvent();
-  } else {
-    c.executionCtx.waitUntil(processEvent());
-  }
-
+  c.executionCtx.waitUntil(processEvent());
   return c.json({ ok: true });
 });
 
@@ -1208,20 +1388,35 @@ async function syncTelegramWebhook(
   };
 }
 
-// Idempotent Telegram webhook registration (bootstrap-only without secret header; force-update with valid secret header)
+// Authenticated Telegram webhook registration (valid webhook secret header or admin auth required)
 app.post("/admin/telegram/sync-webhook", async (c) => {
   const providedSecret = c.req.header("X-Telegram-Bot-Api-Secret-Token") ?? "";
-  const expectedSecret = c.env.TELEGRAM_WEBHOOK_SECRET ?? "";
+  const expectedSecret = c.env.TELEGRAM_WEBHOOK_SECRET?.trim() ?? "";
+  let authorized = false;
   let force = false;
 
-  if (providedSecret) {
-    const ok =
-      Boolean(expectedSecret) &&
-      (await timingSafeStringEqual(providedSecret, expectedSecret));
-    if (!ok) {
-      return c.json({ error: "unauthorized" }, 401);
+  if (providedSecret && expectedSecret) {
+    authorized = await timingSafeStringEqual(providedSecret, expectedSecret);
+    force = authorized;
+  }
+
+  if (!authorized) {
+    const adminAuth = await buildAdminAuth(c.env);
+    const adminCheck = await authenticateAnalyticsRequest({
+      env: c.env,
+      adminAuth,
+      authHeader: c.req.header("Authorization"),
+      tokenHeader: c.req.header("X-Analytics-Token"),
+      cookieHeader: c.req.header("Cookie"),
+    });
+    if (adminCheck.status === 200) {
+      authorized = true;
+      force = c.req.query("force") === "true";
     }
-    force = true;
+  }
+
+  if (!authorized) {
+    return c.json({ error: "unauthorized" }, 401);
   }
 
   const result = await syncTelegramWebhook(c.env, { force });
@@ -1229,11 +1424,12 @@ app.post("/admin/telegram/sync-webhook", async (c) => {
 });
 
 app.onError((err, c) => {
+  const safePath = new URL(c.req.url).pathname.replace(/^\/c\/[^/]+/, "/c/[redacted]");
   console.error(
     JSON.stringify({
       message: "unhandled_worker_error",
-      path: new URL(c.req.url).pathname,
-      error: err.message,
+      path: safePath,
+      error_code: sanitizeErrorCode(err),
     })
   );
   return c.json({ error: "internal_server_error" }, 500);
@@ -1250,10 +1446,14 @@ export default {
     ctx: ExecutionContext
   ): Promise<void> {
     const appEnv = env as AppEnv;
-    const { orchestrator } = buildOrchestrator(appEnv);
+    const { orchestrator } = await buildOrchestrator(appEnv);
     ctx.waitUntil(
       (async () => {
+        const now = new Date();
+        const shouldSyncWebhook =
+          now.getUTCHours() % 6 === 0 && now.getUTCMinutes() < 15;
         if (
+          shouldSyncWebhook &&
           appEnv.TELEGRAM_BOT_TOKEN &&
           appEnv.TELEGRAM_WEBHOOK_SECRET &&
           appEnv.PUBLIC_BASE_URL?.startsWith("https://")
@@ -1271,7 +1471,7 @@ export default {
             console.error(
               JSON.stringify({
                 message: "telegram_webhook_sync_failed",
-                error: err instanceof Error ? err.message : String(err),
+                error_code: sanitizeErrorCode(err),
               })
             );
           }
@@ -1285,7 +1485,7 @@ export default {
         console.error(
           JSON.stringify({
             message: "cron_tick_failed",
-            error: err instanceof Error ? err.message : String(err),
+            error_code: sanitizeErrorCode(err),
           })
         );
       })

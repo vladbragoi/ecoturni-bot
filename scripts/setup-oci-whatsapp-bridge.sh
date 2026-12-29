@@ -45,9 +45,16 @@ fi
 apt-get update -y
 apt-get install -y ca-certificates curl git openssl
 
-echo "[setup] 2/5: Installazione Docker + Compose plugin..."
+echo "[setup] 2/5: Installazione Docker + Compose plugin (repository ufficiale firmato)..."
 if ! command -v docker >/dev/null 2>&1; then
-  curl -fsSL https://get.docker.com | sh
+  install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+  chmod a+r /etc/apt/keyrings/docker.asc
+  ARCH="$(dpkg --print-architecture)"
+  CODENAME="$(. /etc/os-release && echo "${UBUNTU_CODENAME:-$VERSION_CODENAME}")"
+  echo "deb [arch=${ARCH} signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu ${CODENAME} stable" > /etc/apt/sources.list.d/docker.list
+  apt-get update -y
+  apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
   systemctl enable --now docker
 fi
 
@@ -98,10 +105,16 @@ if [ "$EXPOSURE_MODE" = "caddy" ]; then
     echo "[setup] ERRORE: impossibile rilevare l'IP pubblico; specifica BRIDGE_DOMAIN."
     exit 1
   fi
-  # Open TCP 80/443 in local iptables (Oracle Ubuntu images block them by default)
+  # Open TCP 80/443 in local iptables before the first REJECT rule (dynamic index)
   if command -v iptables >/dev/null 2>&1; then
-    iptables -C INPUT -p tcp --dport 80 -j ACCEPT 2>/dev/null || iptables -I INPUT 6 -m state --state NEW -p tcp --dport 80 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport 80 -j ACCEPT
-    iptables -C INPUT -p tcp --dport 443 -j ACCEPT 2>/dev/null || iptables -I INPUT 6 -m state --state NEW -p tcp --dport 443 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport 443 -j ACCEPT
+    REJECT_LINE="$(iptables -L INPUT --line-numbers -n | awk '/REJECT/ {print $1; exit}' || true)"
+    INSERT_POS="${REJECT_LINE:-1}"
+    for port in 80 443; do
+      if ! iptables -C INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null; then
+        iptables -I INPUT "$INSERT_POS" -m state --state NEW -p tcp --dport "$port" -j ACCEPT 2>/dev/null || \
+          iptables -I INPUT 1 -p tcp --dport "$port" -j ACCEPT
+      fi
+    done
     if command -v netfilter-persistent >/dev/null 2>&1; then
       netfilter-persistent save || true
     fi
@@ -132,6 +145,8 @@ if [ -z "$BRIDGE_SHARED_SECRET" ]; then
 fi
 
 cd "$APP_DIR/whatsapp-bridge"
+mkdir -p data
+chown -R 10001:10001 data 2>/dev/null || true
 cat > .env <<EOF
 LISTEN_ADDR=:8090
 DATA_DIR=/data
@@ -168,6 +183,7 @@ if [ "$GENERATED_SECRET" = true ]; then
 fi
 
 echo ""
-echo " 📱 Per collegare WhatsApp la prima volta (scansione QR code):"
-echo "    sudo docker logs -f ecoturni-whatsapp-bridge"
+echo " 📱 Per collegare WhatsApp la prima volta (zero QR nei log):"
+echo "    Invia /wa in chat privata Telegram al bot da un account admin"
+echo "    e apri il link monouso /admin/whatsapp (QR SVG o codice 8 cifre)."
 echo "=================================================================="

@@ -50,21 +50,29 @@ func (c *mediaCache) evictLocked(now time.Time) {
 	if len(c.entries) == 0 {
 		return
 	}
-	kept := c.entries[:0]
+	writeIdx := 0
 	total := 0
 	for _, entry := range c.entries {
 		if now.Sub(entry.createdAt) >= c.ttl {
 			continue
 		}
-		kept = append(kept, entry)
+		c.entries[writeIdx] = entry
+		writeIdx++
 		total += entry.rawBytes
 	}
-	c.entries = kept
+	clear(c.entries[writeIdx:])
+	c.entries = c.entries[:writeIdx]
 	c.totalBytes = total
 
-	for len(c.entries) > 0 && (len(c.entries) > c.maxItems || c.totalBytes > c.maxBytes) {
-		c.totalBytes -= c.entries[0].rawBytes
-		c.entries = c.entries[1:]
+	dropCount := 0
+	for dropCount < len(c.entries) && (len(c.entries)-dropCount > c.maxItems || c.totalBytes > c.maxBytes) {
+		c.totalBytes -= c.entries[dropCount].rawBytes
+		dropCount++
+	}
+	if dropCount > 0 {
+		remaining := copy(c.entries, c.entries[dropCount:])
+		clear(c.entries[remaining:])
+		c.entries = c.entries[:remaining]
 	}
 }
 
@@ -80,11 +88,13 @@ func (c *mediaCache) put(chatID, stanzaID string, att *MediaAttachment, rawBytes
 	defer c.mu.Unlock()
 
 	key := mediaCacheKey(chatID, stanzaID)
-	// Remove duplicate key if already present
+	// Remove duplicate key if already present without retaining tail reference
 	for i, entry := range c.entries {
 		if entry.key == key {
 			c.totalBytes -= entry.rawBytes
-			c.entries = append(c.entries[:i], c.entries[i+1:]...)
+			copy(c.entries[i:], c.entries[i+1:])
+			c.entries[len(c.entries)-1] = cachedMediaEntry{}
+			c.entries = c.entries[:len(c.entries)-1]
 			break
 		}
 	}
