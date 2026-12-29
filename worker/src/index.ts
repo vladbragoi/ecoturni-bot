@@ -56,6 +56,12 @@ import {
   CALENDAR_PRINT_SCRIPT_CSP_HASH,
   renderCalendarHtml,
 } from "./web/calendarPage.js";
+import {
+  AMIA_PRESENTATION_FILENAME,
+  AMIA_PRESENTATION_HTML,
+  AMIA_PRESENTATION_SCRIPT_CSP_HASH,
+  renderAmiaPresentationAdminHtml,
+} from "./web/amiaPresentationDeck.js";
 import { renderWhatsappAdminPageHtml } from "./web/whatsappAdminPage.js";
 
 /** Runtime secrets and optional bindings configured via Wrangler (never stored in plain text for secrets). */
@@ -89,6 +95,7 @@ const DEFAULT_STRICT_CSP =
 const CALENDAR_HTML_CSP = `default-src 'none'; base-uri 'none'; style-src 'unsafe-inline'; script-src ${CALENDAR_PRINT_SCRIPT_CSP_HASH}; img-src data:; form-action 'self'; frame-ancestors 'none'`;
 const WHATSAPP_ADMIN_CSP =
   "default-src 'none'; base-uri 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; frame-ancestors 'none'";
+const PRESENTATION_HTML_CSP = `default-src 'none'; base-uri 'none'; style-src 'unsafe-inline'; script-src ${AMIA_PRESENTATION_SCRIPT_CSP_HASH}; img-src data:; form-action 'self'; frame-ancestors 'none'`;
 
 const STRICT_PRIVACY_HEADERS: Record<string, string> = {
   "Cache-Control": "private, no-store",
@@ -684,6 +691,74 @@ app.post("/admin/whatsapp/logout", async (c) => {
     headers: applyPrivacyHeaders(new Headers({ Location: target })),
   });
 });
+
+async function handleAdminPresentation(
+  c: {
+    env: AppEnv;
+    req: {
+      header: (name: string) => string | undefined;
+      query: (name: string) => string | undefined;
+    };
+  },
+  forceDownload: boolean
+): Promise<Response> {
+  const adminAuth = await buildAdminAuth(c.env);
+  const auth = await authenticateAnalyticsRequest({
+    env: c.env,
+    adminAuth,
+    authHeader: c.req.header("Authorization"),
+    tokenHeader: c.req.header("X-Analytics-Token"),
+    cookieHeader: c.req.header("Cookie"),
+  });
+
+  if (auth.status === 503) {
+    return new Response(
+      "Accesso amministrativo non configurato: imposta ADMIN_TELEGRAM_USER_IDS oppure ANALYTICS_DASHBOARD_TOKEN.",
+      {
+        status: 503,
+        headers: applyPrivacyHeaders(new Headers({ "Content-Type": "text/plain; charset=utf-8" })),
+      }
+    );
+  }
+  if (auth.status === 401) {
+    return new Response(
+      renderAnalyticsUnauthorizedHtml(
+        "Accesso richiesto per aprire la Presentazione AMIA Verona. Scrivi /admin in chat privata al bot (da un account amministratore) per ricevere un link monouso."
+      ),
+      {
+        status: 401,
+        headers: applyPrivacyHeaders(new Headers({ "Content-Type": "text/html; charset=utf-8" })),
+      }
+    );
+  }
+
+  const downloadParam = (c.req.query("download") ?? "").trim().toLowerCase();
+  const asAttachment = forceDownload || downloadParam === "1" || downloadParam === "true";
+
+  if (asAttachment) {
+    return new Response(AMIA_PRESENTATION_HTML, {
+      status: 200,
+      headers: applyPrivacyHeaders(
+        new Headers({
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Disposition": `attachment; filename="${AMIA_PRESENTATION_FILENAME}"`,
+        }),
+        PRESENTATION_HTML_CSP
+      ),
+    });
+  }
+
+  return new Response(renderAmiaPresentationAdminHtml(), {
+    status: 200,
+    headers: applyPrivacyHeaders(
+      new Headers({ "Content-Type": "text/html; charset=utf-8" }),
+      PRESENTATION_HTML_CSP
+    ),
+  });
+}
+
+app.get("/admin/presentation", (c) => handleAdminPresentation(c, false));
+app.get("/admin/presentation/download", (c) => handleAdminPresentation(c, true));
 
 // Separate authenticated anonymous analytics & debugging dashboard
 app.get("/admin/analytics", async (c) => {

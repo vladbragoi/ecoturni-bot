@@ -284,6 +284,8 @@ export function renderWhatsappAdminPageHtml(params: {
         <a class="pill" href="/admin/analytics">📊 Analytics</a>
         <a class="pill active" href="/admin/whatsapp">📱 WhatsApp Bridge</a>
         <a class="pill" href="/admin/whatsapp">🔄 Aggiorna stato</a>
+        <a class="pill" href="/admin/presentation">📑 Presentazione AMIA</a>
+        <a class="pill" href="/admin/presentation/download" download="ecoturni-amia-verona-presentazione.html">⬇ Scarica HTML</a>
         <form method="post" action="/admin/logout" style="display:inline;margin-inline-start:auto;">
           <button type="submit" class="pill">Esci</button>
         </form>

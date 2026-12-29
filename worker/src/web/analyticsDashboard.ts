@@ -698,6 +698,8 @@ export function renderAnalyticsDashboardHtml(params: {
         <span class="pill-sep">|</span>
         <a class="pill" href="${escapeHtml(apiUrl)}">JSON API</a>
         <a class="pill" href="/admin/whatsapp">📱 WhatsApp Bridge</a>
+        <a class="pill" href="/admin/presentation">📑 Presentazione AMIA</a>
+        <a class="pill" href="/admin/presentation/download" download="ecoturni-amia-verona-presentazione.html">⬇ Scarica HTML</a>
         ${activeChips.join("")}
         <form method="post" action="/admin/logout" style="display:inline;margin-inline-start:auto;">
           <button type="submit" class="pill" style="cursor:pointer;">Esci</button>
@@ -986,17 +988,22 @@ export function renderAnalyticsUnauthorizedHtml(customMessage?: string): string 
 
 export function renderAdminMagicLoginConfirmHtml(
   token: string,
-  nextPath?: "/admin/analytics" | "/admin/whatsapp"
+  nextPath?: "/admin/analytics" | "/admin/whatsapp" | "/admin/presentation"
 ): string {
-  const safeNext = nextPath === "/admin/whatsapp" ? "/admin/whatsapp" : "/admin/analytics";
+  const safeNext =
+    nextPath === "/admin/whatsapp" || nextPath === "/admin/presentation"
+      ? nextPath
+      : "/admin/analytics";
   const targetLabel =
     safeNext === "/admin/whatsapp"
       ? "la Dashboard WhatsApp Bridge"
-      : "la Dashboard Analytics";
+      : safeNext === "/admin/presentation"
+        ? "la Presentazione AMIA Verona"
+        : "la Dashboard Analytics";
   const hiddenNext =
-    safeNext === "/admin/whatsapp"
-      ? `<input type="hidden" name="next" value="/admin/whatsapp" />`
-      : "";
+    safeNext === "/admin/analytics"
+      ? ""
+      : `<input type="hidden" name="next" value="${safeNext}" />`;
   return `<!DOCTYPE html>
 <html lang="it">
 <head>

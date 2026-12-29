@@ -1,3 +1,7 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   deriveDomainSecret,
@@ -8,10 +12,18 @@ import {
 import { CondoRepository } from "../src/db/repository.js";
 import worker from "../src/index.js";
 import { AdminAuthService } from "../src/services/adminAuth.js";
+import {
+  AMIA_PRESENTATION_FILENAME,
+  AMIA_PRESENTATION_HTML,
+  AMIA_PRESENTATION_SCRIPT_CSP_HASH,
+  renderAmiaPresentationAdminHtml,
+} from "../src/web/amiaPresentationDeck.js";
 import { verifyCalendarWebAccess } from "../src/web/calendarAuth.js";
 import { buildSignedCalendarUrls } from "../src/web/calendarAuth.js";
 import { CALENDAR_PRINT_SCRIPT_CSP_HASH } from "../src/web/calendarPage.js";
 import { createTestD1 } from "./helpers/d1.js";
+
+const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 
 function makeCtx(): { ctx: ExecutionContext; pending: Promise<unknown>[] } {
   const pending: Promise<unknown>[] = [];
@@ -137,6 +149,8 @@ describe("Security, Webhooks & Hardening", () => {
     for (const path of [
       "/admin/analytics?token=dash-token-789",
       "/admin/whatsapp?token=dash-token-789",
+      "/admin/presentation?token=dash-token-789",
+      "/admin/presentation/download?token=dash-token-789",
       "/api/analytics?token=dash-token-789",
       "/api/analytics/annual?token=dash-token-789",
       "/api/analytics/export?token=dash-token-789",
@@ -406,5 +420,127 @@ describe("Security, Webhooks & Hardening", () => {
       `script-src ${CALENDAR_PRINT_SCRIPT_CSP_HASH}`
     );
     expect(calRes.headers.get("Content-Security-Policy")).toContain("base-uri 'none'");
+  });
+
+  it("keeps AMIA presentation deck synced offline, enforces auth & CSP hash, supports magic-link redirect, and serves downloadable HTML", async () => {
+    // 1. Byte-for-byte sync with docs/amia-presentation-deck.html and zero external URLs
+    const diskHtml = readFileSync(
+      resolve(TEST_DIR, "../../docs/amia-presentation-deck.html"),
+      "utf8"
+    );
+    expect(AMIA_PRESENTATION_HTML).toBe(diskHtml);
+    expect(AMIA_PRESENTATION_HTML).not.toMatch(/https?:\/\//i);
+
+    // 2. Exact CSP script hash against admin viewer variant (exactly 1 inline <script>)
+    const adminVariant = renderAmiaPresentationAdminHtml();
+    const scripts = [...adminVariant.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)];
+    expect(scripts).toHaveLength(1);
+    const computedHash = `'sha256-${createHash("sha256").update(scripts[0]![1]!, "utf8").digest("base64")}'`;
+    expect(computedHash).toBe(AMIA_PRESENTATION_SCRIPT_CSP_HASH);
+
+    const { env, db } = makeEnv();
+    const { ctx } = makeCtx();
+
+    // 3. Unauthenticated access returns 401 on both inline view and download
+    const unauthView = await worker.fetch(
+      new Request("https://ecoturni.example.com/admin/presentation"),
+      env,
+      ctx
+    );
+    expect(unauthView.status).toBe(401);
+    const unauthDownload = await worker.fetch(
+      new Request("https://ecoturni.example.com/admin/presentation/download"),
+      env,
+      ctx
+    );
+    expect(unauthDownload.status).toBe(401);
+
+    // 4. Magic link with redirectPath: "/admin/presentation" confirms and redirects cleanly
+    const adminAuth = new AdminAuthService(db, {
+      publicBaseUrl: "https://ecoturni.example.com",
+      sessionSecret: "session-secret-xyz",
+      analyticsSalt: "salt-abc",
+      allowlist: { telegramUserIds: ["42"], telegramUsernames: [], whatsappNumbers: [] },
+    });
+    const link = await adminAuth.issueMagicLink({
+      channel: "telegram",
+      senderId: "42",
+      redirectPath: "/admin/presentation",
+    });
+    const token = new URL(link.url).searchParams.get("m")!;
+
+    const confirmGet = await worker.fetch(new Request(link.url), env, ctx);
+    expect(confirmGet.status).toBe(200);
+    expect(await confirmGet.text()).toContain('name="next" value="/admin/presentation"');
+
+    const loginRes = await worker.fetch(
+      new Request("https://ecoturni.example.com/admin/login", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Origin: "https://ecoturni.example.com",
+        },
+        body: new URLSearchParams({ m: token, next: "/admin/presentation" }).toString(),
+      }),
+      env,
+      ctx
+    );
+    expect(loginRes.status).toBe(303);
+    expect(loginRes.headers.get("Location")).toBe("/admin/presentation");
+    const sessionCookie = loginRes.headers.get("Set-Cookie")!.split(";")[0]!;
+
+    // 5. Both /admin/analytics and /admin/whatsapp expose view and download links
+    for (const adminPath of ["/admin/analytics", "/admin/whatsapp"]) {
+      const pageRes = await worker.fetch(
+        new Request(`https://ecoturni.example.com${adminPath}`, {
+          headers: { Cookie: sessionCookie },
+        }),
+        env,
+        ctx
+      );
+      expect(pageRes.status).toBe(200);
+      const html = await pageRes.text();
+      expect(html).toContain('href="/admin/presentation"');
+      expect(html).toContain('href="/admin/presentation/download"');
+    }
+
+    // 6. Authenticated GET /admin/presentation serves admin viewer with strict privacy & CSP headers
+    const viewRes = await worker.fetch(
+      new Request("https://ecoturni.example.com/admin/presentation", {
+        headers: { Cookie: sessionCookie },
+      }),
+      env,
+      ctx
+    );
+    expect(viewRes.status).toBe(200);
+    expect(viewRes.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(viewRes.headers.get("X-Robots-Tag")).toContain("noindex");
+    expect(viewRes.headers.get("Content-Security-Policy")).toContain(
+      `script-src ${AMIA_PRESENTATION_SCRIPT_CSP_HASH}`
+    );
+    const viewHtml = await viewRes.text();
+    expect(viewHtml).toContain('href="/admin/analytics"');
+    expect(viewHtml).toContain('href="/admin/presentation/download"');
+    expect(viewHtml).toContain('data-slide="10"');
+    expect(viewHtml).toContain('<meta name="robots" content="noindex, nofollow" />');
+
+    // 7. Authenticated download routes return the pure standalone offline HTML attachment
+    for (const dlPath of ["/admin/presentation/download", "/admin/presentation?download=1"]) {
+      const dlRes = await worker.fetch(
+        new Request(`https://ecoturni.example.com${dlPath}`, {
+          headers: { Cookie: sessionCookie },
+        }),
+        env,
+        ctx
+      );
+      expect(dlRes.status).toBe(200);
+      expect(dlRes.headers.get("Cache-Control")).toBe("private, no-store");
+      expect(dlRes.headers.get("Content-Disposition")).toBe(
+        `attachment; filename="${AMIA_PRESENTATION_FILENAME}"`
+      );
+      const dlBody = await dlRes.text();
+      expect(dlBody).toBe(AMIA_PRESENTATION_HTML);
+      expect(dlBody).not.toContain('href="/admin/analytics"');
+    }
   });
 });

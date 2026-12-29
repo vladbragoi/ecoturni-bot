@@ -146,11 +146,12 @@ export interface AdminAuthConfig {
   sessionTtlSeconds?: number;
 }
 
-export type AdminRedirectPath = "/admin/analytics" | "/admin/whatsapp";
+export type AdminRedirectPath = "/admin/analytics" | "/admin/whatsapp" | "/admin/presentation";
 
 export function sanitizeAdminRedirectPath(raw?: string | null): AdminRedirectPath {
   const trimmed = (raw ?? "").trim();
   if (trimmed === "/admin/whatsapp") return "/admin/whatsapp";
+  if (trimmed === "/admin/presentation") return "/admin/presentation";
   return "/admin/analytics";
 }
 
