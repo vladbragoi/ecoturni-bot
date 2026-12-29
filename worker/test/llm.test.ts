@@ -1596,4 +1596,49 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(runMock).toHaveBeenCalledTimes(3);
   });
+
+  it("prioritizes Workers AI before OpenRouter when configured and skips OpenRouter retry when remaining deadline is < 4s", async () => {
+    const fetchMock = vi.fn(async () => {
+      throw Object.assign(new Error("The operation was aborted due to timeout"), {
+        name: "TimeoutError",
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const runMock = vi.fn(async () => {
+      // Simulate Workers AI consuming almost the entire 42s image deadline
+      vi.setSystemTime(Date.now() + 39_500);
+      throw new Error("Workers AI failed");
+    });
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-29T19:00:00Z"));
+      const router = new FreeLLMRouter({
+        workersAi: { run: runMock },
+        openRouterApiKey: "test-openrouter-key",
+        providerOrder: ["workers_ai", "openrouter"],
+      });
+
+      await expect(
+        router.classifyWasteItem({
+          queryText: "Dove le butto?",
+          municipality: "Verona (AMIA)",
+          wasteRulesText: null,
+          media: {
+            kind: "image",
+            mimeType: "image/jpeg",
+            dataBase64: "AQID",
+            filename: "photo.jpg",
+          },
+        })
+      ).rejects.toThrow();
+
+      // Workers AI tried both image models first; OpenRouter tried only once (no retry with < 4s left)
+      expect(runMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

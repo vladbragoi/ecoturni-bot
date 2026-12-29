@@ -662,10 +662,10 @@ export class FreeLLMRouter implements LLMClient {
               : 20_000
           : params.media?.kind === "image"
             ? params.hasFallback
-              ? 8_000
+              ? 10_000
               : useEnhancedOptions
-                ? 10_000
-                : 8_000
+                ? 14_000
+                : 10_000
             : effectiveMaxTokens >= 3000
               ? params.hasFallback
                 ? 12_000
@@ -714,7 +714,8 @@ export class FreeLLMRouter implements LLMClient {
           (err instanceof Error &&
             (err.name === "TimeoutError" || err.name === "AbortError")) ||
           /timeout|aborted/i.test(String(err));
-        if (!params.hasFallback && useEnhancedOptions && isTimeout) {
+        const enoughBudgetForRetry = !params.deadlineMs || params.deadlineMs - Date.now() >= 4_000;
+        if (!params.hasFallback && useEnhancedOptions && isTimeout && enoughBudgetForRetry) {
           console.warn(
             JSON.stringify({
               message: "openrouter_retry_timeout",
@@ -806,10 +807,10 @@ export class FreeLLMRouter implements LLMClient {
       ? [...new Set([this.workersAiModel, this.workersAiFallbackModel])]
       : [...new Set([this.workersAiTextModel, this.workersAiFallbackModel])];
     const timeoutsMs = isImage
-      ? [11_000, 8_000]
+      ? [20_000, 14_000]
       : (params.maxTokens ?? 2048) >= 3000
         ? [18_000, 14_000]
-        : [10_000, 8_000];
+        : [12_000, 9_000];
     let lastError: unknown;
 
     for (let i = 0; i < models.length; i++) {
@@ -979,7 +980,8 @@ export class FreeLLMRouter implements LLMClient {
 
     const operation = params.operation ?? "llm_generate";
     const isDocument = params.media?.kind === "document";
-    const deadlineMs = Date.now() + (isDocument ? 45_000 : 22_000);
+    const isImage = params.media?.kind === "image";
+    const deadlineMs = Date.now() + (isDocument ? 45_000 : isImage ? 42_000 : 24_000);
     let effectivePrompt = params.prompt;
     let effectiveMedia = params.media;
 

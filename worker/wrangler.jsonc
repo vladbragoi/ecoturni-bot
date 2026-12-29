@@ -34,7 +34,7 @@
     "DEFAULT_REMINDER_TIME": "09:00",
     "GEMINI_MODEL": "gemini-helium",
     "OPENROUTER_MODEL": "openrouter/free",
-    "LLM_PROVIDER_ORDER": "openrouter,workers_ai",
+    "LLM_PROVIDER_ORDER": "workers_ai,openrouter",
     "WORKERS_AI_MODEL": "@cf/google/gemma-4-26b-a4b-it",
     "WORKERS_AI_TEXT_MODEL": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
     "WORKERS_AI_FALLBACK_MODEL": "@cf/meta/llama-4-scout-17b-16e-instruct",

@@ -441,9 +441,11 @@ func (b *Bridge) forwardIncomingMessage(evt *events.Message) {
 		if fileLen := msg.ImageMessage.GetFileLength(); fileLen > maxImageBytes {
 			log.Printf("[bridge] image pre-download cap exceeded (%d bytes)", fileLen)
 		} else if data, ok := b.downloadWithBounds(msg.ImageMessage, maxImageBytes); ok {
+			mime := defaultIfEmpty(msg.ImageMessage.GetMimetype(), "image/jpeg")
+			data, mime = optimizeImageForLLM(data, mime)
 			media = &MediaAttachment{
 				Kind:       "image",
-				MimeType:   defaultIfEmpty(msg.ImageMessage.GetMimetype(), "image/jpeg"),
+				MimeType:   mime,
 				DataBase64: base64.StdEncoding.EncodeToString(data),
 			}
 			mediaRawBytes = len(data)
@@ -479,9 +481,11 @@ func (b *Bridge) forwardIncomingMessage(evt *events.Message) {
 				if quotedImg := quoted.GetImageMessage(); quotedImg != nil {
 					if canDownloadQuotedImage(quotedImg) && quotedImg.GetFileLength() <= maxImageBytes {
 						if data, ok := b.downloadWithBounds(quotedImg, maxImageBytes); ok {
+							mime := defaultIfEmpty(quotedImg.GetMimetype(), "image/jpeg")
+							data, mime = optimizeImageForLLM(data, mime)
 							media = &MediaAttachment{
 								Kind:       "image",
-								MimeType:   defaultIfEmpty(quotedImg.GetMimetype(), "image/jpeg"),
+								MimeType:   mime,
 								DataBase64: base64.StdEncoding.EncodeToString(data),
 							}
 						}
