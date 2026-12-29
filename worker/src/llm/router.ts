@@ -425,8 +425,12 @@ function extractWorkersAiContent(result: unknown): string {
     response?: unknown;
   };
   const choiceContent = extractOpenRouterContent(record.choices?.[0]?.message?.content);
-  if (choiceContent) return choiceContent;
-  if (typeof record.response === "string") return record.response.trim();
+  if (choiceContent) {
+    return choiceContent.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+  }
+  if (typeof record.response === "string") {
+    return record.response.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+  }
   if (record.response && typeof record.response === "object") {
     return JSON.stringify(record.response);
   }
@@ -656,16 +660,16 @@ export class FreeLLMRouter implements LLMClient {
       const baseTimeoutMs =
         params.media?.kind === "document"
           ? params.hasFallback
-            ? 15_000
+            ? 12_000
             : useEnhancedOptions
-              ? 25_000
-              : 20_000
+              ? 16_000
+              : 12_000
           : params.media?.kind === "image"
             ? params.hasFallback
-              ? 10_000
+              ? 8_000
               : useEnhancedOptions
-                ? 14_000
-                : 10_000
+                ? 9_000
+                : 7_000
             : effectiveMaxTokens >= 3000
               ? params.hasFallback
                 ? 12_000
@@ -807,10 +811,10 @@ export class FreeLLMRouter implements LLMClient {
       ? [...new Set([this.workersAiModel, this.workersAiFallbackModel])]
       : [...new Set([this.workersAiTextModel, this.workersAiFallbackModel])];
     const timeoutsMs = isImage
-      ? [20_000, 14_000]
+      ? [11_000, 7_000]
       : (params.maxTokens ?? 2048) >= 3000
-        ? [18_000, 14_000]
-        : [12_000, 9_000];
+        ? [15_000, 8_000]
+        : [10_000, 7_000];
     let lastError: unknown;
 
     for (let i = 0; i < models.length; i++) {
@@ -981,7 +985,9 @@ export class FreeLLMRouter implements LLMClient {
     const operation = params.operation ?? "llm_generate";
     const isDocument = params.media?.kind === "document";
     const isImage = params.media?.kind === "image";
-    const deadlineMs = Date.now() + (isDocument ? 45_000 : isImage ? 42_000 : 24_000);
+    // Stay strictly under Cloudflare Workers' hard 30s ctx.waitUntil() cutoff
+    // so replies, error messages, and D1 analytics always complete.
+    const deadlineMs = Date.now() + (isDocument ? 25_000 : isImage ? 23_000 : 20_000);
     let effectivePrompt = params.prompt;
     let effectiveMedia = params.media;
 

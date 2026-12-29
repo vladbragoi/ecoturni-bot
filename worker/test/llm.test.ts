@@ -1606,8 +1606,9 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     const runMock = vi.fn(async () => {
-      // Simulate Workers AI consuming almost the entire 42s image deadline
-      vi.setSystemTime(Date.now() + 39_500);
+      // Simulate Workers AI consuming 20.5s across 2 image models, leaving 2.5s (< 4s) for OpenRouter
+      const advance = runMock.mock.calls.length === 1 ? 10_500 : 10_000;
+      vi.setSystemTime(Date.now() + advance);
       throw new Error("Workers AI failed");
     });
 
@@ -1640,5 +1641,36 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("strips <think> reasoning tags from Workers AI vision responses", async () => {
+    const runMock = vi.fn(async () => ({
+      choices: [
+        {
+          message: {
+            content:
+              "<think>Vedo una vaschetta in alluminio.</think>\n♻️ *Plastica e Metalli*\n\n• Conferisci pulita.",
+          },
+        },
+      ],
+    }));
+    const router = new FreeLLMRouter({
+      workersAi: { run: runMock },
+      workersAiModel: "@cf/qwen/qwen3.8-27b",
+      providerOrder: ["workers_ai"],
+    });
+    const out = await router.classifyWasteItem({
+      queryText: "Dove va buttato?",
+      municipality: "Verona (AMIA)",
+      wasteRulesText: null,
+      media: {
+        kind: "image",
+        mimeType: "image/jpeg",
+        dataBase64: "AQID",
+        filename: "photo.jpg",
+      },
+    });
+    expect(out).not.toContain("<think>");
+    expect(out).toBe("♻️ *Plastica e Metalli*\n\n• Conferisci pulita.");
   });
 });
