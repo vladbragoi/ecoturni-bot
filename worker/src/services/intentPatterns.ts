@@ -40,5 +40,14 @@ export const DM_PUBLIC_COLLECTION_RE =
 export const DM_GREETING_ONLY_RE =
   /^(?:\/(?:start|inizia)(?:@\w+)?|ciao|salve|buongiorno|buonasera|buonanotte|hey|ehi|hello|hi|eccomi)[!.,?\s]*$/i;
 
+export const DM_META_OR_ACK_RE =
+  /^(?:grazie(?:\s+mille|\s+tant[eo])?|ok(?:ay)?|va\s+bene|perfetto|capito|chiaro|ottimo|bene|top|super|d['’]accordo|s[ìi]|no|ciao|salve|buongiorno|buonasera|buonanotte|arrivederci|a\s+presto|chi\s+sei|come\s+funzion[ai]|cosa\s+(?:sai|puoi)\s+fare|che\s+cos['’][eè]\s+ecoturni|aiuto|comandi)[!.,?\s]*$/i;
+
+export const DM_ELLIPTICAL_WASTE_RE =
+  /^(?:(?:e|ma|invece|anche|pure)\s+(?:il|lo|la|l['’]|i|gli|le|un|uno|una|un['’]|del|dello|della|dei|degli|delle|questo|questa|questi|queste)\s+[^?]{2,70}\??|(?:e|invece|anche|pure)\s+[a-zà-ÿ0-9'’\-]+(?:\s+[a-zà-ÿ0-9'’\-]+){0,5}\?)$/i;
+
+export const DM_ELLIPTICAL_EXCLUDE_RE =
+  /\b(?:bot|ecoturni|comandi|aiuto|comune|citt[àa]|regolamento|riepilogo|wrapped|tu|te|chi|come|cosa|perch[eé])\b/i;
+
 export const MULTI_MUNICIPALITY_DM_REG_REPLY =
   "ℹ️ Fai parte di più gruppi in Comuni diversi: per consultare il regolamento del tuo Comune qui in chat privata imposta prima il tuo comune personale con `/comune <Nome>` (es. `/comune NomeComune`), oppure scrivi */regolamento* nel gruppo del condominio interessato.";

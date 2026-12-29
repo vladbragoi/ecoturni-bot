@@ -38,8 +38,11 @@ import type {
 } from "../types/domain.js";
 import {
   DM_CONDO_SHIFT_BLOCK_RE,
+  DM_ELLIPTICAL_EXCLUDE_RE,
+  DM_ELLIPTICAL_WASTE_RE,
   DM_GREETING_ONLY_RE,
   DM_GROUP_QUERY_RE,
+  DM_META_OR_ACK_RE,
   DM_PUBLIC_COLLECTION_RE,
   FALLBACK_CANCEL_RE,
   FALLBACK_CONFIRM_RE,
@@ -1797,8 +1800,13 @@ export class BotOrchestrator {
         !isDmYearRecap;
 
       if (dmEligibleForFastPath) {
+        const isEllipticalWasteFollowUp =
+          DM_ELLIPTICAL_WASTE_RE.test(trimmed) &&
+          !DM_ELLIPTICAL_EXCLUDE_RE.test(trimmed) &&
+          !DM_META_OR_ACK_RE.test(trimmed);
         const hasDirectWasteHint =
           WASTE_QUESTION_RE.test(trimmed) ||
+          isEllipticalWasteFollowUp ||
           extractStreetSearchTerms(dmRawCombined).length > 0 ||
           DM_PUBLIC_COLLECTION_RE.test(dmRawCombined);
         const fastStreetMatchesText = await this.resolveStreetMatchesText(
@@ -1919,7 +1927,6 @@ export class BotOrchestrator {
             timezone: this.cfg.defaultTimezone,
           });
         case "chat":
-        case "unknown":
           if (DM_GROUP_QUERY_RE.test(trimmed)) {
             return PRIVATE_CHAT_GROUP_INFO_BLOCKED_REPLY;
           }
@@ -1927,6 +1934,37 @@ export class BotOrchestrator {
             dmIntent.conversationalReply?.trim() ||
             "👋 Dimmi pure! Qui in chat privata posso aiutarti con dubbi sulla raccolta differenziata. Per informazioni su condomini o turni scrivimi nel gruppo condominiale."
           );
+        case "unknown": {
+          if (DM_GROUP_QUERY_RE.test(trimmed) || DM_CONDO_SHIFT_BLOCK_RE.test(trimmed)) {
+            return PRIVATE_CHAT_GROUP_INFO_BLOCKED_REPLY;
+          }
+          const canFallbackToWaste =
+            !dmIntent.conversationalReply?.trim() &&
+            !DM_GREETING_ONLY_RE.test(trimmed) &&
+            !DM_META_OR_ACK_RE.test(trimmed) &&
+            trimmed.length >= 3 &&
+            trimmed.length <= 120 &&
+            /[a-zà-ÿ]{2,}/i.test(trimmed);
+          if (canFallbackToWaste) {
+            const streetMatchesText = await this.resolveStreetMatchesText(
+              dmMunicipality,
+              dmRawCombined
+            );
+            return this.llm.classifyWasteItem({
+              queryText: dmRawCombined,
+              municipality: dmMunicipality,
+              wasteRulesText: dmWasteCtx ? dmWasteCtx.wasteRulesText : group.wasteRulesText,
+              streetMatchesText,
+              media: event.media,
+              isPrivateChat: true,
+              channel: dmChannel,
+            });
+          }
+          return (
+            dmIntent.conversationalReply?.trim() ||
+            "👋 Dimmi pure! Qui in chat privata posso aiutarti con dubbi sulla raccolta differenziata. Per informazioni su condomini o turni scrivimi nel gruppo condominiale."
+          );
+        }
         default:
           return PRIVATE_CHAT_GROUP_INFO_BLOCKED_REPLY;
       }

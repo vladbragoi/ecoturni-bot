@@ -4938,4 +4938,197 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(editedCalls.at(-1)?.messageId).toBe("PROGRESS-3");
     expect(editedCalls.at(-1)?.text).toContain("sovraccarichi");
   });
+
+  it("handles DM elliptical waste follow-ups via fast-path and falls back on unknown bare items", async () => {
+    const localDb = createInMemoryD1();
+    const localRepo = new CondoRepository(localDb);
+    const analytics = new AnalyticsService(localDb, "test-salt");
+
+    const classifyCalls: Array<{
+      queryText: string;
+      isPrivateChat?: boolean;
+      channel?: string;
+    }> = [];
+    const parseCalls: string[] = [];
+
+    const mockLlm: LLMClient = {
+      isConfigured: true,
+      async parseCensusReply() { throw new Error("unused"); },
+      async extractMunicipalSchedule() { throw new Error("unused"); },
+      async extractExistingCalendar() { throw new Error("unused"); },
+      async extractWasteRegulation() { throw new Error("unused"); },
+      async summarizeWasteRegulation() { return "summary"; },
+      async classifyWasteItem(params) {
+        classifyCalls.push({
+          queryText: params.queryText,
+          isPrivateChat: params.isPrivateChat,
+          channel: params.channel,
+        });
+        return `♻️ *Come smaltire: ${params.queryText}*`;
+      },
+      async parseUserIntent(params) {
+        parseCalls.push(params.messageText);
+        if (/turni\s+del\s+condominio/i.test(params.messageText)) {
+          return {
+            intent: "upcoming_shifts",
+            targetHouseholdHint: null,
+            wasteItemQuery: null,
+            binFilter: null,
+            targetDateIso: null,
+            municipalityName: null,
+            regulationText: null,
+            conversationalReply: null,
+          };
+        }
+        if (/regolamento/i.test(params.messageText)) {
+          return {
+            intent: "regulation_summary",
+            targetHouseholdHint: null,
+            wasteItemQuery: null,
+            binFilter: null,
+            targetDateIso: null,
+            municipalityName: null,
+            regulationText: null,
+            conversationalReply: null,
+          };
+        }
+        if (/comune\s+di\s+padova/i.test(params.messageText)) {
+          return {
+            intent: "update_municipality",
+            targetHouseholdHint: null,
+            wasteItemQuery: null,
+            binFilter: null,
+            targetDateIso: null,
+            municipalityName: "Padova",
+            regulationText: null,
+            conversationalReply: null,
+          };
+        }
+        if (/grazie/i.test(params.messageText)) {
+          return {
+            intent: "chat",
+            targetHouseholdHint: null,
+            wasteItemQuery: null,
+            binFilter: null,
+            targetDateIso: null,
+            municipalityName: null,
+            regulationText: null,
+            conversationalReply: "Prego!",
+          };
+        }
+        if (/come\s+funzioni/i.test(params.messageText)) {
+          return {
+            intent: "help",
+            targetHouseholdHint: null,
+            wasteItemQuery: null,
+            binFilter: null,
+            targetDateIso: null,
+            municipalityName: null,
+            regulationText: null,
+            conversationalReply: null,
+          };
+        }
+        return {
+          intent: "unknown",
+          targetHouseholdHint: null,
+          wasteItemQuery: null,
+          binFilter: null,
+          targetDateIso: null,
+          municipalityName: null,
+          regulationText: null,
+          conversationalReply: null,
+        };
+      },
+    };
+
+    const directReplies: string[] = [];
+    const waAdapter: ChannelAdapter = {
+      channel: "whatsapp",
+      async sendMessage() { return true; },
+      async sendDirectMessage(_userId, text) {
+        directReplies.push(text);
+        return true;
+      },
+      async fetchGroupParticipants() { return []; },
+    };
+
+    const orch = new BotOrchestrator(
+      localRepo,
+      mockLlm,
+      {
+        defaultTimezone: "Europe/Rome",
+        defaultReminderTime: "09:00",
+        publicBaseUrl: "https://ecoturni.example.com",
+        censusDmsPerTick: 2,
+      },
+      analytics
+    );
+    const now = new Date("2026-12-29T22:44:00.000Z");
+    const sendDm = (id: string, text: string) =>
+      orch.handleEvent(
+        {
+          type: "message",
+          channel: "whatsapp",
+          eventId: id,
+          chatId: "ellip-u1@s.whatsapp.net",
+          isGroup: false,
+          senderId: "ellip-u1@s.whatsapp.net",
+          senderName: "Utente",
+          text,
+          isMentioningBot: false,
+          isReplyToBot: false,
+          timestampIso: now.toISOString(),
+        },
+        waAdapter,
+        now
+      );
+
+    await localRepo.setUserDmMunicipality("whatsapp", "ellip-u1@s.whatsapp.net", "Verona");
+
+    // 1. Elliptical waste follow-ups hit 1-LLM fast-path (parseUserIntent NOT called)
+    for (const [id, msg] of [
+      ["el-1", "E la lavatrice?"],
+      ["el-2", "E il cartone della pizza?"],
+      ["el-3", "E plastica?"],
+    ] as const) {
+      await sendDm(id, msg);
+      expect(classifyCalls.at(-1)).toEqual({
+        queryText: msg,
+        isPrivateChat: true,
+        channel: "whatsapp",
+      });
+    }
+    expect(parseCalls).toHaveLength(0);
+    expect(classifyCalls).toHaveLength(3);
+
+    // 2. Excluded meta/navigation/privacy queries do NOT hit elliptical waste fast-path
+    await sendDm("ex-1", "E il regolamento?");
+    await sendDm("ex-2", "E il comune di Padova?");
+    await sendDm("ex-3", "E i turni del condominio?");
+    expect(directReplies.at(-1)).toContain("Informazioni condominiali non disponibili");
+    await sendDm("ex-4", "Grazie mille!");
+    expect(directReplies.at(-1)).toBe("Prego!");
+    await sendDm("ex-5", "Come funzioni?");
+
+    expect(parseCalls).toEqual([
+      "E il regolamento?",
+      "E il comune di Padova?",
+      "E i turni del condominio?",
+      "Grazie mille!",
+      "Come funzioni?",
+    ]);
+    expect(classifyCalls).toHaveLength(3);
+
+    // 3. Bare item returning unknown with no conversationalReply falls back to classifyWasteItem
+    await sendDm("unk-1", "Polistirolo");
+    expect(parseCalls.at(-1)).toBe("Polistirolo");
+    expect(classifyCalls).toHaveLength(4);
+    expect(classifyCalls.at(-1)).toEqual({
+      queryText: "Polistirolo",
+      isPrivateChat: true,
+      channel: "whatsapp",
+    });
+    expect(directReplies.at(-1)).toContain("Polistirolo");
+    expect(directReplies.at(-1)).not.toContain("Dimmi pure");
+  });
 });
