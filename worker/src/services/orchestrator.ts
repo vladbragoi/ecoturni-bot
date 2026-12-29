@@ -16,7 +16,11 @@ import {
   getNextMonday,
   parseIsoDate,
 } from "../calendar/engine.js";
-import { municipalitiesMatch, type CondoRepository } from "../db/repository.js";
+import {
+  extractStreetSearchTerms,
+  municipalitiesMatch,
+  type CondoRepository,
+} from "../db/repository.js";
 import type { LLMClient, UserIntentContext } from "../llm/router.js";
 import type {
   ChannelAdapter,
@@ -83,6 +87,12 @@ const PRIVATE_CHAT_GROUP_INFO_BLOCKED_REPLY =
 
 const DM_GROUP_QUERY_RE =
   /\b(?:quanti|quali|elenco|lista|nomi|info|informazioni|dettagli|stato|configuraz\w*|membri|partecipanti)\b[\s\S]{0,40}\b(?:condomin\w*|grupp\w*|nucle[oi]|turn[oi]|calendari\w*|comun[ei])\b|\b(?:condomin\w*|grupp\w*)\b[\s\S]{0,25}\b(?:configurat\w*|attivi|gestit\w*|registrat\w*|salvat\w*|presenti|esistenti)\b|\b(?:a\s+chi\s+tocca|chi\s+(?:è|e)\s+di\s+turno|prossim[oi]\s+turn[oi]|mio\s+turno|che\s+comune\s+(?:è|e)\s+(?:impostato|configurato))\b/i;
+
+const DM_CONDO_SHIFT_BLOCK_RE =
+  /\b(?:turn[oi]|condomin\w*|grupp\w*|nucle[oi]|tocca\s+a|chi\s+(?:è|e)\s+di\s+turno|scambi\w*|calendario\s+condominiale|link\s+calendario|\.ics\b|ics\b)\b/i;
+
+const DM_PUBLIC_COLLECTION_RE =
+  /\b(?:porta\s+a\s+porta|ritiro|raccolta|passan?o|circoscrizion\w*|quartier\w*|zona|stradari\w*|cassonett\w*|amia|isola\s+ecologica|ecocentro|ecosportello|ecomobile|ingombrant\w*|sfalci)\b/i;
 
 const DM_GREETING_ONLY_RE =
   /^(?:\/(?:start|inizia)(?:@\w+)?|ciao|salve|buongiorno|buonasera|buonanotte|hey|ehi|hello|hi|eccomi)[!.,?\s]*$/i;
@@ -652,7 +662,7 @@ export class BotOrchestrator {
       `✅ *Comune personale impostato per la chat privata:* *${cleaned}*\n\n` +
       `Le tue domande sulla raccolta differenziata in chat privata useranno ora *${cleaned}* come riferimento.\n` +
       regNote +
-      `_(Non modifica alcun gruppo condominiale; per cambiarlo scrivi */comune <altro comune>* oppure */comune reset*.)_`
+      `_Non modifica alcun gruppo condominiale; per cambiarlo scrivi_ \`/comune <altro comune>\` _oppure_ \`/comune reset\`.`
     );
   }
 
@@ -1852,16 +1862,39 @@ export class BotOrchestrator {
         context: dmContext,
       });
 
-      switch (dmIntent.intent) {
+      const dmRawCombined = combineWithReplyContext(trimmed, event.replyToText);
+      const dmMisroutedToGroup =
+        dmIntent.intent === "next_shift" ||
+        dmIntent.intent === "upcoming_shifts" ||
+        dmIntent.intent === "today_shift" ||
+        dmIntent.intent === "show_calendar_link" ||
+        dmIntent.intent === "municipal_schedule";
+      const effectiveDmIntent =
+        dmMisroutedToGroup &&
+        !DM_GROUP_QUERY_RE.test(trimmed) &&
+        !DM_CONDO_SHIFT_BLOCK_RE.test(trimmed) &&
+        (extractStreetSearchTerms(dmRawCombined).length > 0 ||
+          DM_PUBLIC_COLLECTION_RE.test(dmRawCombined))
+          ? "waste_question"
+          : dmIntent.intent;
+
+      switch (effectiveDmIntent) {
         case "waste_question": {
           const queryText = combineWithReplyContext(
-            dmIntent.wasteItemQuery ?? trimmed,
+            trimmed || dmIntent.wasteItemQuery || "",
             event.replyToText
           );
+          const streetQuery = [
+            trimmed,
+            dmIntent.wasteItemQuery ?? "",
+            event.replyToText ?? "",
+          ]
+            .filter(Boolean)
+            .join("\n");
           const municipality = dmWasteCtx ? dmWasteCtx.municipality : group.municipality;
           const streetMatchesText = await this.resolveStreetMatchesText(
             municipality,
-            queryText
+            streetQuery
           );
           return this.llm.classifyWasteItem({
             queryText,
@@ -2010,13 +2043,20 @@ export class BotOrchestrator {
         return this.swaps.resolveSwap({ group, responder: member, accept: false });
       case "waste_question": {
         const queryText = combineWithReplyContext(
-          intent.wasteItemQuery ?? trimmed,
+          trimmed || intent.wasteItemQuery || "",
           event.replyToText
         );
+        const streetQuery = [
+          trimmed,
+          intent.wasteItemQuery ?? "",
+          event.replyToText ?? "",
+        ]
+          .filter(Boolean)
+          .join("\n");
         const wasteCtx = await this.resolveGroupWasteContext(group);
         const streetMatchesText = await this.resolveStreetMatchesText(
           wasteCtx.municipality,
-          queryText
+          streetQuery
         );
         return this.llm.classifyWasteItem({
           queryText,

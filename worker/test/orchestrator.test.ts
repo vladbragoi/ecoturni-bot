@@ -4443,6 +4443,9 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     ).toEqual(["via giuseppe garibaldi", "giuseppe garibaldi", "garibaldi"]);
     expect(extractStreetSearchTerms("Dove butto le pile?")).toEqual([]);
     expect(
+      extractStreetSearchTerms("via 24 maggio 12")
+    ).toEqual(["via 24 maggio", "24 maggio", "maggio"]);
+    expect(
       extractStreetSearchTerms("Abito in via Alessandro Manzoni quando passano?")
     ).toEqual(["via alessandro manzoni", "alessandro manzoni", "manzoni"]);
 
@@ -4471,8 +4474,23 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
       scheduleSummary: "Carta-Cartone Giovedì, Plastica-Metalli Venerdì; esposizione 19:00–21:00",
       sourceUrl: "https://example.invalid/zone-4",
     });
+    await localRepo.upsertMunicipalStreetSchedule({
+      municipalityKey: "verona",
+      streetName: "Via 24 Maggio",
+      district: "6ª Circoscrizione",
+      zoneName: "Zona Test Arancione",
+      scheduleSummary: "Carta-Cartone Lunedì, Plastica-Metalli Martedì; esposizione 19:00–21:00",
+      sourceUrl: "https://example.invalid/zone-6",
+    });
 
-    const captured: Array<{ streetMatchesText?: string | null }> = [];
+    const amiaMatches = await localRepo.findMunicipalStreetSchedules(
+      "AMIA Verona",
+      "Abito in via 24 maggio 12, quando passano?"
+    );
+    expect(amiaMatches.map((m) => m.streetName)).toContain("Via 24 Maggio");
+
+    const captured: Array<{ queryText: string; streetMatchesText?: string | null }> = [];
+    let nextIntentOverride: { intent: "waste_question" | "next_shift"; wasteItemQuery: string | null } | null = null;
     const mockLlm: LLMClient = {
       isConfigured: true,
       async parseCensusReply() {
@@ -4491,14 +4509,21 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
         throw new Error("unused");
       },
       async classifyWasteItem(params) {
-        captured.push({ streetMatchesText: params.streetMatchesText ?? null });
+        captured.push({
+          queryText: params.queryText,
+          streetMatchesText: params.streetMatchesText ?? null,
+        });
         return "📍 *Calendario*";
       },
       async parseUserIntent(params) {
-        return {
-          intent: "waste_question",
-          targetHouseholdHint: null,
+        const chosen = nextIntentOverride ?? {
+          intent: "waste_question" as const,
           wasteItemQuery: params.messageText,
+        };
+        return {
+          intent: chosen.intent,
+          targetHouseholdHint: null,
+          wasteItemQuery: chosen.wasteItemQuery,
           binFilter: null,
           targetDateIso: null,
           municipalityName: null,
@@ -4510,6 +4535,19 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
 
     const waAdapter = {
       channel: "whatsapp" as const,
+      async sendMessage(msg: Parameters<typeof adapter.sendMessage>[0]) {
+        return adapter.sendMessage(msg);
+      },
+      async sendDirectMessage(userId: string, text: string) {
+        return adapter.sendDirectMessage(userId, text);
+      },
+      async fetchGroupParticipants() {
+        return adapter.fetchGroupParticipants();
+      },
+    };
+
+    const tgAdapter = {
+      channel: "telegram" as const,
       async sendMessage(msg: Parameters<typeof adapter.sendMessage>[0]) {
         return adapter.sendMessage(msg);
       },
@@ -4535,6 +4573,7 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
 
     const now = new Date("2026-12-29T08:05:00.000Z");
     await localRepo.setUserDmMunicipality("whatsapp", "wa-street-user@s.whatsapp.net", "Verona");
+    await localRepo.setUserDmMunicipality("telegram", "tg-street-user", "Verona");
 
     // 1. Quoted reply containing street name injects exact matching row
     await orch.handleEvent(
@@ -4581,5 +4620,103 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     );
 
     expect(captured.at(-1)?.streetMatchesText).toBeNull();
+
+    // 3. Shortened wasteItemQuery still preserves full user message and street matches
+    nextIntentOverride = { intent: "waste_question", wasteItemQuery: "ritiro porta a porta" };
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "st-3",
+        chatId: "tg-street-user",
+        isGroup: false,
+        senderId: "tg-street-user",
+        senderName: "Utente",
+        text: "Abito in via Giuseppe Garibaldi 4, quando passano per il ritiro porta a porta?",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      tgAdapter,
+      now
+    );
+
+    expect(captured.at(-1)?.queryText).toContain("via Giuseppe Garibaldi 4");
+    expect(captured.at(-1)?.streetMatchesText).toContain("Via Giuseppe Garibaldi");
+    expect(captured.at(-1)?.streetMatchesText).toContain("5ª Circoscrizione");
+
+    // 4. DM next_shift misroute on street porta-a-porta question recovers to waste_question
+    nextIntentOverride = { intent: "next_shift", wasteItemQuery: null };
+    const beforeMisrouteCount = captured.length;
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "st-4",
+        chatId: "tg-street-user",
+        isGroup: false,
+        senderId: "tg-street-user",
+        senderName: "Utente",
+        text: "Abito in via Giuseppe Garibaldi 4, quando passano per il ritiro porta a porta?",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      tgAdapter,
+      now
+    );
+
+    expect(captured.length).toBe(beforeMisrouteCount + 1);
+    expect(captured.at(-1)?.streetMatchesText).toContain("Via Giuseppe Garibaldi");
+    expect(adapter.directMessages.at(-1)?.text).not.toContain(
+      "Informazioni condominiali non disponibili in chat privata"
+    );
+
+    // 5. Privacy safeguard remains strict for condominium shift questions in DM
+    nextIntentOverride = { intent: "next_shift", wasteItemQuery: null };
+    const beforePrivacyCount = captured.length;
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "st-5",
+        chatId: "tg-street-user",
+        isGroup: false,
+        senderId: "tg-street-user",
+        senderName: "Utente",
+        text: "Quando è il prossimo turno del condominio?",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      tgAdapter,
+      now
+    );
+
+    expect(captured.length).toBe(beforePrivacyCount);
+    expect(adapter.directMessages.at(-1)?.text).toContain(
+      "Informazioni condominiali non disponibili in chat privata"
+    );
+
+    // 6. /comune reply avoids nested bold-inside-italic Markdown
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "st-6",
+        chatId: "tg-street-user",
+        isGroup: false,
+        senderId: "tg-street-user",
+        senderName: "Utente",
+        text: "/comune Verona",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      tgAdapter,
+      now
+    );
+    expect(adapter.directMessages.at(-1)?.text).toContain("`/comune <altro comune>`");
+    expect(adapter.directMessages.at(-1)?.text).not.toContain("*/comune <altro comune>*");
   });
 });

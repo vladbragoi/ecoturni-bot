@@ -164,11 +164,11 @@ export function extractStreetSearchTerms(queryText: string): string[] {
     // Cut at punctuation, newline, house numbers, or trailing question clauses
     phrase = phrase.split(/[,?!;"\)\]\r\n]/)[0] ?? "";
     phrase = phrase.replace(/\b(?:n\.?|civ\.?|civico)\s*\d.*$/i, "");
-    phrase = phrase.replace(/\b\d+[a-z]?\b.*$/i, "");
     phrase = phrase.replace(
       /\b(?:quando|passano|passa|ritiro|raccolta|rifiuti|calendario|giorni|orari|zona|circoscrizione|verona|amia|comune|in|questa|questo|dove)\b.*$/i,
       ""
     );
+    phrase = phrase.replace(/\s+\d+[a-z]?(?:\s*\/\s*[a-z0-9]+)?\s*$/i, "");
 
     const normalized = normalizeStreetName(phrase);
     if (!normalized) continue;
@@ -1577,20 +1577,21 @@ export class CondoRepository {
   ): Promise<MunicipalStreetScheduleRecord[]> {
     const muniTokens = municipalityTokens(municipalityQuery);
     if (muniTokens.length === 0) return [];
-    const municipalityKey = muniTokens[0]!;
+    const candidateMuniKeys = muniTokens.slice(0, 3);
 
     const terms = extractStreetSearchTerms(queryText);
     if (terms.length === 0) return [];
 
     const queryTerms = terms.slice(0, 4);
+    const muniPlaceholders = candidateMuniKeys.map(() => "?").join(", ");
     const whereOr = queryTerms.map(() => "street_normalized LIKE ?").join(" OR ");
-    const binds = [municipalityKey, ...queryTerms.map((t) => `%${t}%`)];
+    const binds = [...candidateMuniKeys, ...queryTerms.map((t) => `%${t}%`)];
 
     const { results } = await this.db
       .prepare(
         `SELECT id, municipality_key, street_name, street_normalized, district, zone_name, schedule_summary, notes, source_url
          FROM municipal_street_schedules
-         WHERE municipality_key = ? AND (${whereOr})
+         WHERE municipality_key IN (${muniPlaceholders}) AND (${whereOr})
          LIMIT 30`
       )
       .bind(...binds)
