@@ -84,7 +84,7 @@ docker compose --profile tunnel up -d   # oppure `docker compose up -d` senza tu
 docker compose logs -f
 ```
 
-Scansiona il QR code mostrato nei log da **WhatsApp > Dispositivi collegati**.
+Per collegare WhatsApp in sicurezza (zero QR nei log), invia `/wa` in chat privata Telegram da un account amministratore e apri il link monouso `/admin/whatsapp` (QR SVG isolato o codice 8 cifre).
 
 ---
 
@@ -113,7 +113,9 @@ Scansiona il QR code mostrato nei log da **WhatsApp > Dispositivi collegati**.
 
 ## Documentazione
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Architettura, flussi dati, modello di sicurezza (HMAC v2, isolamento multi-tenant, CSP) e circuit breaker LLM.
+- [docs/AMIA_PROPOSAL.md](docs/AMIA_PROPOSAL.md) — Proposta strategica, commerciale e marketing di alto livello per **AMIA Verona**.
+- [docs/ARCHITECTURE_EXECUTIVE.md](docs/ARCHITECTURE_EXECUTIVE.md) — Architettura di alto livello, GDPR, sicurezza e roadmap Enterprise per IT & DPO AMIA.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Architettura tecnica dettagliata, flussi dati, modello di sicurezza (HMAC v2, isolamento multi-tenant, CSP) e circuit breaker LLM.
 - [docs/USER_GUIDE.md](docs/USER_GUIDE.md) — Guida completa in italiano per residenti e amministratori.
 - [docs/OPERATIONS_RUNBOOK.md](docs/OPERATIONS_RUNBOOK.md) — Runbook operativo: rotazione segreti, migrazione state OpenTofu remoto e rebuild/deploy del bridge Go su GCP/OCI.
 - [INFRA_AND_DEPLOY.md](INFRA_AND_DEPLOY.md) — Infrastruttura OpenTofu/Terraform Free Tier e pipeline CI/CD.
