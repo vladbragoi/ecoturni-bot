@@ -145,6 +145,19 @@ describe("Security, Webhooks & Hardening", () => {
     );
     expect(csrfRes.status).toBe(403);
 
+    // Origin: null without Sec-Fetch-Site: same-origin -> 403
+    const nullOriginBlocked = await worker.fetch(
+      new Request("https://ecoturni.example.com/admin/whatsapp/qr", {
+        method: "POST",
+        headers: {
+          Origin: "null",
+        },
+      }),
+      env,
+      ctx
+    );
+    expect(nullOriginBlocked.status).toBe(403);
+
     // ?token= rejected on all admin/analytics endpoints
     for (const path of [
       "/admin/analytics?token=dash-token-789",
@@ -159,7 +172,7 @@ describe("Security, Webhooks & Hardening", () => {
       expect(r.status).toBe(401);
     }
 
-    // Issue magic link -> redeem -> verify cookie works -> logout -> verify revoked cookie fails
+    // Issue magic link -> GET returns Referrer-Policy: same-origin -> POST with Origin: null + Sec-Fetch-Site: same-origin succeeds
     const adminAuth = new AdminAuthService(db, {
       publicBaseUrl: "https://ecoturni.example.com",
       sessionSecret: "session-secret-xyz",
@@ -168,11 +181,26 @@ describe("Security, Webhooks & Hardening", () => {
     });
     const link = await adminAuth.issueMagicLink({ channel: "telegram", senderId: "42" });
     const token = new URL(link.url).searchParams.get("m")!;
-    const redeemed = await adminAuth.redeemMagicLink(token);
-    expect(redeemed.ok).toBe(true);
-    if (!redeemed.ok) return;
 
-    const cookie = `ecoturni_admin_session=${encodeURIComponent(redeemed.sessionCookieValue)}`;
+    const loginPageRes = await worker.fetch(new Request(link.url), env, ctx);
+    expect(loginPageRes.status).toBe(200);
+    expect(loginPageRes.headers.get("Referrer-Policy")).toBe("same-origin");
+
+    const loginRes = await worker.fetch(
+      new Request("https://ecoturni.example.com/admin/login", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Origin: "null",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: new URLSearchParams({ m: token }).toString(),
+      }),
+      env,
+      ctx
+    );
+    expect(loginRes.status).toBe(303);
+    const cookie = loginRes.headers.get("Set-Cookie")!.split(";")[0]!;
     const okRes = await worker.fetch(
       new Request("https://ecoturni.example.com/api/analytics", {
         headers: { Cookie: cookie },

@@ -245,7 +245,26 @@ func stripBotMention(text, botUser string) string {
 	return strings.TrimSpace(strings.Join(strings.Fields(cleaned), " "))
 }
 
+func (b *Bridge) resolveSenderPhoneUser(ctx context.Context, sender types.JID, senderAlt types.JID) string {
+	if sender.Server == types.DefaultUserServer || sender.Server == types.LegacyUserServer {
+		return sender.User
+	}
+	if senderAlt.User != "" && (senderAlt.Server == types.DefaultUserServer || senderAlt.Server == types.LegacyUserServer) {
+		return senderAlt.User
+	}
+	if (sender.Server == types.HiddenUserServer || sender.Server == types.HostedLIDServer) &&
+		b.client != nil && b.client.Store != nil && b.client.Store.LIDs != nil {
+		if pn, err := b.client.Store.LIDs.GetPNForLID(ctx, sender.ToNonAD()); err == nil && pn.User != "" {
+			return pn.User
+		}
+	}
+	return sender.User
+}
+
 func (b *Bridge) extractParticipants(groupInfo *types.GroupInfo) []GroupParticipant {
+	if groupInfo == nil {
+		return nil
+	}
 	botUser := ""
 	if b.client != nil && b.client.Store != nil && b.client.Store.ID != nil {
 		botUser = b.client.Store.ID.User
@@ -269,7 +288,7 @@ func (b *Bridge) extractParticipants(groupInfo *types.GroupInfo) []GroupParticip
 		participants = append(participants, GroupParticipant{
 			ExternalUserID: userID,
 			DisplayName:    name,
-			PhoneOrHandle:  p.JID.User,
+			PhoneOrHandle:  b.resolveSenderPhoneUser(context.Background(), p.JID, p.PhoneNumber),
 			IsBot:          p.JID.User == botUser,
 		})
 	}
@@ -508,7 +527,7 @@ func (b *Bridge) forwardIncomingMessage(evt *events.Message) {
 		IsGroup:          evt.Info.IsGroup,
 		SenderID:         evt.Info.Sender.ToNonAD().String(),
 		SenderName:       senderName,
-		SenderHandle:     evt.Info.Sender.User,
+		SenderHandle:     b.resolveSenderPhoneUser(context.Background(), evt.Info.Sender, evt.Info.SenderAlt),
 		Text:             text,
 		IsMentioningBot:  isMentioningBot,
 		IsReplyToBot:     isReplyToBot,

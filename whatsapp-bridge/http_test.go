@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"go.mau.fi/whatsmeow/types"
 )
 
 func TestHMACV1AndV2Verification(t *testing.T) {
@@ -166,5 +169,27 @@ func TestPairingNilClientGuards(t *testing.T) {
 	snap := b.getPairingSnapshot()
 	if snap.Paired || snap.Status != "idle" {
 		t.Fatalf("unexpected idle snapshot: %+v", snap)
+	}
+}
+
+func TestResolveSenderPhoneUser(t *testing.T) {
+	b := &Bridge{cfg: Config{SharedSecret: "s"}, mediaCache: newMediaCache()}
+	ctx := context.Background()
+
+	pn := types.NewJID("393001112233", types.DefaultUserServer)
+	lid := types.NewJID("123456789012345", types.HiddenUserServer)
+	otherLid := types.NewJID("987654321098765", types.HiddenUserServer)
+
+	if got := b.resolveSenderPhoneUser(ctx, pn, types.EmptyJID); got != "393001112233" {
+		t.Fatalf("expected standard PN user, got %q", got)
+	}
+	if got := b.resolveSenderPhoneUser(ctx, lid, pn); got != "393001112233" {
+		t.Fatalf("expected LID resolved from SenderAlt PN, got %q", got)
+	}
+	if got := b.resolveSenderPhoneUser(ctx, lid, types.EmptyJID); got != "123456789012345" {
+		t.Fatalf("expected fallback to LID user when client is nil and SenderAlt empty, got %q", got)
+	}
+	if got := b.resolveSenderPhoneUser(ctx, lid, otherLid); got != "123456789012345" {
+		t.Fatalf("expected fallback to LID user when SenderAlt is not PN, got %q", got)
 	}
 }

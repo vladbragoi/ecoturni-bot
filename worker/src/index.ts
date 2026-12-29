@@ -100,7 +100,7 @@ const PRESENTATION_HTML_CSP = `default-src 'none'; base-uri 'none'; style-src 'u
 const STRICT_PRIVACY_HEADERS: Record<string, string> = {
   "Cache-Control": "private, no-store",
   "X-Robots-Tag": "noindex, nofollow, noarchive",
-  "Referrer-Policy": "no-referrer",
+  "Referrer-Policy": "same-origin",
   "X-Frame-Options": "DENY",
   "Content-Security-Policy": DEFAULT_STRICT_CSP,
 };
@@ -184,6 +184,9 @@ function isSameOriginPost(c: {
   const originHeader = c.req.header("Origin")?.trim();
   if (!originHeader) {
     return true;
+  }
+  if (originHeader.toLowerCase() === "null") {
+    return secFetchSite === "same-origin";
   }
   let parsedOrigin: string;
   try {
