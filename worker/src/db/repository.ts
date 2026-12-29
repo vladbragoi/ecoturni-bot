@@ -68,6 +68,136 @@ export function municipalitiesMatch(a: string, b: string): boolean {
   );
 }
 
+export interface MunicipalStreetScheduleRecord {
+  id: string;
+  municipalityKey: string;
+  streetName: string;
+  streetNormalized: string;
+  district: string;
+  zoneName: string;
+  scheduleSummary: string;
+  notes: string | null;
+  sourceUrl: string | null;
+}
+
+const STREET_PREFIX_SET = new Set([
+  "via",
+  "viale",
+  "piazza",
+  "piazzale",
+  "strada",
+  "stradone",
+  "vicolo",
+  "corso",
+  "largo",
+  "lungadige",
+  "contrada",
+  "corte",
+  "corticella",
+  "salita",
+]);
+
+const STREET_CORE_STOPWORDS = new Set([
+  "questa",
+  "questo",
+  "mia",
+  "tua",
+  "loro",
+  "zona",
+  "citta",
+  "comune",
+  "casa",
+]);
+
+const STREET_GENERIC_TOKENS = new Set([
+  "della",
+  "delle",
+  "degli",
+  "dello",
+  "dell",
+  "santa",
+  "santo",
+  "monte",
+  "porta",
+  "san",
+  "don",
+  "fratelli",
+  "generale",
+  "brigata",
+  "nuova",
+  "nuovo",
+  "vecchia",
+  "vecchio",
+  "borgo",
+]);
+
+export function normalizeStreetName(name: string): string {
+  return name
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\bp\.?\s*zza\b/g, "piazza")
+    .replace(/\bs\.?\s*da\b/g, "strada")
+    .replace(/\bc\.?\s*da\b/g, "contrada")
+    .replace(/[^a-z0-9]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function extractStreetSearchTerms(queryText: string): string[] {
+  if (!queryText.trim()) return [];
+  const re =
+    /(?:^|[\s"'(\[.,;:])((?:via|viale|piazza|piazzale|p\.?zza|strada|s\.?da|stradone|vicolo|corso|largo|lungadige|contrada|c\.?da|corte|corticella|salita)\s+[a-zA-ZÀ-ÿ0-9'’.\- ]{2,60})/gi;
+
+  const terms: string[] = [];
+  const seen = new Set<string>();
+  const push = (term: string) => {
+    const clean = term.trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    terms.push(clean);
+  };
+
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(queryText)) !== null) {
+    let phrase = match[1] ?? "";
+    // Cut at punctuation, newline, house numbers, or trailing question clauses
+    phrase = phrase.split(/[,?!;"\)\]\r\n]/)[0] ?? "";
+    phrase = phrase.replace(/\b(?:n\.?|civ\.?|civico)\s*\d.*$/i, "");
+    phrase = phrase.replace(/\b\d+[a-z]?\b.*$/i, "");
+    phrase = phrase.replace(
+      /\b(?:quando|passano|passa|ritiro|raccolta|rifiuti|calendario|giorni|orari|zona|circoscrizione|verona|amia|comune|in|questa|questo|dove)\b.*$/i,
+      ""
+    );
+
+    const normalized = normalizeStreetName(phrase);
+    if (!normalized) continue;
+
+    const parts = normalized.split(" ").filter(Boolean);
+    if (parts.length < 2 || !STREET_PREFIX_SET.has(parts[0]!)) continue;
+
+    const coreParts = parts.slice(1);
+    const core = coreParts.join(" ");
+    if (core.length < 3 || STREET_CORE_STOPWORDS.has(core)) continue;
+
+    push(normalized);
+    push(core);
+
+    if (coreParts.length >= 2) {
+      for (let i = coreParts.length - 1; i >= 0; i--) {
+        const tok = coreParts[i]!;
+        if (tok.length >= 4 && !STREET_GENERIC_TOKENS.has(tok) && !STREET_CORE_STOPWORDS.has(tok)) {
+          push(tok);
+          break;
+        }
+      }
+    }
+    if (terms.length >= 6) break;
+  }
+
+  return terms.slice(0, 6);
+}
+
 function randomToken(bytesLength = 16): string {
   const bytes = new Uint8Array(bytesLength);
   crypto.getRandomValues(bytes);
@@ -1382,5 +1512,165 @@ export class CondoRepository {
       )
       .bind(cleanSummary, existing.normalizedKey)
       .run();
+  }
+
+  // --- PUBLIC MUNICIPAL STREET SCHEDULES (zero group data or PII) ---
+
+  async upsertMunicipalStreetSchedule(params: {
+    id?: string;
+    municipalityKey: string;
+    streetName: string;
+    district: string;
+    zoneName: string;
+    scheduleSummary: string;
+    notes?: string | null;
+    sourceUrl?: string | null;
+  }): Promise<void> {
+    const muniTokens = municipalityTokens(params.municipalityKey);
+    const municipalityKey = muniTokens[0] ?? normalizeMunicipalityKey(params.municipalityKey);
+    const streetName = params.streetName.trim();
+    const streetNormalized = normalizeStreetName(streetName);
+    if (!municipalityKey || !streetName || !streetNormalized) return;
+
+    const id =
+      params.id?.trim() ||
+      `${municipalityKey}:${streetNormalized}:${normalizeMunicipalityKey(params.district)}:${normalizeMunicipalityKey(params.zoneName)}`.slice(
+        0,
+        180
+      );
+
+    await this.db
+      .prepare(
+        `INSERT INTO municipal_street_schedules (
+           id, municipality_key, street_name, street_normalized, district, zone_name, schedule_summary, notes, source_url, updated_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+         ON CONFLICT(id)
+         DO UPDATE SET
+           street_name = excluded.street_name,
+           street_normalized = excluded.street_normalized,
+           district = excluded.district,
+           zone_name = excluded.zone_name,
+           schedule_summary = excluded.schedule_summary,
+           notes = excluded.notes,
+           source_url = excluded.source_url,
+           updated_at = datetime('now')`
+      )
+      .bind(
+        id,
+        municipalityKey,
+        streetName,
+        streetNormalized,
+        params.district.trim(),
+        params.zoneName.trim(),
+        params.scheduleSummary.trim(),
+        params.notes?.trim() || null,
+        params.sourceUrl?.trim() || null
+      )
+      .run();
+  }
+
+  async findMunicipalStreetSchedules(
+    municipalityQuery: string,
+    queryText: string,
+    limit = 6
+  ): Promise<MunicipalStreetScheduleRecord[]> {
+    const muniTokens = municipalityTokens(municipalityQuery);
+    if (muniTokens.length === 0) return [];
+    const municipalityKey = muniTokens[0]!;
+
+    const terms = extractStreetSearchTerms(queryText);
+    if (terms.length === 0) return [];
+
+    const queryTerms = terms.slice(0, 4);
+    const whereOr = queryTerms.map(() => "street_normalized LIKE ?").join(" OR ");
+    const binds = [municipalityKey, ...queryTerms.map((t) => `%${t}%`)];
+
+    const { results } = await this.db
+      .prepare(
+        `SELECT id, municipality_key, street_name, street_normalized, district, zone_name, schedule_summary, notes, source_url
+         FROM municipal_street_schedules
+         WHERE municipality_key = ? AND (${whereOr})
+         LIMIT 30`
+      )
+      .bind(...binds)
+      .all<Record<string, unknown>>();
+
+    if (!results || results.length === 0) return [];
+
+    const scoreRow = (streetNorm: string): number => {
+      const rowTokens = new Set(streetNorm.split(" ").filter(Boolean));
+      let best = 0;
+
+      for (const term of terms) {
+        const termTokens = term.split(" ").filter(Boolean);
+        if (streetNorm === term) {
+          best = Math.max(best, 100);
+          continue;
+        }
+        const core =
+          termTokens.length >= 2 && STREET_PREFIX_SET.has(termTokens[0]!)
+            ? termTokens.slice(1).join(" ")
+            : term;
+        if (streetNorm === core || streetNorm.endsWith(` ${core}`)) {
+          best = Math.max(best, 70);
+          continue;
+        }
+        const coreTokens = core.split(" ").filter(Boolean);
+        if (
+          coreTokens.length >= 2 &&
+          coreTokens.every((t) => rowTokens.has(t))
+        ) {
+          best = Math.max(best, 50);
+          continue;
+        }
+        if (
+          termTokens.length === 1 &&
+          termTokens[0]!.length >= 4 &&
+          rowTokens.has(termTokens[0]!)
+        ) {
+          best = Math.max(best, 25);
+          continue;
+        }
+        if (streetNorm.includes(term)) {
+          best = Math.max(best, 5);
+        }
+      }
+
+      return best;
+    };
+
+    const scored = results
+      .map((row) => {
+        const streetNormalized = String(row.street_normalized ?? "");
+        return {
+          score: scoreRow(streetNormalized),
+          record: {
+            id: String(row.id),
+            municipalityKey: String(row.municipality_key),
+            streetName: String(row.street_name),
+            streetNormalized,
+            district: String(row.district),
+            zoneName: String(row.zone_name),
+            scheduleSummary: String(row.schedule_summary),
+            notes: row.notes ? String(row.notes) : null,
+            sourceUrl: row.source_url ? String(row.source_url) : null,
+          } satisfies MunicipalStreetScheduleRecord,
+        };
+      })
+      .sort((a, b) => b.score - a.score);
+
+    const topScore = scored[0]?.score ?? 0;
+    const minScore = topScore >= 50 ? 50 : 25;
+    const seen = new Set<string>();
+    const out: MunicipalStreetScheduleRecord[] = [];
+    for (const item of scored) {
+      if (item.score < minScore) continue;
+      if (seen.has(item.record.id)) continue;
+      seen.add(item.record.id);
+      out.push(item.record);
+      if (out.length >= limit) break;
+    }
+    return out;
   }
 }

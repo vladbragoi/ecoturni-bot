@@ -503,6 +503,24 @@ export class BotOrchestrator {
     };
   }
 
+  private async resolveStreetMatchesText(
+    municipality: string | null,
+    queryText: string
+  ): Promise<string | null> {
+    if (!municipality || !queryText.trim()) return null;
+    const matches = await this.repo.findMunicipalStreetSchedules(
+      municipality,
+      queryText
+    );
+    if (matches.length === 0) return null;
+    return matches
+      .map(
+        (m) =>
+          `- ${m.streetName}${m.notes ? ` (${m.notes})` : ""} — ${m.district} / ${m.zoneName}: ${m.scheduleSummary}${m.sourceUrl ? ` [Fonte: ${m.sourceUrl}]` : ""}`
+      )
+      .join("\n");
+  }
+
   private async resolveDmWasteContext(
     memberships: Array<{ member: GroupMember; group: CondoGroup }>,
     personalMunicipality?: string | null
@@ -1356,10 +1374,16 @@ export class BotOrchestrator {
           return "⚠️ Funzione AI `/dove` non attiva: configura `GEMINI_API_KEY` o `OPENROUTER_API_KEY`.";
         }
         const queryText = combineWithReplyContext(restText, event.replyToText);
+        const municipality = dmWasteCtx ? dmWasteCtx.municipality : group.municipality;
+        const streetMatchesText = await this.resolveStreetMatchesText(
+          municipality,
+          queryText
+        );
         return this.llm.classifyWasteItem({
           queryText,
-          municipality: dmWasteCtx ? dmWasteCtx.municipality : group.municipality,
+          municipality,
           wasteRulesText: dmWasteCtx ? dmWasteCtx.wasteRulesText : group.wasteRulesText,
+          streetMatchesText,
           media: event.media,
           isPrivateChat: true,
         });
@@ -1575,10 +1599,15 @@ export class BotOrchestrator {
       }
       const queryText = combineWithReplyContext(restText, event.replyToText);
       const wasteCtx = await this.resolveGroupWasteContext(group);
+      const streetMatchesText = await this.resolveStreetMatchesText(
+        wasteCtx.municipality,
+        queryText
+      );
       return this.llm.classifyWasteItem({
         queryText,
         municipality: wasteCtx.municipality,
         wasteRulesText: wasteCtx.wasteRulesText,
+        streetMatchesText,
         media: event.media,
       });
     }
@@ -1829,10 +1858,16 @@ export class BotOrchestrator {
             dmIntent.wasteItemQuery ?? trimmed,
             event.replyToText
           );
+          const municipality = dmWasteCtx ? dmWasteCtx.municipality : group.municipality;
+          const streetMatchesText = await this.resolveStreetMatchesText(
+            municipality,
+            queryText
+          );
           return this.llm.classifyWasteItem({
             queryText,
-            municipality: dmWasteCtx ? dmWasteCtx.municipality : group.municipality,
+            municipality,
             wasteRulesText: dmWasteCtx ? dmWasteCtx.wasteRulesText : group.wasteRulesText,
+            streetMatchesText,
             media: event.media,
             isPrivateChat: true,
           });
@@ -1979,10 +2014,15 @@ export class BotOrchestrator {
           event.replyToText
         );
         const wasteCtx = await this.resolveGroupWasteContext(group);
+        const streetMatchesText = await this.resolveStreetMatchesText(
+          wasteCtx.municipality,
+          queryText
+        );
         return this.llm.classifyWasteItem({
           queryText,
           municipality: wasteCtx.municipality,
           wasteRulesText: wasteCtx.wasteRulesText,
+          streetMatchesText,
           media: event.media,
         });
       }

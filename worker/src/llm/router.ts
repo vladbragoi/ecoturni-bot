@@ -262,6 +262,7 @@ export interface LLMClient {
     queryText: string;
     municipality: string | null;
     wasteRulesText: string | null;
+    streetMatchesText?: string | null;
     media?: MediaAttachment;
     isPrivateChat?: boolean;
   }): Promise<string>;
@@ -1148,12 +1149,15 @@ export class FreeLLMRouter implements LLMClient {
     queryText: string;
     municipality: string | null;
     wasteRulesText: string | null;
+    streetMatchesText?: string | null;
     media?: MediaAttachment;
     isPrivateChat?: boolean;
   }): Promise<string> {
     const mediaInstruction = params.media
       ? " E presente una foto: leggi anche eventuali simboli o diciture di smaltimento sull'etichetta (es. codici materiale o 'Raccolta Plastica/Carta/Alluminio') e combinali con il regolamento del comune."
       : "";
+    const streetInstruction =
+      " Se e presente la sezione 'Stradario ufficiale salvato', usala come fonte prioritaria per indicare con precisione Circoscrizione, Zona, giorni di raccolta porta a porta, orari di esposizione ed eventuali tratti/civici della via richiesta. Non invitare mai l'utente a 'inserire il proprio indirizzo sul sito' se nel regolamento non e indicato un motore di ricerca per indirizzo.";
     const privateChatInstruction = params.isPrivateChat
       ? " Sei in chat privata: non menzionare mai nomi di condomini o gruppi configurati."
       : "";
@@ -1172,6 +1176,7 @@ export class FreeLLMRouter implements LLMClient {
       "NON inventare MAI siti web/URL, indirizzi, orari di apertura, email o numeri di telefono che non siano presenti nel regolamento locale salvato: " +
       "se un dato specifico (es. orario o URL) manca, dillo chiaramente senza indovinarlo." +
       mediaInstruction +
+      streetInstruction +
       privateChatInstruction;
 
     const prompt = [
@@ -1179,10 +1184,15 @@ export class FreeLLMRouter implements LLMClient {
         ? `Comune di riferimento: ${params.municipality ?? "Non specificato"}`
         : `Comune del condominio: ${params.municipality ?? "Non specificato"}`,
       `Regolamento locale salvato:\n${params.wasteRulesText ?? "(Nessun regolamento caricato)"}`,
+      params.streetMatchesText?.trim()
+        ? `Stradario ufficiale salvato (vie corrispondenti alla richiesta):\n${params.streetMatchesText.trim()}`
+        : "",
       params.isPrivateChat
         ? `Richiesta utente: "${params.queryText || "Dove devo buttare l'oggetto mostrato nell'immagine?"}"`
         : `Richiesta del condomino: "${params.queryText || "Dove devo buttare l'oggetto mostrato nell'immagine?"}"`,
-    ].join("\n\n");
+    ]
+      .filter(Boolean)
+      .join("\n\n");
 
     return this.generate({
       operation: "classify_waste_item",

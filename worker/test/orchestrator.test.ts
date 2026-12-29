@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { signHmacSha256, verifyHmacSha256 } from "../src/adapters/crypto.js";
-import { CondoRepository } from "../src/db/repository.js";
+import { CondoRepository, extractStreetSearchTerms } from "../src/db/repository.js";
 import type { LLMClient } from "../src/llm/router.js";
 import { AnalyticsService } from "../src/services/analytics.js";
 import { BotOrchestrator } from "../src/services/orchestrator.js";
@@ -38,6 +38,9 @@ function createInMemoryD1(): D1Database {
   );
   sqlite.exec(
     readFileSync(resolve(process.cwd(), "migrations/0009_municipal_regulations.sql"), "utf-8")
+  );
+  sqlite.exec(
+    readFileSync(resolve(process.cwd(), "migrations/0010_municipal_street_schedules.sql"), "utf-8")
   );
 
   const makeStmt = (sql: string, bound: unknown[] = []): D1PreparedStatement => {
@@ -4432,5 +4435,151 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
       hasMedia: true,
       mediaKind: "image",
     });
+  });
+
+  it("extracts street names cleanly and injects street schedule matches for street-level queries", async () => {
+    expect(
+      extractStreetSearchTerms('Quando passano per il ritiro in questa via?\n(Riferito a: "Abito in via Giuseppe Garibaldi, 12")')
+    ).toEqual(["via giuseppe garibaldi", "giuseppe garibaldi", "garibaldi"]);
+    expect(extractStreetSearchTerms("Dove butto le pile?")).toEqual([]);
+    expect(
+      extractStreetSearchTerms("Abito in via Alessandro Manzoni quando passano?")
+    ).toEqual(["via alessandro manzoni", "alessandro manzoni", "manzoni"]);
+
+    const db = createInMemoryD1();
+    const localRepo = new CondoRepository(db);
+    const analytics = new AnalyticsService(db, "street-salt");
+    const adapter = new MockAdapter();
+
+    await localRepo.upsertMunicipalRegulation({
+      municipalityName: "Verona (AMIA)",
+      wasteRulesText: "Regolamento test Verona.",
+    });
+    await localRepo.upsertMunicipalStreetSchedule({
+      municipalityKey: "verona",
+      streetName: "Via Giuseppe Garibaldi",
+      district: "5ª Circoscrizione",
+      zoneName: "Zona Test Verde",
+      scheduleSummary: "Plastica-Metalli Martedì, Carta-Cartone Mercoledì; esposizione 19:00–21:00",
+      sourceUrl: "https://example.invalid/zone",
+    });
+    await localRepo.upsertMunicipalStreetSchedule({
+      municipalityKey: "verona",
+      streetName: "Via Alessandro Manzoni",
+      district: "4ª Circoscrizione",
+      zoneName: "Zona Test Gialla",
+      scheduleSummary: "Carta-Cartone Giovedì, Plastica-Metalli Venerdì; esposizione 19:00–21:00",
+      sourceUrl: "https://example.invalid/zone-4",
+    });
+
+    const captured: Array<{ streetMatchesText?: string | null }> = [];
+    const mockLlm: LLMClient = {
+      isConfigured: true,
+      async parseCensusReply() {
+        throw new Error("unused");
+      },
+      async extractMunicipalSchedule() {
+        throw new Error("unused");
+      },
+      async extractExistingCalendar() {
+        throw new Error("unused");
+      },
+      async extractWasteRegulation() {
+        throw new Error("unused");
+      },
+      async summarizeWasteRegulation() {
+        throw new Error("unused");
+      },
+      async classifyWasteItem(params) {
+        captured.push({ streetMatchesText: params.streetMatchesText ?? null });
+        return "📍 *Calendario*";
+      },
+      async parseUserIntent(params) {
+        return {
+          intent: "waste_question",
+          targetHouseholdHint: null,
+          wasteItemQuery: params.messageText,
+          binFilter: null,
+          targetDateIso: null,
+          municipalityName: null,
+          regulationText: null,
+          conversationalReply: null,
+        };
+      },
+    };
+
+    const waAdapter = {
+      channel: "whatsapp" as const,
+      async sendMessage(msg: Parameters<typeof adapter.sendMessage>[0]) {
+        return adapter.sendMessage(msg);
+      },
+      async sendDirectMessage(userId: string, text: string) {
+        return adapter.sendDirectMessage(userId, text);
+      },
+      async fetchGroupParticipants() {
+        return adapter.fetchGroupParticipants();
+      },
+    };
+
+    const orch = new BotOrchestrator(
+      localRepo,
+      mockLlm,
+      {
+        defaultTimezone: "Europe/Rome",
+        defaultReminderTime: "09:00",
+        publicBaseUrl: "https://ecoturni.example.com",
+        censusDmsPerTick: 2,
+      },
+      analytics
+    );
+
+    const now = new Date("2026-12-29T08:05:00.000Z");
+    await localRepo.setUserDmMunicipality("whatsapp", "wa-street-user@s.whatsapp.net", "Verona");
+
+    // 1. Quoted reply containing street name injects exact matching row
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "st-1",
+        chatId: "wa-street-user@s.whatsapp.net",
+        isGroup: false,
+        senderId: "wa-street-user@s.whatsapp.net",
+        senderName: "Utente",
+        text: "Quando passano per il ritiro in questa via?",
+        replyToText: "Abito in via Giuseppe Garibaldi, 12",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      waAdapter,
+      now
+    );
+
+    expect(captured.at(-1)?.streetMatchesText).toContain("Via Giuseppe Garibaldi");
+    expect(captured.at(-1)?.streetMatchesText).toContain("5ª Circoscrizione");
+    expect(captured.at(-1)?.streetMatchesText).toContain("Plastica-Metalli Martedì");
+    expect(captured.at(-1)?.streetMatchesText).not.toContain("Via Alessandro Manzoni");
+
+    // 2. Non-street waste question passes null (no D1 false matches)
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "st-2",
+        chatId: "wa-street-user@s.whatsapp.net",
+        isGroup: false,
+        senderId: "wa-street-user@s.whatsapp.net",
+        senderName: "Utente",
+        text: "Dove butto le pile?",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      waAdapter,
+      now
+    );
+
+    expect(captured.at(-1)?.streetMatchesText).toBeNull();
   });
 });
