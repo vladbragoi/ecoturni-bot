@@ -127,4 +127,5 @@ No: la soluzione adotta standard aperti (SQL standard, JSON, RFC 5545 iCalendar 
 
 ---
 
+*Presentazione esecutiva interattiva offline (10 slide, esportabile in PDF 16:9): [amia-presentation-deck.html](amia-presentation-deck.html).*  
 *Per l'approfondimento tecnico, architetturale e di conformità GDPR/Sicurezza rivolto a IT e DPO: [ARCHITECTURE_EXECUTIVE.md](ARCHITECTURE_EXECUTIVE.md).*

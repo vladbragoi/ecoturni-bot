@@ -114,6 +114,7 @@ Per collegare WhatsApp in sicurezza (zero QR nei log), invia `/wa` in chat priva
 ## Documentazione
 
 - [docs/AMIA_PROPOSAL.md](docs/AMIA_PROPOSAL.md) — Proposta strategica, commerciale e marketing di alto livello per **AMIA Verona**.
+- [docs/amia-presentation-deck.html](docs/amia-presentation-deck.html) — Presentazione esecutiva interattiva offline (10 slide, zero CDN, esportabile in PDF 16:9) per l'incontro con **AMIA Verona**.
 - [docs/ARCHITECTURE_EXECUTIVE.md](docs/ARCHITECTURE_EXECUTIVE.md) — Architettura di alto livello, GDPR, sicurezza e roadmap Enterprise per IT & DPO AMIA.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Architettura tecnica dettagliata, flussi dati, modello di sicurezza (HMAC v2, isolamento multi-tenant, CSP) e circuit breaker LLM.
 - [docs/USER_GUIDE.md](docs/USER_GUIDE.md) — Guida completa in italiano per residenti e amministratori.

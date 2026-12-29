@@ -1,0 +1,1108 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <title>EcoTurni per AMIA Verona — Presentazione Esecutiva</title>
+  <style>
+    :root {
+      --bg: #f4f7f5;
+      --card: #ffffff;
+      --secondary: #eef3f0;
+      --border: #d5dfd9;
+      --card-border: #e3ebe6;
+      --fg: #102019;
+      --muted: #4c6258;
+      --primary: #0f766e;
+      --primary-fg: #ffffff;
+      --success: #15803d;
+      --accent: #0369a1;
+      --warning: #b45309;
+      --error: #b91c1c;
+      --chart-1: #0f766e;
+      --chart-2: #15803d;
+      --chart-3: #0369a1;
+      --chart-4: #0d9488;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1411;
+        --card: #12201b;
+        --secondary: #192b24;
+        --border: #2a4037;
+        --card-border: #22352d;
+        --fg: #ecf3ef;
+        --muted: #9eb3a8;
+        --primary: #2dd4bf;
+        --primary-fg: #042f2e;
+        --success: #4ade80;
+        --accent: #38bdf8;
+        --warning: #fbbf24;
+        --error: #f87171;
+        --chart-1: #2dd4bf;
+        --chart-2: #4ade80;
+        --chart-3: #38bdf8;
+        --chart-4: #14b8a6;
+      }
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; }
+    body {
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+      line-height: 1.5;
+      font-size: 15px;
+    }
+
+    h1, h2, h3, p, ul, ol, figure { margin: 0; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.85em;
+      background: var(--secondary);
+      padding: 0.1rem 0.35rem;
+      border-radius: 0.3rem;
+      border: 1px solid var(--card-border);
+    }
+
+    :where(a:any-link, button, [tabindex="0"]):focus-visible {
+      outline: 3px solid var(--primary);
+      outline-offset: 2px;
+    }
+
+    .skip-link {
+      position: absolute;
+      inset-inline-start: 1rem;
+      inset-block-start: -4rem;
+      z-index: 100;
+      padding: 0.5rem 1rem;
+      background: var(--primary);
+      color: var(--primary-fg);
+      border-radius: 0.5rem;
+      font-weight: 600;
+      text-decoration: none;
+    }
+    .skip-link:focus { inset-block-start: 0.75rem; }
+
+    .visually-hidden:where(:not(:focus-within, :active)) {
+      position: absolute !important;
+      clip-path: inset(50%) !important;
+      overflow: hidden !important;
+      width: 1px !important;
+      height: 1px !important;
+      margin: -1px !important;
+      padding: 0 !important;
+      border: 0 !important;
+      white-space: nowrap !important;
+    }
+
+    .deck-shell {
+      max-inline-size: 74rem;
+      margin-inline: auto;
+      padding: 1rem;
+    }
+    @media (min-width: 640px) {
+      .deck-shell { padding: 1.25rem 1.75rem 2rem; }
+    }
+
+    .toolbar { margin-block-end: 1rem; display: grid; gap: 0.75rem; }
+    .toolbar-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+    .toolbar-sep {
+      border-block-start: 1px solid var(--card-border);
+      padding-block-start: 0.65rem;
+    }
+    .brand { display: flex; align-items: center; gap: 0.65rem; min-inline-size: 0; }
+    .brand-title { font-size: 0.95rem; font-weight: 700; letter-spacing: -0.01em; }
+    .brand-sub { font-size: 0.75rem; color: var(--muted); }
+    .btn-group { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+
+    .control-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.4rem;
+      min-block-size: 36px;
+      min-inline-size: 36px;
+      padding: 0.4rem 0.85rem;
+      border-radius: 0.5rem;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--fg);
+      font-size: 0.8125rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background-color 150ms ease, border-color 150ms ease;
+    }
+    .control-btn:hover:not(:disabled) { border-color: var(--primary); background: var(--secondary); }
+    .control-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .control-btn.is-primary { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
+    .control-btn.is-primary:hover:not(:disabled) { filter: brightness(1.06); background: var(--primary); }
+    .control-btn[aria-pressed="true"] { border-color: var(--primary); background: var(--secondary); }
+
+    .counter {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.75rem;
+      font-variant-numeric: tabular-nums;
+      color: var(--muted);
+      padding-inline: 0.35rem;
+    }
+    .dots-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 0.125rem; }
+    .dot-btn {
+      min-block-size: 28px;
+      min-inline-size: 28px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 999px;
+      border: none;
+      background: transparent;
+      cursor: pointer;
+      padding: 0;
+    }
+    .dot-btn::before {
+      content: "";
+      inline-size: 9px;
+      block-size: 9px;
+      border-radius: 999px;
+      background: var(--border);
+      transition: transform 150ms ease, background-color 150ms ease;
+    }
+    .dot-btn[aria-current="step"]::before { background: var(--primary); transform: scale(1.3); }
+
+    progress.deck-progress {
+      inline-size: 100%;
+      block-size: 6px;
+      border-radius: 999px;
+      overflow: hidden;
+      border: none;
+      background: var(--secondary);
+      appearance: none;
+    }
+    progress.deck-progress::-webkit-progress-bar { background: var(--secondary); border-radius: 999px; }
+    progress.deck-progress::-webkit-progress-value { background: var(--primary); border-radius: 999px; }
+    progress.deck-progress::-moz-progress-bar { background: var(--primary); border-radius: 999px; }
+
+    .slide {
+      display: none;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 1rem;
+      padding: 1.5rem;
+      margin-block-end: 1.25rem;
+      position: relative;
+      overflow: hidden;
+    }
+    @media (min-width: 640px) {
+      .slide { padding: 2.25rem 2.75rem; min-block-size: 36rem; }
+    }
+    .slide.is-active,
+    body.view-all .slide {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 1.25rem;
+    }
+    body.view-all .slide { margin-block-end: 1.75rem; }
+
+    .slide-accent-bar {
+      position: absolute;
+      inset-block-start: 0;
+      inset-inline-start: 0;
+      inset-inline-end: 0;
+      block-size: 4px;
+      background: linear-gradient(90deg, var(--primary), var(--success), var(--accent));
+    }
+    .slide-header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 1rem;
+      flex-wrap: wrap;
+      border-block-end: 1px solid var(--card-border);
+      padding-block-end: 0.7rem;
+    }
+    .slide-kicker {
+      font-size: 0.75rem;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--primary);
+    }
+    .slide-num { font-size: 0.75rem; font-variant-numeric: tabular-nums; color: var(--muted); }
+    .slide-body { margin-block: auto; display: grid; gap: 1rem; }
+    .slide-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      flex-wrap: wrap;
+      border-block-start: 1px solid var(--card-border);
+      padding-block-start: 0.7rem;
+      font-size: 0.75rem;
+      color: var(--muted);
+    }
+
+    .hero-title { font-size: clamp(2rem, 4.5vw, 3.2rem); font-weight: 800; letter-spacing: -0.025em; line-height: 1.1; }
+    .slide-title { font-size: clamp(1.35rem, 2.5vw, 1.9rem); font-weight: 750; letter-spacing: -0.02em; line-height: 1.2; }
+    .lead { font-size: clamp(1rem, 1.6vw, 1.2rem); color: var(--muted); max-inline-size: 56ch; }
+    .sublead { font-size: 0.95rem; color: var(--muted); max-inline-size: 68ch; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      inline-size: fit-content;
+      padding: 0.3rem 0.75rem;
+      border-radius: 999px;
+      border: 1px solid var(--card-border);
+      background: var(--secondary);
+      font-size: 0.75rem;
+      font-weight: 600;
+    }
+
+    .grid-2 { display: grid; gap: 0.9rem; grid-template-columns: 1fr; }
+    .grid-3 { display: grid; gap: 0.9rem; grid-template-columns: 1fr; }
+    .grid-4 { display: grid; gap: 0.75rem; grid-template-columns: repeat(2, 1fr); }
+    .grid-12 { display: grid; gap: 1rem; grid-template-columns: 1fr; }
+    @media (min-width: 720px) {
+      .grid-2 { grid-template-columns: repeat(2, 1fr); }
+      .grid-3 { grid-template-columns: repeat(3, 1fr); }
+      .grid-4 { grid-template-columns: repeat(4, 1fr); }
+      .grid-12 { grid-template-columns: repeat(12, 1fr); align-items: start; }
+      .span-7 { grid-column: span 7; }
+      .span-5 { grid-column: span 5; }
+    }
+
+    .panel {
+      background: var(--bg);
+      border: 1px solid var(--card-border);
+      border-radius: 0.85rem;
+      padding: 1rem 1.15rem;
+      display: grid;
+      gap: 0.35rem;
+    }
+    .panel-sec {
+      background: var(--secondary);
+      border: 1px solid var(--card-border);
+      border-radius: 0.85rem;
+      padding: 1rem 1.15rem;
+      display: grid;
+      gap: 0.3rem;
+    }
+    .panel-accent { border: 2px solid var(--primary); }
+    .kpi-num { font-size: 1.75rem; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1.1; }
+    .eyebrow { font-size: 0.75rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; }
+    .c-primary { color: var(--primary); }
+    .c-success { color: var(--success); }
+    .c-accent { color: var(--accent); }
+    .c-warning { color: var(--warning); }
+    .c-error { color: var(--error); }
+    .muted { color: var(--muted); }
+    .text-sm { font-size: 0.875rem; }
+    .text-xs { font-size: 0.75rem; }
+
+    .chat-box {
+      background: var(--secondary);
+      border: 1px solid var(--border);
+      border-radius: 1rem;
+      padding: 1rem;
+      display: grid;
+      gap: 0.65rem;
+    }
+    .bubble {
+      background: var(--card);
+      border: 1px solid var(--card-border);
+      border-radius: 0.75rem;
+      padding: 0.65rem 0.8rem;
+      font-size: 0.85rem;
+    }
+    .bubble-user { margin-inline-start: 1.25rem; }
+    .bubble-bot { margin-inline-end: 0.75rem; border-color: var(--primary); }
+    .bubble-ok { margin-inline-end: 0.75rem; border-color: var(--success); }
+
+    .list { padding-inline-start: 1.15rem; display: grid; gap: 0.3rem; color: var(--muted); font-size: 0.875rem; }
+    .svg-wrap { overflow-x: auto; }
+    .svg-wrap svg { display: block; inline-size: 100%; block-size: auto; }
+
+    .table-wrapper {
+      overflow: auto;
+      max-inline-size: 100%;
+      container-type: inline-size;
+      border: 1px solid var(--card-border);
+      border-radius: 0.75rem;
+    }
+    .cmp-table { inline-size: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.875rem; }
+    .cmp-table caption {
+      text-align: start;
+      padding: 0.6rem 0.9rem;
+      font-size: 0.75rem;
+      font-weight: 600;
+      color: var(--muted);
+      background: var(--secondary);
+      border-block-end: 1px solid var(--card-border);
+    }
+    .cmp-table thead { position: sticky; inset-block-start: 0; z-index: 1; }
+    .cmp-table th, .cmp-table td {
+      padding: 0.68rem 0.9rem;
+      text-align: start;
+      vertical-align: top;
+      border-block-end: 1px solid var(--card-border);
+    }
+    .cmp-table thead th { background: var(--secondary); font-weight: 700; font-size: 0.8125rem; }
+    .cmp-table tbody th { position: sticky; inset-inline-start: 0; background: var(--card); font-weight: 600; }
+    .cmp-table tbody tr:last-child th, .cmp-table tbody tr:last-child td { border-block-end: none; }
+
+    @container (width < 600px) {
+      .cmp-table, .cmp-table thead, .cmp-table tbody, .cmp-table tr, .cmp-table th, .cmp-table td { display: block; }
+      .cmp-table thead { display: none; }
+      .cmp-table tr { margin: 0.75rem; border: 1px solid var(--card-border); border-radius: 0.5rem; overflow: hidden; }
+      .cmp-table tbody th { position: static; background: var(--secondary); border-block-end: 1px solid var(--card-border); }
+      .cmp-table td { border-block-end: 1px solid var(--card-border); }
+      .cmp-table td::before { content: attr(data-label) ": "; font-weight: 700; color: var(--muted); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
+    }
+
+    @page { size: 16in 9in; margin: 0; }
+    @media print {
+      :root {
+        --bg: #f4f7f5;
+        --card: #ffffff;
+        --secondary: #eef3f0;
+        --border: #d5dfd9;
+        --card-border: #e3ebe6;
+        --fg: #102019;
+        --muted: #4c6258;
+        --primary: #0f766e;
+        --primary-fg: #ffffff;
+        --success: #15803d;
+        --accent: #0369a1;
+        --warning: #b45309;
+        --error: #b91c1c;
+        --chart-1: #0f766e;
+        --chart-2: #15803d;
+        --chart-3: #0369a1;
+        --chart-4: #0d9488;
+      }
+      * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+      html, body { background: #ffffff !important; color: #102019 !important; }
+      .no-print { display: none !important; }
+      .deck-shell { max-inline-size: none !important; padding: 0 !important; margin: 0 !important; }
+      .slide, body.view-all .slide {
+        display: flex !important;
+        flex-direction: column !important;
+        justify-content: space-between !important;
+        inline-size: 16in !important;
+        block-size: 9in !important;
+        min-block-size: 9in !important;
+        margin: 0 !important;
+        border: none !important;
+        border-radius: 0 !important;
+        padding: 0.6in 0.75in !important;
+        background: #ffffff !important;
+        break-after: page;
+        page-break-after: always;
+      }
+      .slide:last-child { break-after: auto; page-break-after: auto; }
+    }
+  </style>
+</head>
+<body>
+  <a href="#deck-main" class="skip-link">Vai alle slide</a>
+
+  <div class="deck-shell">
+    <header class="toolbar no-print">
+      <div class="toolbar-row">
+        <div class="brand">
+          <svg aria-hidden="true" width="28" height="28" viewBox="0 0 28 28" fill="none">
+            <rect width="28" height="28" rx="8" fill="var(--primary)" opacity="0.16" />
+            <path d="M14 6l3 5.2H11L14 6zm-5.6 10.6l3-5.2 3 5.2H8.4zm8.2 0l3-5.2 3 5.2h-6z" fill="var(--primary)" />
+          </svg>
+          <div>
+            <div class="brand-title">EcoTurni per AMIA Verona</div>
+            <div class="brand-sub">Presentazione Esecutiva Offline · 10 Slide · Pronta per PDF 16:9</div>
+          </div>
+        </div>
+
+        <nav aria-label="Azioni presentazione" class="btn-group">
+          <button type="button" id="toggle-view-btn" class="control-btn" aria-pressed="false">
+            <span id="toggle-view-label">Vista Tutte</span>
+          </button>
+          <button type="button" id="print-btn" class="control-btn is-primary">Esporta PDF / Stampa</button>
+        </nav>
+      </div>
+
+      <div class="toolbar-row toolbar-sep">
+        <nav aria-label="Navigazione slide" class="btn-group">
+          <button type="button" id="prev-btn" class="control-btn" aria-label="Slide precedente">← Prec</button>
+          <span id="slide-counter" class="counter">1 / 10</span>
+          <button type="button" id="next-btn" class="control-btn" aria-label="Slide successiva">Succ →</button>
+        </nav>
+        <div id="dots-nav" class="dots-nav" role="group" aria-label="Seleziona slide"></div>
+      </div>
+
+      <progress id="deck-progress" class="deck-progress" value="1" max="10" aria-label="Progresso presentazione"></progress>
+      <div id="live-status" class="visually-hidden" aria-live="polite"></div>
+    </header>
+
+    <main id="deck-main">
+      <!-- SLIDE 1 -->
+      <article class="slide is-active" data-slide="1" data-title="Copertina">
+        <div class="slide-accent-bar" aria-hidden="true"></div>
+        <div class="slide-header">
+          <span class="slide-kicker">Proposta Strategica &amp; Architetturale</span>
+          <span class="slide-num">Slide 01 / 10</span>
+        </div>
+        <div class="slide-body">
+          <span class="pill"><span aria-hidden="true">♻</span> Nuovo Porta a Porta &amp; Bidoni Condominiali</span>
+          <h1 class="hero-title">EcoTurni per AMIA Verona</h1>
+          <p class="lead">
+            L’assistente civico AI <strong>Zero-App</strong> su WhatsApp e Telegram per accompagnare cittadini, famiglie e condomini nella raccolta differenziata, ridurre il carico sul Customer Care e migliorare la qualità del conferimento.
+          </p>
+          <div class="grid-4">
+            <div class="panel-sec">
+              <div class="kpi-num c-primary">574</div>
+              <div class="text-xs"><strong>Vie Verona già mappate</strong></div>
+              <div class="text-xs muted">4ª–7ª Circoscrizione</div>
+            </div>
+            <div class="panel-sec">
+              <div class="kpi-num c-success">Zero-App</div>
+              <div class="text-xs"><strong>WhatsApp &amp; Telegram</strong></div>
+              <div class="text-xs muted">Nessun download o login</div>
+            </div>
+            <div class="panel-sec">
+              <div class="kpi-num c-accent">GDPR</div>
+              <div class="text-xs"><strong>Privacy-by-Design</strong></div>
+              <div class="text-xs muted">Analytics anonime Zero-PII</div>
+            </div>
+            <div class="panel-sec">
+              <div class="kpi-num">120</div>
+              <div class="text-xs"><strong>Test CI automatizzati</strong></div>
+              <div class="text-xs muted">104 Worker + 16 Go (-race)</div>
+            </div>
+          </div>
+        </div>
+        <div class="slide-footer">
+          <span>EcoTurni AI · Proposta per Direzione, Area Porta a Porta, IT &amp; DPO AMIA Verona</span>
+          <span>Usa ← / → o i pulsanti per navigare</span>
+        </div>
+      </article>
+
+      <!-- SLIDE 2 -->
+      <article class="slide" data-slide="2" data-title="La Sfida dell'Ultimo Miglio">
+        <div class="slide-accent-bar" aria-hidden="true"></div>
+        <div class="slide-header">
+          <span class="slide-kicker">01 · Il Contesto Operativo</span>
+          <span class="slide-num">Slide 02 / 10</span>
+        </div>
+        <div class="slide-body">
+          <h2 class="slide-title">La sfida dell’ultimo miglio nella transizione al Porta a Porta</h2>
+          <p class="sublead">L’efficacia del nuovo sistema di raccolta dipende dall’adozione quotidiana dentro ogni palazzo: quando mancano risposte immediate, aumentano chiamate ripetitive, errori e attriti tra vicini.</p>
+          <div class="grid-2">
+            <div class="panel">
+              <div class="eyebrow c-warning">AMIA · Customer Care</div>
+              <h3>Picchi su Numero Verde ed Ecosportello</h3>
+              <p class="text-sm muted">Domande ripetitive su giorni di passaggio per singola via, orari delle Isole Ecologiche, Ecomobile, ritiro ingombranti, tessere e dotazioni.</p>
+            </div>
+            <div class="panel">
+              <div class="eyebrow c-error">Squadre di Raccolta</div>
+              <h3>Non conformità e mancati ritiri</h3>
+              <p class="text-sm muted">Esposizioni nel giorno sbagliato o sacchi contaminati nei bidoni condominiali generano rientri, costi extra e peggioramento della qualità delle frazioni.</p>
+            </div>
+            <div class="panel">
+              <div class="eyebrow c-primary">Condomini &amp; Amministratori</div>
+              <h3>Coordinamento dei turni complesso</h3>
+              <p class="text-sm muted">Incertezza su “a chi tocca oggi esporre il bidone”, assenze non coperte, scambi persi nella chat condominiale e rischio di sanzioni collettive.</p>
+            </div>
+            <div class="panel">
+              <div class="eyebrow c-accent">Cittadini</div>
+              <h3>Bassa adozione delle app tradizionali</h3>
+              <p class="text-sm muted">Scaricare, aggiornare e ricordare un’altra app comunale crea frizione: dopo poche settimane gli utenti tornano al PDF statico o alla telefonata.</p>
+            </div>
+          </div>
+        </div>
+        <div class="slide-footer">
+          <span>EcoTurni per AMIA Verona</span>
+          <span>La sfida dell’ultimo miglio</span>
+        </div>
+      </article>
+
+      <!-- SLIDE 3 -->
+      <article class="slide" data-slide="3" data-title="La Soluzione Zero-App">
+        <div class="slide-accent-bar" aria-hidden="true"></div>
+        <div class="slide-header">
+          <span class="slide-kicker">02 · La Soluzione</span>
+          <span class="slide-num">Slide 03 / 10</span>
+        </div>
+        <div class="slide-body">
+          <h2 class="slide-title">Un assistente civico 24/7 già dentro WhatsApp e Telegram</h2>
+          <div class="grid-12">
+            <div class="span-7" style="display:grid;gap:0.75rem;">
+              <div class="panel">
+                <h3>1. “Dove lo butto?” AI (Testo e Foto)</h3>
+                <p class="text-sm muted">Risposte istantanee ancorate esclusivamente al regolamento ufficiale verificato AMIA: frazioni, eccezioni, Isole Ecologiche, Ecomobile, ingombranti e tessere.</p>
+              </div>
+              <div class="panel">
+                <h3>2. Stradario Porta a Porta Istantaneo</h3>
+                <p class="text-sm muted">Ricerca tollerante a prefissi e abbreviazioni (<code>v.le</code>, <code>c.so</code>, <code>l.go</code>) con priorità esatta sulle <strong>574 vie</strong> di 4ª–7ª Circoscrizione.</p>
+              </div>
+              <div class="panel">
+                <h3>3. Turni Condominiali Deterministici</h3>
+                <p class="text-sm muted">Censimento per nucleo familiare (1 turno/appartamento), scambi atomici, promemoria, <code>/fatto</code> dalle ore 16:00, bacheca PDF stampabile e feed iCal (<code>.ics</code>).</p>
+              </div>
+              <div class="panel">
+                <h3>4. Educazione Civica &amp; Riepilogo Annuale</h3>
+                <p class="text-sm muted">Con <code>/riepilogo</code> ogni utente celebra i propri risultati dell’anno (turni confermati, frazioni esposte, scambi e badge civico).</p>
+              </div>
+            </div>
+            <div class="span-5 chat-box" aria-label="Esempio conversazione con EcoTurni">
+              <div class="eyebrow muted">Anteprima interazione naturale</div>
+              <div class="bubble bubble-user">
+                <div class="text-xs muted"><strong>Cittadino (DM)</strong></div>
+                Quando passa la plastica in v.le delle Nazioni?
+              </div>
+              <div class="bubble bubble-bot">
+                <div class="text-xs c-primary"><strong>EcoTurni · AMIA</strong></div>
+                Match esatto dallo stradario verificato: restituisce <strong>circoscrizione</strong>, <strong>zona</strong> e <strong>calendario settimanale</strong> della via in pochi secondi.
+              </div>
+              <div class="bubble bubble-user">
+                <div class="text-xs muted"><strong>Condomino (Gruppo Scala A)</strong></div>
+                @EcoTurni settimana prossima sono via, posso scambiare con il nucleo successivo?
+              </div>
+              <div class="bubble bubble-ok">
+                <div class="text-xs c-success"><strong>EcoTurni · Gruppo</strong></div>
+                Propone lo <strong>scambio atomico</strong> tra settimane diverse e aggiorna automaticamente bacheca PDF e feed <code>.ics</code> alla conferma.
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="slide-footer">
+          <span>EcoTurni per AMIA Verona</span>
+          <span>Nessuna app da installare · Dati ufficiali verificati</span>
+        </div>
+      </article>
+
+      <!-- SLIDE 4 -->
+      <article class="slide" data-slide="4" data-title="Asset Già Operativo per Verona">
+        <div class="slide-accent-bar" aria-hidden="true"></div>
+        <div class="slide-header">
+          <span class="slide-kicker">03 · Prontezza sul Territorio</span>
+          <span class="slide-num">Slide 04 / 10</span>
+        </div>
+        <div class="slide-body">
+          <h2 class="slide-title">Base conoscenza Verona già indicizzata: 574 vie pronte al pilota</h2>
+          <div class="grid-12">
+            <figure class="span-7 panel">
+              <div class="svg-wrap">
+                <svg role="img" aria-labelledby="streets-chart-title" viewBox="0 0 560 250">
+                  <title id="streets-chart-title">Distribuzione delle 574 vie AMIA Verona mappate per Circoscrizione: 4a 124 vie, 5a 170 vie, 6a 152 vie, 7a 128 vie.</title>
+                  <g font-size="13">
+                    <text x="16" y="42" font-weight="700" fill="var(--fg)">4ª Circoscrizione</text>
+                    <rect x="165" y="24" width="320" height="26" rx="6" fill="var(--secondary)" />
+                    <rect x="165" y="24" width="233" height="26" rx="6" fill="var(--chart-1)" />
+                    <text x="498" y="42" font-weight="700" fill="var(--fg)">124 vie</text>
+
+                    <text x="16" y="100" font-weight="700" fill="var(--fg)">5ª Circoscrizione</text>
+                    <rect x="165" y="82" width="320" height="26" rx="6" fill="var(--secondary)" />
+                    <rect x="165" y="82" width="320" height="26" rx="6" fill="var(--chart-2)" />
+                    <text x="498" y="100" font-weight="700" fill="var(--fg)">170 vie</text>
+
+                    <text x="16" y="158" font-weight="700" fill="var(--fg)">6ª Circoscrizione</text>
+                    <rect x="165" y="140" width="320" height="26" rx="6" fill="var(--secondary)" />
+                    <rect x="165" y="140" width="286" height="26" rx="6" fill="var(--chart-3)" />
+                    <text x="498" y="158" font-weight="700" fill="var(--fg)">152 vie</text>
+
+                    <text x="16" y="216" font-weight="700" fill="var(--fg)">7ª Circoscrizione</text>
+                    <rect x="165" y="198" width="320" height="26" rx="6" fill="var(--secondary)" />
+                    <rect x="165" y="198" width="241" height="26" rx="6" fill="var(--chart-4)" />
+                    <text x="498" y="216" font-weight="700" fill="var(--fg)">128 vie</text>
+                  </g>
+                </svg>
+              </div>
+              <figcaption class="text-xs muted">Totale: <strong>574 vie</strong> caricate in <code>municipal_street_schedules</code> con ricerca exact-first e normalizzazione toponomastica.</figcaption>
+            </figure>
+            <div class="span-5" style="display:grid;gap:0.75rem;">
+              <div class="panel-sec">
+                <div class="eyebrow c-primary">Integrità Fonti</div>
+                <h3>Flag <code>is_verified = 1</code></h3>
+                <p class="text-sm muted">I regolamenti ufficiali globali sono protetti: nessun gruppo condominiale può sovrascriverli con modifiche accidentali.</p>
+              </div>
+              <div class="panel-sec">
+                <div class="eyebrow c-success">Multi-Modalità</div>
+                <h3>Sintesi o Testo Integrale</h3>
+                <p class="text-sm muted"><code>/regolamento</code> offre un riepilogo leggibile su smartphone; <code>/regolamento completo</code> mostra la guida integrale.</p>
+              </div>
+              <div class="panel-sec">
+                <div class="eyebrow c-accent">Scalabilità Territoriale</div>
+                <h3>Estendibile ad altri Comuni</h3>
+                <p class="text-sm muted">Ogni Comune ha regolamento e stradario isolati, senza collisioni tra omonimie geografiche.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="slide-footer">
+          <span>Dati verificati nel database D1 del prototipo (<code>municipal_street_schedules</code>)</span>
+          <span>4ª=124 · 5ª=170 · 6ª=152 · 7ª=128</span>
+        </div>
+      </article>
+
+      <!-- SLIDE 5 -->
+      <article class="slide" data-slide="5" data-title="Confronto App vs EcoTurni">
+        <div class="slide-accent-bar" aria-hidden="true"></div>
+        <div class="slide-header">
+          <span class="slide-kicker">04 · Vantaggio Competitivo</span>
+          <span class="slide-num">Slide 05 / 10</span>
+        </div>
+        <div class="slide-body">
+          <h2 class="slide-title">App comunale tradizionale vs EcoTurni per AMIA</h2>
+          <div tabindex="0" role="region" aria-labelledby="compare-caption" class="table-wrapper">
+            <table class="cmp-table">
+              <caption id="compare-caption">Confronto operativo tra un’applicazione mobile tradizionale e l’approccio Zero-App EcoTurni</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Criterio</th>
+                  <th scope="col">App Comunale Tradizionale</th>
+                  <th scope="col">EcoTurni per AMIA</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">Adozione cittadino</th>
+                  <td data-label="App Comunale Tradizionale">Richiede download, spazio sul telefono, aggiornamenti e login.</td>
+                  <td data-label="EcoTurni per AMIA"><strong>Zero-App:</strong> attivo su WhatsApp e Telegram già usati ogni giorno.</td>
+                </tr>
+                <tr>
+                  <th scope="row">Aggiornamento regolamenti</th>
+                  <td data-label="App Comunale Tradizionale">Rilascio nuove versioni app o PDF statici che restano obsoleti sui dispositivi.</td>
+                  <td data-label="EcoTurni per AMIA"><strong>Immediato lato server:</strong> un solo aggiornamento raggiunge subito tutti gli utenti.</td>
+                </tr>
+                <tr>
+                  <th scope="row">Coordinamento condominiale</th>
+                  <td data-label="App Comunale Tradizionale">Assente: informazione solo individuale, nessun turno o scambio.</td>
+                  <td data-label="EcoTurni per AMIA"><strong>Nativo:</strong> nuclei familiari, rotazione equa, scambi atomici, PDF bacheca e <code>.ics</code>.</td>
+                </tr>
+                <tr>
+                  <th scope="row">Dubbi su rifiuti ambigui</th>
+                  <td data-label="App Comunale Tradizionale">Ricerca manuale per parola chiave esatta nel dizionario.</td>
+                  <td data-label="EcoTurni per AMIA"><strong>Linguaggio naturale + foto:</strong> riconoscimento visivo e contesto colloquiale.</td>
+                </tr>
+                <tr>
+                  <th scope="row">Privacy &amp; dati personali</th>
+                  <td data-label="App Comunale Tradizionale">Spesso richiede email, telefono o profilazione dell’utente.</td>
+                  <td data-label="EcoTurni per AMIA"><strong>Privacy-by-Design:</strong> isolamento multi-tenant, DM ciechi ai gruppi, analytics Zero-PII.</td>
+                </tr>
+                <tr>
+                  <th scope="row">Costi di manutenzione</th>
+                  <td data-label="App Comunale Tradizionale">Manutenzione separata iOS/Android e store review continue.</td>
+                  <td data-label="EcoTurni per AMIA"><strong>Serverless Edge:</strong> unica codebase multi-canale ed estendibile multi-comune.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div class="slide-footer">
+          <span>EcoTurni per AMIA Verona</span>
+          <span>Confronto modello operativo</span>
+        </div>
+      </article>
+
+      <!-- SLIDE 6 -->
+      <article class="slide" data-slide="6" data-title="Osservatorio Analytics Zero-PII">
+        <div class="slide-accent-bar" aria-hidden="true"></div>
+        <div class="slide-header">
+          <span class="slide-kicker">05 · Data Intelligence Civica</span>
+          <span class="slide-num">Slide 06 / 10</span>
+        </div>
+        <div class="slide-body">
+          <h2 class="slide-title">Osservatorio Analytics Anonimo (Zero-PII) per decisioni migliori</h2>
+          <p class="sublead">Una dashboard direzionale separata trasforma le interazioni quotidiane in insight operativi <strong>senza mai conservare nomi, numeri di telefono o testo dei messaggi</strong>.</p>
+          <div class="grid-3">
+            <div class="panel">
+              <div class="eyebrow c-primary">Comunicazione</div>
+              <h3>Dubbi più frequenti</h3>
+              <p class="text-sm muted">Individua le frazioni e le regole meno chiare per mirare volantini, social e campagne informative AMIA.</p>
+            </div>
+            <div class="panel">
+              <div class="eyebrow c-success">Partecipazione</div>
+              <h3>Tasso completamento turni</h3>
+              <p class="text-sm muted">Monitora l’andamento aggregato dei turni confermati con <code>/fatto</code> e l’uso degli scambi nei condomini pilota.</p>
+            </div>
+            <div class="panel">
+              <div class="eyebrow c-accent">Trend Temporali</div>
+              <h3>Rollup mensili permanenti</h3>
+              <p class="text-sm muted">Conservazione storica dei KPI aggregati anche dopo la pulizia degli eventi tecnici grezzi (export CSV/JSON).</p>
+            </div>
+            <div class="panel">
+              <div class="eyebrow c-warning">Qualità Servizio</div>
+              <h3>Latenza p95 &amp; affidabilità AI</h3>
+              <p class="text-sm muted">Telemetria per provider/modello, monitoraggio errori sanitizzati e continuità del servizio h24.</p>
+            </div>
+            <div class="panel">
+              <div class="eyebrow c-primary">Pseudo-Anonimizzazione</div>
+              <h3>Salt crittografico dedicato</h3>
+              <p class="text-sm muted">Solo hash irreversibili (<code>anon_user_id</code>, <code>anon_group_id</code>): impossibile risalire all’identità dalla dashboard.</p>
+            </div>
+            <div class="panel">
+              <div class="eyebrow c-success">Accesso Protetto</div>
+              <h3>Magic Link monouso</h3>
+              <p class="text-sm muted">Nessuna password statica, nessun token in URL, sessioni revocabili lato DB (SSO/OIDC in Enterprise).</p>
+            </div>
+          </div>
+        </div>
+        <div class="slide-footer">
+          <span>EcoTurni per AMIA Verona</span>
+          <span>Dashboard direzionale separata · Export CSV / JSON</span>
+        </div>
+      </article>
+
+      <!-- SLIDE 7 -->
+      <article class="slide" data-slide="7" data-title="Architettura di Alto Livello">
+        <div class="slide-accent-bar" aria-hidden="true"></div>
+        <div class="slide-header">
+          <span class="slide-kicker">06 · Architettura IT &amp; Security</span>
+          <span class="slide-num">Slide 07 / 10</span>
+        </div>
+        <div class="slide-body">
+          <h2 class="slide-title">Edge Serverless multi-tenant con canali 100% intercambiabili</h2>
+          <figure class="panel svg-wrap">
+            <svg role="img" aria-labelledby="arch-diagram-title" viewBox="0 0 820 280" style="min-inline-size:640px;">
+              <title id="arch-diagram-title">Architettura EcoTurni: Canali WhatsApp, Telegram e Web collegati tramite adapter sicuri al Cloudflare Edge Core, al database D1 europeo con base conoscenza AMIA verificata e all'AI Router resiliente.</title>
+              <defs>
+                <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--muted)" />
+                </marker>
+              </defs>
+              <rect x="16" y="18" width="210" height="244" rx="12" fill="var(--secondary)" stroke="var(--border)" />
+              <text x="121" y="42" text-anchor="middle" font-size="12" font-weight="700" fill="var(--primary)">CANALI (ChannelAdapter)</text>
+              <rect x="30" y="58" width="182" height="54" rx="8" fill="var(--card)" stroke="var(--card-border)" />
+              <text x="121" y="81" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">WhatsApp</text>
+              <text x="121" y="99" text-anchor="middle" font-size="12" fill="var(--muted)">Pilota: Go · Prod: Meta API</text>
+              <rect x="30" y="126" width="182" height="54" rx="8" fill="var(--card)" stroke="var(--card-border)" />
+              <text x="121" y="149" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">Telegram</text>
+              <text x="121" y="167" text-anchor="middle" font-size="12" fill="var(--muted)">Webhook Serverless</text>
+              <rect x="30" y="194" width="182" height="54" rx="8" fill="var(--card)" stroke="var(--card-border)" />
+              <text x="121" y="217" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">Web / PDF + .ics</text>
+              <text x="121" y="235" text-anchor="middle" font-size="12" fill="var(--muted)">Link firmati &amp; Magic Link</text>
+
+              <line x1="226" y1="85" x2="278" y2="85" stroke="var(--muted)" stroke-width="2" marker-end="url(#arr)" />
+              <line x1="226" y1="153" x2="278" y2="153" stroke="var(--muted)" stroke-width="2" marker-end="url(#arr)" />
+              <line x1="226" y1="221" x2="278" y2="221" stroke="var(--muted)" stroke-width="2" marker-end="url(#arr)" />
+
+              <rect x="280" y="18" width="256" height="244" rx="12" fill="var(--secondary)" stroke="var(--primary)" stroke-width="1.5" />
+              <text x="408" y="42" text-anchor="middle" font-size="12" font-weight="700" fill="var(--primary)">EDGE CORE SERVERLESS</text>
+              <rect x="296" y="58" width="224" height="44" rx="8" fill="var(--card)" stroke="var(--card-border)" />
+              <text x="408" y="85" text-anchor="middle" font-size="12" font-weight="700" fill="var(--fg)">Security Gate (HMAC v2 · CSRF)</text>
+              <rect x="296" y="112" width="224" height="44" rx="8" fill="var(--card)" stroke="var(--card-border)" />
+              <text x="408" y="139" text-anchor="middle" font-size="12" font-weight="700" fill="var(--fg)">Orchestratore Multi-Tenant</text>
+              <rect x="296" y="166" width="224" height="40" rx="8" fill="var(--card)" stroke="var(--card-border)" />
+              <text x="408" y="191" text-anchor="middle" font-size="12" font-weight="700" fill="var(--fg)">Motore Deterministico RFC 5545</text>
+              <rect x="296" y="214" width="224" height="36" rx="8" fill="var(--card)" stroke="var(--card-border)" />
+              <text x="408" y="237" text-anchor="middle" font-size="12" font-weight="700" fill="var(--fg)">AI Router (Circuit Breaker)</text>
+
+              <line x1="536" y1="88" x2="588" y2="88" stroke="var(--muted)" stroke-width="2" marker-end="url(#arr)" />
+              <line x1="536" y1="158" x2="588" y2="158" stroke="var(--muted)" stroke-width="2" marker-end="url(#arr)" />
+              <line x1="536" y1="226" x2="588" y2="226" stroke="var(--muted)" stroke-width="2" marker-end="url(#arr)" />
+
+              <rect x="590" y="18" width="214" height="244" rx="12" fill="var(--secondary)" stroke="var(--border)" />
+              <text x="697" y="42" text-anchor="middle" font-size="12" font-weight="700" fill="var(--success)">DATI &amp; AI (D1 weur)</text>
+              <rect x="606" y="58" width="182" height="54" rx="8" fill="var(--card)" stroke="var(--card-border)" />
+              <text x="697" y="81" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">Dati Condomini</text>
+              <text x="697" y="99" text-anchor="middle" font-size="12" fill="var(--muted)">Isolati per group_id</text>
+              <rect x="606" y="126" width="182" height="54" rx="8" fill="var(--card)" stroke="var(--card-border)" />
+              <text x="697" y="149" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">KB Verificata AMIA</text>
+              <text x="697" y="167" text-anchor="middle" font-size="12" fill="var(--muted)">is_verified=1 · 574 vie</text>
+              <rect x="606" y="194" width="182" height="54" rx="8" fill="var(--card)" stroke="var(--card-border)" />
+              <text x="697" y="217" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">Analytics &amp; LLM</text>
+              <text x="697" y="235" text-anchor="middle" font-size="12" fill="var(--muted)">Zero-PII · Fallback auto</text>
+            </svg>
+          </figure>
+          <p class="text-sm muted"><strong>Zero lock-in:</strong> il passaggio dal bridge pilota alle <strong>WhatsApp Business Cloud API ufficiali di Meta</strong> sostituisce unicamente il connettore del canale WhatsApp, lasciando invariati orchestratore, database, regole e analytics.</p>
+        </div>
+        <div class="slide-footer">
+          <span>EcoTurni per AMIA Verona</span>
+          <span>Standard aperti: SQL · JSON · RFC 5545 · HMAC-SHA256 · OpenTofu</span>
+        </div>
+      </article>
+
+      <!-- SLIDE 8 -->
+      <article class="slide" data-slide="8" data-title="Privacy-by-Design e Sicurezza DPO">
+        <div class="slide-accent-bar" aria-hidden="true"></div>
+        <div class="slide-header">
+          <span class="slide-kicker">07 · Governance, GDPR &amp; Security</span>
+          <span class="slide-num">Slide 08 / 10</span>
+        </div>
+        <div class="slide-body">
+          <h2 class="slide-title">Privacy-by-Design e hardening verificati per IT e DPO</h2>
+          <div class="grid-3">
+            <div class="panel">
+              <div class="eyebrow c-success">✓ Isolamento Multi-Tenant</div>
+              <h3>Separazione tra condomini</h3>
+              <p class="text-sm muted">Ogni gruppo ha spazio logico separato e token calendario firmati a scadenza: zero visibilità incrociata.</p>
+            </div>
+            <div class="panel">
+              <div class="eyebrow c-success">✓ DM Privacy Shield</div>
+              <h3>Chat private cieche ai gruppi</h3>
+              <p class="text-sm muted">In chat diretta nessun nome di condominio, turno o membro viene mai esposto né all’utente né al router AI.</p>
+            </div>
+            <div class="panel">
+              <div class="eyebrow c-success">✓ Anti-Injection &amp; Grounding</div>
+              <h3>KB immutabile + framing XML</h3>
+              <p class="text-sm muted"><code>is_verified = 1</code> protegge i dati AMIA ufficiali; i dati utente sono isolati in delimitatori XML separati.</p>
+            </div>
+            <div class="panel">
+              <div class="eyebrow c-success">✓ Sicurezza Web &amp; API</div>
+              <h3>HMAC v2 &amp; Fail-Closed</h3>
+              <p class="text-sm muted">Firma canonica anti-replay (±300s), deduplica atomica, CSRF same-origin, CSP hash SHA-256 e sessioni revocabili.</p>
+            </div>
+            <div class="panel">
+              <div class="eyebrow c-success">✓ Zero-PII &amp; Zero Training</div>
+              <h3>Tutela dati dei cittadini</h3>
+              <p class="text-sm muted">Log redatti (<code>/c/[redacted]</code>), analytics con salt dedicato e percorso Enterprise con DPA EU zero-data-retention.</p>
+            </div>
+            <div class="panel">
+              <div class="eyebrow c-success">✓ Qualità Verificata in CI</div>
+              <h3>Container hardened &amp; 120 test</h3>
+              <p class="text-sm muted">Bridge non-root <code>10001</code>, <code>read_only</code>, <code>cap_drop: ALL</code>, zero QR nei log, 104 test Worker + 16 Go <code>-race</code>.</p>
+            </div>
+          </div>
+        </div>
+        <div class="slide-footer">
+          <span>Dettaglio tecnico completo: <code>docs/ARCHITECTURE_EXECUTIVE.md</code></span>
+          <span>Pronto per assessment IT &amp; DPO</span>
+        </div>
+      </article>
+
+      <!-- SLIDE 9 -->
+      <article class="slide" data-slide="9" data-title="Modelli di Adozione e Enterprise">
+        <div class="slide-accent-bar" aria-hidden="true"></div>
+        <div class="slide-header">
+          <span class="slide-kicker">08 · Proposta Commerciale</span>
+          <span class="slide-num">Slide 09 / 10</span>
+        </div>
+        <div class="slide-body">
+          <h2 class="slide-title">Tre modelli di adozione scalabili da pilota a tutta la città</h2>
+          <div class="grid-3">
+            <div class="panel panel-accent">
+              <div class="eyebrow c-primary">Opzione A · Consigliata</div>
+              <h3>Pilota Controllato (90 gg)</h3>
+              <div class="text-xs muted"><strong>20–50 condomini · 1–2 Circoscrizioni · ~2 settimane</strong></div>
+              <ul class="list">
+                <li>Attivazione assistita gruppi</li>
+                <li>KB ufficiale AMIA + 574 vie</li>
+                <li>Dashboard KPI anonima &amp; report finale</li>
+              </ul>
+            </div>
+            <div class="panel">
+              <div class="eyebrow c-success">Opzione B · Produzione</div>
+              <h3>White-Label “Assistente AMIA”</h3>
+              <div class="text-xs muted"><strong>Intera città · 6–10 settimane post-pilota</strong></div>
+              <ul class="list">
+                <li><strong>Meta WhatsApp Business Cloud API</strong> ufficiali</li>
+                <li>Brandizzazione AMIA + portale/iCal</li>
+                <li>Sync calendari &amp; SLA chiavi in mano</li>
+              </ul>
+            </div>
+            <div class="panel">
+              <div class="eyebrow c-accent">Opzione C · Scala</div>
+              <h3>Multi-Comune / Provincia</h3>
+              <div class="text-xs muted"><strong>Bacino provinciale · Rilascio a lotti</strong></div>
+              <ul class="list">
+                <li>Architettura multi-tenant nativa</li>
+                <li>Stradari &amp; regole isolati per Comune</li>
+                <li>Reporting aggregato per ente &amp; SSO</li>
+              </ul>
+            </div>
+          </div>
+
+          <div tabindex="0" role="region" aria-labelledby="enterprise-caption" class="table-wrapper">
+            <table class="cmp-table">
+              <caption id="enterprise-caption">Evoluzione tecnica dal prototipo Free-Tier alla produzione Enterprise AMIA</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Ambito</th>
+                  <th scope="col">Prototipo Attuale</th>
+                  <th scope="col">Produzione Enterprise AMIA</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">WhatsApp</th>
+                  <td data-label="Prototipo Attuale">Go Bridge (<code>whatsmeow</code>)</td>
+                  <td data-label="Produzione Enterprise AMIA"><strong>Meta WhatsApp Business Cloud API</strong> ufficiali</td>
+                </tr>
+                <tr>
+                  <th scope="row">AI &amp; Dati UE</th>
+                  <td data-label="Prototipo Attuale">Provider Free-Tier + D1 <code>weur</code></td>
+                  <td data-label="Produzione Enterprise AMIA">Endpoint EU-hosted, DPA zero-data-retention, valutazione ACN</td>
+                </tr>
+                <tr>
+                  <th scope="row">Admin &amp; KB</th>
+                  <td data-label="Prototipo Attuale">Magic Link + SQL verificato</td>
+                  <td data-label="Produzione Enterprise AMIA">SSO / OIDC aziendale (RBAC) + sync API/CMS AMIA</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div class="slide-footer">
+          <span>Quotazione puntuale definita congiuntamente sul dimensionamento del pilota</span>
+          <span>Opzioni A / B / C</span>
+        </div>
+      </article>
+
+      <!-- SLIDE 10 -->
+      <article class="slide" data-slide="10" data-title="Roadmap KPI e Prossimi Passi">
+        <div class="slide-accent-bar" aria-hidden="true"></div>
+        <div class="slide-header">
+          <span class="slide-kicker">09 · Roadmap &amp; Call to Action</span>
+          <span class="slide-num">Slide 10 / 10</span>
+        </div>
+        <div class="slide-body">
+          <h2 class="slide-title">Roadmap di adozione, KPI di pilota e prossimi passi</h2>
+          <div class="grid-4">
+            <div class="panel-sec panel-accent">
+              <div class="eyebrow c-primary">Fase 1 · 90 gg</div>
+              <h3>Pilota Controllato</h3>
+              <p class="text-xs muted">20–50 condomini in 1–2 Circoscrizioni PaP, feedback e KPI reali.</p>
+            </div>
+            <div class="panel-sec">
+              <div class="eyebrow c-success">Fase 2</div>
+              <h3>Estensione PaP</h3>
+              <p class="text-xs muted">Copertura 4ª–7ª Circoscrizione e affinamento sui dubbi più frequenti.</p>
+            </div>
+            <div class="panel-sec">
+              <div class="eyebrow c-accent">Fase 3</div>
+              <h3>Rollout Cittadino</h3>
+              <p class="text-xs muted">Brand AMIA, Meta Cloud API ufficiali, SSO aziendale e DPA UE.</p>
+            </div>
+            <div class="panel-sec">
+              <div class="eyebrow">Fase 4</div>
+              <h3>Integrazione &amp; Scala</h3>
+              <p class="text-xs muted">Sync automatico stradario/calendari, portale AMIA e multi-comune.</p>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="panel">
+              <h3>KPI oggettivi da misurare nel pilota <span class="text-xs muted">(target di verifica, non stime storiche)</span></h3>
+              <ul class="list">
+                <li>Riduzione richieste ripetitive vs baseline Numero Verde / Ecosportello</li>
+                <li>Variazione non conformità e mancate esposizioni nei condomini pilota</li>
+                <li>% condomini attivi a 30/60/90 giorni e nuclei familiari censiti</li>
+                <li>% turni confermati con <code>/fatto</code>, latenza p95 e uptime <code>/health</code></li>
+                <li>Soddisfazione finale dei referenti condominiali (survey anonima)</li>
+              </ul>
+            </div>
+            <div class="panel-sec panel-accent" style="justify-content:space-between;gap:0.75rem;">
+              <div style="display:grid;gap:0.4rem;">
+                <div class="eyebrow c-primary">Prossimi passi immediati</div>
+                <h3>Pronti per una demo dal vivo</h3>
+                <ol class="list">
+                  <li><strong>Demo live (30 min):</strong> simulazione su Telegram/WhatsApp con le 574 vie reali di Verona.</li>
+                  <li><strong>Allineamento IT &amp; DPO:</strong> revisione congiunta di <code>ARCHITECTURE_EXECUTIVE.md</code>.</li>
+                  <li><strong>Avvio Pilota (2 settimane):</strong> selezione condomini campione e baseline KPI.</li>
+                </ol>
+              </div>
+              <div class="text-xs"><strong>Allegati:</strong> <code>docs/AMIA_PROPOSAL.md</code> · <code>docs/ARCHITECTURE_EXECUTIVE.md</code></div>
+            </div>
+          </div>
+        </div>
+        <div class="slide-footer">
+          <span>EcoTurni per AMIA Verona · Grazie per l’attenzione</span>
+          <span>Slide 10 / 10</span>
+        </div>
+      </article>
+    </main>
+  </div>
+
+  <script>
+    (() => {
+      const slides = Array.from(document.querySelectorAll('.slide'));
+      const total = slides.length;
+      const prevBtn = document.getElementById('prev-btn');
+      const nextBtn = document.getElementById('next-btn');
+      const counterEl = document.getElementById('slide-counter');
+      const progressEl = document.getElementById('deck-progress');
+      const dotsNav = document.getElementById('dots-nav');
+      const liveStatus = document.getElementById('live-status');
+      const toggleViewBtn = document.getElementById('toggle-view-btn');
+      const toggleViewLabel = document.getElementById('toggle-view-label');
+      const printBtn = document.getElementById('print-btn');
+
+      let currentIndex = 0;
+
+      slides.forEach((slide, idx) => {
+        const dot = document.createElement('button');
+        dot.type = 'button';
+        dot.className = 'dot-btn';
+        const title = slide.dataset.title || `Slide ${idx + 1}`;
+        dot.setAttribute('aria-label', `Vai a slide ${idx + 1}: ${title}`);
+        dot.addEventListener('click', () => goTo(idx));
+        dotsNav.appendChild(dot);
+      });
+
+      const dotButtons = Array.from(dotsNav.querySelectorAll('.dot-btn'));
+
+      function render() {
+        slides.forEach((s, i) => s.classList.toggle('is-active', i === currentIndex));
+        dotButtons.forEach((d, i) => {
+          if (i === currentIndex) d.setAttribute('aria-current', 'step');
+          else d.removeAttribute('aria-current');
+        });
+        prevBtn.disabled = currentIndex === 0;
+        nextBtn.disabled = currentIndex === total - 1;
+        counterEl.textContent = `${currentIndex + 1} / ${total}`;
+        progressEl.value = currentIndex + 1;
+        liveStatus.textContent = `Slide ${currentIndex + 1} di ${total}: ${slides[currentIndex].dataset.title || ''}`;
+      }
+
+      function goTo(index) {
+        const clamped = Math.max(0, Math.min(total - 1, index));
+        if (clamped === currentIndex && !document.body.classList.contains('view-all')) return;
+        currentIndex = clamped;
+        if (document.body.classList.contains('view-all')) {
+          document.body.classList.remove('view-all');
+          toggleViewBtn.setAttribute('aria-pressed', 'false');
+          toggleViewLabel.textContent = 'Vista Tutte';
+        }
+        render();
+      }
+
+      prevBtn.addEventListener('click', () => goTo(currentIndex - 1));
+      nextBtn.addEventListener('click', () => goTo(currentIndex + 1));
+
+      toggleViewBtn.addEventListener('click', () => {
+        const isAll = document.body.classList.toggle('view-all');
+        toggleViewBtn.setAttribute('aria-pressed', String(isAll));
+        toggleViewLabel.textContent = isAll ? 'Modalità Slide' : 'Vista Tutte';
+        liveStatus.textContent = isAll
+          ? 'Modalità vista tutte le slide attiva'
+          : `Modalità slide singola attiva, slide ${currentIndex + 1} di ${total}`;
+      });
+
+      printBtn.addEventListener('click', () => window.print());
+
+      document.addEventListener('keydown', (e) => {
+        const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
+        if (tag === 'input' || tag === 'textarea' || tag === 'select' || (e.target && e.target.isContentEditable)) return;
+        if (e.key === 'ArrowRight' || e.key === 'PageDown') { e.preventDefault(); goTo(currentIndex + 1); }
+        else if (e.key === 'ArrowLeft' || e.key === 'PageUp') { e.preventDefault(); goTo(currentIndex - 1); }
+        else if (e.key === 'Home') { e.preventDefault(); goTo(0); }
+        else if (e.key === 'End') { e.preventDefault(); goTo(total - 1); }
+      });
+
+      render();
+    })();
+  </script>
+</body>
+</html>
