@@ -1,6 +1,10 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { signHmacSha256, verifyHmacSha256 } from "../src/adapters/crypto.js";
-import { CondoRepository, extractStreetSearchTerms } from "../src/db/repository.js";
+import {
+  CondoRepository,
+  extractLocalitySearchTerms,
+  extractStreetSearchTerms,
+} from "../src/db/repository.js";
 import type { LLMClient } from "../src/llm/router.js";
 import { AnalyticsService } from "../src/services/analytics.js";
 import { BotOrchestrator } from "../src/services/orchestrator.js";
@@ -4653,5 +4657,285 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     );
     expect(adapter.directMessages.at(-1)?.text).toContain("`/comune <altro comune>`");
     expect(adapter.directMessages.at(-1)?.text).not.toContain("*/comune <altro comune>*");
+  });
+
+  it("matches locality/frazione schedules via Phase 3, fast-paths DM waste queries in 1 LLM call, and edits progress messages in place", async () => {
+    const db = createInMemoryD1();
+    const localRepo = new CondoRepository(db);
+    const analytics = new AnalyticsService(db, "locality-fastpath-salt");
+
+    await localRepo.upsertMunicipalRegulation({
+      municipalityName: "Verona (AMIA)",
+      wasteRulesText: "Regolamento test Verona 1-8.",
+    });
+    await localRepo.upsertMunicipalStreetSchedule({
+      municipalityKey: "verona",
+      streetName: "Montorio",
+      district: "8ª Circoscrizione",
+      zoneName: "Porta a Porta integrale — Zona Verde",
+      scheduleSummary: "Lun Plastica/Metalli, Mar Umido, Mer Carta, Gio Umido, Ven Secco",
+      notes: "località/frazione (calendario annuale 2026)",
+    });
+    await localRepo.upsertMunicipalStreetSchedule({
+      municipalityKey: "verona",
+      streetName: "ZAI Montorio",
+      district: "8ª Circoscrizione",
+      zoneName: "Porta a Porta integrale — Zona Verde",
+      scheduleSummary: "Lun Plastica/Metalli, Mar Umido, Mer Carta, Gio Umido, Ven Secco",
+      notes: "località/frazione (calendario annuale 2026)",
+    });
+    await localRepo.upsertMunicipalStreetSchedule({
+      municipalityKey: "verona",
+      streetName: "Santa Maria in Stelle",
+      district: "8ª Circoscrizione",
+      zoneName: "Porta a Porta integrale — Zona Blu",
+      scheduleSummary: "Mar Secco, Mer Umido, Gio Carta, Ven Plastica/Metalli, Sab Umido",
+      notes: "località/frazione (calendario annuale 2026)",
+    });
+    await localRepo.upsertMunicipalStreetSchedule({
+      municipalityKey: "verona",
+      streetName: "Via Montorio",
+      district: "6ª Circoscrizione",
+      zoneName: "Zona Biondella (Zona Arancione)",
+      scheduleSummary: "Plastica-Metalli Lunedì, Carta-Cartone Sabato",
+    });
+
+    // Locality term extraction & Phase 3 ranking
+    expect(extractLocalitySearchTerms("Quando passa la plastica a ZAI Montorio?")).toContain("zai montorio");
+    const zaiMatches = await localRepo.findMunicipalStreetSchedules("Verona", "Quando passa la plastica a ZAI Montorio?");
+    expect(zaiMatches[0]?.streetName).toBe("ZAI Montorio");
+
+    const smStelle = await localRepo.findMunicipalStreetSchedules("Verona", "Calendario Santa Maria in Stelle");
+    expect(smStelle[0]?.streetName).toBe("Santa Maria in Stelle");
+
+    // Street-prefix search keeps precedence over locality fallback
+    const viaMontorio = await localRepo.findMunicipalStreetSchedules("Verona", "Abito in via Montorio 10");
+    expect(viaMontorio[0]?.streetName).toBe("Via Montorio");
+    expect(viaMontorio[0]?.district).toBe("6ª Circoscrizione");
+
+    // DM fast-path + typing + editable progress message
+    let parseIntentCalls = 0;
+    let classifyCalls = 0;
+    let shouldThrowClassify = false;
+    let lastChannel: string | undefined;
+    let lastStreetMatches: string | null | undefined;
+    const mockLlm: LLMClient = {
+      isConfigured: true,
+      async parseCensusReply() { throw new Error("unused"); },
+      async extractMunicipalSchedule() { throw new Error("unused"); },
+      async extractExistingCalendar() { throw new Error("unused"); },
+      async extractWasteRegulation() { throw new Error("unused"); },
+      async summarizeWasteRegulation() { throw new Error("unused"); },
+      async classifyWasteItem(params) {
+        classifyCalls++;
+        lastChannel = params.channel;
+        lastStreetMatches = params.streetMatchesText;
+        if (shouldThrowClassify) {
+          throw new Error("TimeoutError: llm_timeout");
+        }
+        return "♻️ *Risposta classificazione*";
+      },
+      async parseUserIntent(params) {
+        parseIntentCalls++;
+        if (/cambia\s+comune/i.test(params.messageText)) {
+          return {
+            intent: "update_municipality",
+            targetHouseholdHint: null,
+            wasteItemQuery: null,
+            binFilter: null,
+            targetDateIso: null,
+            municipalityName: "Padova",
+            regulationText: null,
+            conversationalReply: null,
+          };
+        }
+        return {
+          intent: "chat",
+          targetHouseholdHint: null,
+          wasteItemQuery: null,
+          binFilter: null,
+          targetDateIso: null,
+          municipalityName: null,
+          regulationText: null,
+          conversationalReply: "Ciao!",
+        };
+      },
+    };
+
+    const typingCalls: string[] = [];
+    const sentWithId: OutgoingMessage[] = [];
+    const editedCalls: Array<{ chatId: string; messageId: string; text: string }> = [];
+    const sentDirect: string[] = [];
+    let editReturns = true;
+
+    const uxAdapter: ChannelAdapter = {
+      channel: "whatsapp",
+      async sendMessage() { return true; },
+      async sendDirectMessage(_userId, text) {
+        sentDirect.push(text);
+        return true;
+      },
+      async fetchGroupParticipants() { return []; },
+      async sendTyping(chatId) { typingCalls.push(chatId); },
+      async sendMessageReturningId(msg) {
+        sentWithId.push(msg);
+        return `PROGRESS-${sentWithId.length}`;
+      },
+      async editMessage(chatId, messageId, text) {
+        editedCalls.push({ chatId, messageId, text });
+        return editReturns;
+      },
+    };
+
+    const orch = new BotOrchestrator(
+      localRepo,
+      mockLlm,
+      {
+        defaultTimezone: "Europe/Rome",
+        defaultReminderTime: "09:00",
+        publicBaseUrl: "https://ecoturni.example.com",
+        censusDmsPerTick: 2,
+      },
+      analytics
+    );
+    const now = new Date("2026-12-29T10:00:00.000Z");
+    await localRepo.setUserDmMunicipality("whatsapp", "ux-u1@s.whatsapp.net", "Verona");
+
+    // 1. DM waste text -> 1 LLM call (skips parseUserIntent), sends typing, no progress bubble for plain text
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "ux-1",
+        chatId: "ux-u1@s.whatsapp.net",
+        isGroup: false,
+        senderId: "ux-u1@s.whatsapp.net",
+        senderName: "Utente",
+        text: "Dove butto le pile?",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      uxAdapter,
+      now
+    );
+    expect(parseIntentCalls).toBe(0);
+    expect(classifyCalls).toBe(1);
+    expect(lastChannel).toBe("whatsapp");
+    expect(typingCalls).toContain("ux-u1@s.whatsapp.net");
+    expect(sentWithId.length).toBe(0);
+
+    // 2. DM locality query -> 1 LLM call with Montorio injected via Phase 3
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "ux-2",
+        chatId: "ux-u1@s.whatsapp.net",
+        isGroup: false,
+        senderId: "ux-u1@s.whatsapp.net",
+        senderName: "Utente",
+        text: "Quando passa la plastica a Montorio?",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      uxAdapter,
+      now
+    );
+    expect(parseIntentCalls).toBe(0);
+    expect(classifyCalls).toBe(2);
+    expect(lastStreetMatches).toContain("Montorio");
+    expect(lastStreetMatches).toContain("8ª Circoscrizione");
+
+    // 3. Municipality change in DM still goes through parseUserIntent (NOT swallowed by fast-path)
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "ux-3",
+        chatId: "ux-u1@s.whatsapp.net",
+        isGroup: false,
+        senderId: "ux-u1@s.whatsapp.net",
+        senderName: "Utente",
+        text: "Cambia comune in Padova",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      uxAdapter,
+      now
+    );
+    expect(parseIntentCalls).toBe(1);
+
+    // 4. Image in DM sends editable progress message and edits it in-place
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "ux-4",
+        chatId: "ux-u1@s.whatsapp.net",
+        isGroup: false,
+        senderId: "ux-u1@s.whatsapp.net",
+        senderName: "Utente",
+        text: "",
+        media: { kind: "image", mimeType: "image/jpeg", dataBase64: "AAAA" },
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      uxAdapter,
+      now
+    );
+    expect(sentWithId.at(-1)?.text).toContain("Sto analizzando la foto");
+    expect(editedCalls.at(-1)?.messageId).toBe("PROGRESS-1");
+    expect(editedCalls.at(-1)?.text).toContain("Risposta classificazione");
+
+    // 5. When editMessage returns false, falls back to sendDirectMessage
+    editReturns = false;
+    const beforeFallbackDirect = sentDirect.length;
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "ux-5",
+        chatId: "ux-u1@s.whatsapp.net",
+        isGroup: false,
+        senderId: "ux-u1@s.whatsapp.net",
+        senderName: "Utente",
+        text: "",
+        media: { kind: "image", mimeType: "image/jpeg", dataBase64: "BBBB" },
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      uxAdapter,
+      now
+    );
+    expect(sentDirect.length).toBe(beforeFallbackDirect + 1);
+
+    // 6. On LLM error, edits progress message in place instead of leaving spinner hanging
+    editReturns = true;
+    shouldThrowClassify = true;
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "ux-6",
+        chatId: "ux-u1@s.whatsapp.net",
+        isGroup: false,
+        senderId: "ux-u1@s.whatsapp.net",
+        senderName: "Utente",
+        text: "",
+        media: { kind: "image", mimeType: "image/jpeg", dataBase64: "CCCC" },
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      uxAdapter,
+      now
+    );
+    expect(editedCalls.at(-1)?.messageId).toBe("PROGRESS-3");
+    expect(editedCalls.at(-1)?.text).toContain("sovraccarichi");
   });
 });

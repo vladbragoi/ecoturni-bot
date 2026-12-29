@@ -274,6 +274,64 @@ export class BotOrchestrator {
       .join("\n");
   }
 
+  private async deliverReply(params: {
+    adapter: ChannelAdapter;
+    chatId: string;
+    senderId: string;
+    isDm: boolean;
+    replyToEventId?: string;
+    text: string;
+    progressMessageId?: string | null;
+  }): Promise<void> {
+    if (params.progressMessageId && params.adapter.editMessage) {
+      const edited = await params.adapter
+        .editMessage(params.chatId, params.progressMessageId, params.text)
+        .catch(() => false);
+      if (edited) return;
+    }
+    if (params.isDm) {
+      await params.adapter.sendDirectMessage(params.senderId, params.text);
+      return;
+    }
+    await params.adapter.sendMessage({
+      chatId: params.chatId,
+      text: params.text,
+      replyToEventId: params.replyToEventId,
+    });
+  }
+
+  private getProgressAckText(
+    event: IncomingMessageEvent,
+    isDm: boolean
+  ): string | null {
+    if (!this.llm.isConfigured || !event.media) return null;
+    if (event.media.kind === "document") {
+      if (isDm) return null;
+      const combined = [event.text, event.replyToText].filter(Boolean).join(" ");
+      if (/^\/regolamento\b/i.test(combined) || REGULATION_KEYWORD_RE.test(combined)) {
+        return "⏳ Ricevuto! Sto leggendo il regolamento comunale dal PDF, ti rispondo entro ~10–20 secondi...";
+      }
+      if (
+        /^\/importa(?:_calendario)?\b/i.test(combined) ||
+        IMPORT_CALENDAR_RE.test(combined)
+      ) {
+        return "⏳ Ricevuto! Sto importando il calendario condominiale dal PDF, ti rispondo entro ~10–20 secondi...";
+      }
+      return "⏳ Ricevuto! Sto estraendo il calendario comunale dal PDF, ti rispondo entro ~10–20 secondi...";
+    }
+    if (event.media.kind === "image") {
+      const trimmed = event.text.trim();
+      if (
+        isDm &&
+        (IMPORT_CALENDAR_RE.test(trimmed) || REGULATION_KEYWORD_RE.test(trimmed))
+      ) {
+        return null;
+      }
+      return "⏳ Ricevuto! Sto analizzando la foto, ti rispondo entro ~5–10 secondi...";
+    }
+    return null;
+  }
+
   private async resolveDmWasteContext(
     memberships: Array<{ member: GroupMember; group: CondoGroup }>,
     personalMunicipality?: string | null
@@ -860,6 +918,19 @@ export class BotOrchestrator {
       return;
     }
 
+    await adapter.sendTyping?.(event.chatId).catch(() => {});
+    const progressText = this.getProgressAckText(event, true);
+    const progressMessageId =
+      progressText && adapter.sendMessageReturningId
+        ? await adapter
+            .sendMessageReturningId({
+              chatId: event.chatId,
+              text: progressText,
+              replyToEventId: event.eventId,
+            })
+            .catch(() => null)
+        : null;
+
     let reply: string | null = null;
     try {
       reply = await this.dispatchNaturalLanguage(group, event, adapter, now, true, dmWasteCtx);
@@ -875,10 +946,15 @@ export class BotOrchestrator {
         latencyMs: Date.now() - startedAt,
         errorCode,
       });
-      await adapter.sendDirectMessage(
-        event.senderId,
-        "⏳ I servizi AI gratuiti sono momentaneamente sovraccarichi. Riprova tra qualche secondo!"
-      );
+      await this.deliverReply({
+        adapter,
+        chatId: event.chatId,
+        senderId: event.senderId,
+        isDm: true,
+        replyToEventId: event.eventId,
+        text: "⏳ I servizi AI gratuiti sono momentaneamente sovraccarichi. Riprova tra qualche secondo!",
+        progressMessageId,
+      });
       return;
     }
     const isBlocked = reply === PRIVATE_CHAT_GROUP_INFO_BLOCKED_REPLY;
@@ -892,7 +968,15 @@ export class BotOrchestrator {
       latencyMs: Date.now() - startedAt,
     });
     if (reply) {
-      await adapter.sendDirectMessage(event.senderId, reply);
+      await this.deliverReply({
+        adapter,
+        chatId: event.chatId,
+        senderId: event.senderId,
+        isDm: true,
+        replyToEventId: event.eventId,
+        text: reply,
+        progressMessageId,
+      });
     }
   }
 
@@ -964,12 +1048,32 @@ export class BotOrchestrator {
       ? (trimmed.split(/\s+/)[0]?.toLowerCase().split("@")[0] ?? "slash").replace(/^\//, "cmd_")
       : "group_nl";
 
+    const cmdHead = isCommand
+      ? (trimmed.split(/\s+/)[0]?.toLowerCase().split("@")[0] ?? "")
+      : "";
+    const shouldShowTyping = !isCommand || cmdHead === "/dove" || Boolean(event.media);
+    if (shouldShowTyping) {
+      await adapter.sendTyping?.(group.externalChatId).catch(() => {});
+    }
+    const progressText = this.getProgressAckText(event, false);
+    const progressMessageId =
+      progressText && adapter.sendMessageReturningId
+        ? await adapter
+            .sendMessageReturningId({
+              chatId: group.externalChatId,
+              text: progressText,
+              replyToEventId: event.eventId,
+            })
+            .catch(() => null)
+        : null;
+
     let rawReply: string | null = null;
     try {
       rawReply = isCommand
         ? await this.tryExecuteSlashCommand(group, event, adapter, now, false)
         : await this.dispatchNaturalLanguage(group, event, adapter, now, false);
     } catch (err) {
+      const errorCode = sanitizeErrorCode(err);
       await this.recordAnalytics({
         eventType: isCommand ? "command" : "natural_language",
         channel: event.channel,
@@ -977,10 +1081,32 @@ export class BotOrchestrator {
         rawUserId: event.senderId,
         rawGroupId: group.id,
         action: actionLabel,
-        status: "error",
+        status: errorCode === "timeout" ? "timeout" : "error",
         latencyMs: Date.now() - startedAt,
-        errorCode: sanitizeErrorCode(err),
+        errorCode,
       });
+      if (progressMessageId) {
+        const errorMsg = err instanceof Error ? err.message : String(err);
+        const isTimeout =
+          (err instanceof Error &&
+            (err.name === "TimeoutError" || err.name === "AbortError")) ||
+          /timeout|aborted/i.test(errorMsg);
+        const userMessage = isTimeout
+          ? "⏱️ Il servizio AI ha impiegato troppo tempo a rispondere. Riprova tra qualche secondo!"
+          : errorMsg.includes("HTTP 429")
+            ? "⚠️ Limite temporaneo del servizio AI raggiunto. Riprova tra un minuto."
+            : "⚠️ Si è verificato un errore temporaneo nell'elaborazione della richiesta. Riprova tra poco.";
+        await this.deliverReply({
+          adapter,
+          chatId: group.externalChatId,
+          senderId: event.senderId,
+          isDm: false,
+          replyToEventId: event.eventId,
+          text: userMessage,
+          progressMessageId,
+        });
+        return;
+      }
       throw err;
     }
 
@@ -1006,10 +1132,14 @@ export class BotOrchestrator {
     });
 
     if (reply) {
-      await adapter.sendMessage({
+      await this.deliverReply({
+        adapter,
         chatId: group.externalChatId,
-        text: reply,
+        senderId: event.senderId,
+        isDm: false,
         replyToEventId: event.eventId,
+        text: reply,
+        progressMessageId,
       });
     }
   }
@@ -1514,6 +1644,7 @@ export class BotOrchestrator {
           wasteRulesText: dmWasteCtx ? dmWasteCtx.wasteRulesText : group.wasteRulesText,
           media: event.media,
           isPrivateChat: true,
+          channel: event.channel === "whatsapp" ? "whatsapp" : "telegram",
         });
       }
       if (
@@ -1643,6 +1774,50 @@ export class BotOrchestrator {
     }
 
     if (isDm) {
+      const dmRawCombined = combineWithReplyContext(trimmed, event.replyToText);
+      const dmMunicipality = dmWasteCtx ? dmWasteCtx.municipality : group.municipality;
+      const isDmMunicipalityChange =
+        /\b(?:imposta|cambia|aggiorna|modifica|scegli|usa|passa\s+a|metti)\b[\s\S]{0,25}\b(?:comune|citt[àa])\b/i.test(
+          trimmed
+        ) ||
+        (/\bcomune\s+(?:di\s+)?[a-zà-ÿ]/i.test(trimmed) &&
+          !/\b(?:quando|passa|ritir|raccolta|porta\s+a\s+porta|calendario|dove|butt|bidon|via|viale|piazza|zona|circoscriz)\b/i.test(
+            trimmed
+          ));
+      const isDmYearRecap =
+        /\b(?:riepilogo|wrapped|statistiche\s+anno|com['’]?[eè]\s+andato)\b/i.test(
+          trimmed
+        );
+      const dmChannel = event.channel === "whatsapp" ? "whatsapp" : "telegram";
+      const dmEligibleForFastPath =
+        !DM_GROUP_QUERY_RE.test(trimmed) &&
+        !DM_CONDO_SHIFT_BLOCK_RE.test(trimmed) &&
+        !REGULATION_KEYWORD_RE.test(trimmed) &&
+        !isDmMunicipalityChange &&
+        !isDmYearRecap;
+
+      if (dmEligibleForFastPath) {
+        const hasDirectWasteHint =
+          WASTE_QUESTION_RE.test(trimmed) ||
+          extractStreetSearchTerms(dmRawCombined).length > 0 ||
+          DM_PUBLIC_COLLECTION_RE.test(dmRawCombined);
+        const fastStreetMatchesText = await this.resolveStreetMatchesText(
+          dmMunicipality,
+          dmRawCombined
+        );
+        if (hasDirectWasteHint || fastStreetMatchesText) {
+          return this.llm.classifyWasteItem({
+            queryText: dmRawCombined,
+            municipality: dmMunicipality,
+            wasteRulesText: dmWasteCtx ? dmWasteCtx.wasteRulesText : group.wasteRulesText,
+            streetMatchesText: fastStreetMatchesText,
+            media: event.media,
+            isPrivateChat: true,
+            channel: dmChannel,
+          });
+        }
+      }
+
       const { isoDate: todayIso } = getLocalDateTime(now, this.cfg.defaultTimezone);
       const dmContext: UserIntentContext = {
         todayLabel: formatItalianDateWithWeekday(todayIso),
@@ -1672,7 +1847,6 @@ export class BotOrchestrator {
         context: dmContext,
       });
 
-      const dmRawCombined = combineWithReplyContext(trimmed, event.replyToText);
       const dmMisroutedToGroup =
         dmIntent.intent === "next_shift" ||
         dmIntent.intent === "upcoming_shifts" ||
@@ -1701,18 +1875,18 @@ export class BotOrchestrator {
           ]
             .filter(Boolean)
             .join("\n");
-          const municipality = dmWasteCtx ? dmWasteCtx.municipality : group.municipality;
           const streetMatchesText = await this.resolveStreetMatchesText(
-            municipality,
+            dmMunicipality,
             streetQuery
           );
           return this.llm.classifyWasteItem({
             queryText,
-            municipality,
+            municipality: dmMunicipality,
             wasteRulesText: dmWasteCtx ? dmWasteCtx.wasteRulesText : group.wasteRulesText,
             streetMatchesText,
             media: event.media,
             isPrivateChat: true,
+            channel: dmChannel,
           });
         }
         case "regulation_summary":

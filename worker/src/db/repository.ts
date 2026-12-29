@@ -220,6 +220,78 @@ export function extractStreetSearchTerms(queryText: string): string[] {
   return terms.slice(0, 6);
 }
 
+const LOCALITY_STOPWORDS = new Set([
+  "il", "lo", "la", "i", "gli", "le", "un", "uno", "una",
+  "di", "a", "da", "in", "con", "su", "per", "tra", "fra",
+  "del", "della", "dello", "dei", "degli", "delle",
+  "al", "alla", "allo", "ai", "agli", "alle",
+  "nel", "nella", "nello", "nei", "negli", "nelle",
+  "sul", "sulla", "sullo", "sui", "sugli", "sulle",
+  "che", "chi", "come", "dove", "quando", "quale", "quali", "quanto", "quanti",
+  "questo", "questa", "questi", "queste", "quello", "quella",
+  "sono", "siamo", "abito", "vivo", "casa", "mia", "mio",
+  "zona", "quartiere", "frazione", "circoscrizione", "comune", "citta",
+  "verona", "amia", "porta", "raccolta", "ritiro", "calendario",
+  "giorni", "giorno", "orari", "orario", "passa", "passano",
+  "buttare", "butto", "getto", "gettare", "metto", "mettere",
+  "rifiuti", "rifiuto", "differenziata", "bidone", "bidoni",
+  "cassonetti", "cassonetto", "carta", "cartone", "plastica", "metalli",
+  "lattine", "umido", "organico", "secco", "residuo",
+  "indifferenziato", "indifferenziata", "vetro", "verde", "sfalci",
+  "oggi", "domani", "ieri", "settimana", "sera", "mattina", "pomeriggio",
+  "info", "informazioni", "sapere", "dimmi", "vorrei", "puoi", "posso",
+  "ce", "ci", "si", "no", "non", "ma", "ed", "o", "e", "ho", "ha", "hai",
+  "mio", "tuo", "suo", "nostro", "vostro", "loro", "perche", "cosa",
+  "via", "viale", "piazza", "piazzale", "piazzetta", "strada", "vicolo", "corso", "largo",
+]);
+
+const LOCALITY_EDGE_STOPWORDS = new Set([
+  ...LOCALITY_STOPWORDS,
+  "de", "d", "s",
+]);
+
+// Tokens allowed as the leading word of a multi-word locality (e.g., "La Sorte", "San Massimo", "Città Antica").
+const LOCALITY_LEADING_ALLOWED = new Set(["la", "citta", "ca", "borgo", "san", "santa", "santo", "basse", "ponte", "porto", "madonna", "zai", "ansa", "piazza"]);
+
+export function extractLocalitySearchTerms(queryText: string): string[] {
+  const normalized = normalizeStreetName(queryText);
+  if (!normalized) return [];
+  const words = normalized.split(" ").filter(Boolean);
+  if (words.length === 0) return [];
+
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const add = (term: string) => {
+    if (!term || seen.has(term)) return;
+    seen.add(term);
+    candidates.push(term);
+  };
+
+  // Prefer longer n-grams first so "santa maria in stelle" / "zai montorio" rank above shorter parts.
+  for (let len = Math.min(4, words.length); len >= 1; len--) {
+    for (let i = 0; i <= words.length - len; i++) {
+      const slice = words.slice(i, i + len);
+      const first = slice[0]!;
+      const last = slice[slice.length - 1]!;
+      if (len === 1) {
+        if (first.length < 3 || LOCALITY_STOPWORDS.has(first)) continue;
+        add(first);
+      } else {
+        if (LOCALITY_EDGE_STOPWORDS.has(first) && !LOCALITY_LEADING_ALLOWED.has(first)) {
+          continue;
+        }
+        if (LOCALITY_EDGE_STOPWORDS.has(last)) continue;
+        // Require at least one substantive non-stopword token.
+        if (!slice.some((w) => !LOCALITY_STOPWORDS.has(w))) continue;
+        add(slice.join(" "));
+      }
+      if (candidates.length >= 24) return candidates;
+    }
+  }
+
+  return candidates;
+}
+
 function randomToken(bytesLength = 16): string {
   const bytes = new Uint8Array(bytesLength);
   crypto.getRandomValues(bytes);
@@ -1737,58 +1809,91 @@ export class CondoRepository {
     const candidateMuniKeys = muniTokens.slice(0, 3);
 
     const terms = extractStreetSearchTerms(queryText);
-    if (terms.length === 0) return [];
-
     const muniPlaceholders = candidateMuniKeys.map(() => "?").join(", ");
-    const exactTerms = terms.filter((t) => t.includes(" ")).slice(0, 4);
-
-    // Phase 1: exact or suffix/prefix matches (avoids unordered LIMIT dropping exact hits)
     let results: Record<string, unknown>[] = [];
-    if (exactTerms.length > 0) {
-      const exactWhere = exactTerms
-        .map(() => "(street_normalized = ? OR street_normalized LIKE ?)")
-        .join(" OR ");
-      const exactBinds: unknown[] = [...candidateMuniKeys];
-      for (const t of exactTerms) {
-        exactBinds.push(t, `%${t}%`);
-      }
-      const exactRes = await this.db
-        .prepare(
-          `SELECT id, municipality_key, street_name, street_normalized, district, zone_name, schedule_summary, notes, source_url
-           FROM municipal_street_schedules
-           WHERE municipality_key IN (${muniPlaceholders}) AND (${exactWhere})
-           LIMIT 30`
-        )
-        .bind(...exactBinds)
-        .all<Record<string, unknown>>();
-      results = exactRes.results ?? [];
-    }
 
-    // Phase 2: fallback to broad token LIKE only if exact phase found fewer than limit rows
-    if (results.length < limit) {
-      const queryTerms = terms.slice(0, 4);
-      const whereOr = queryTerms.map(() => "street_normalized LIKE ?").join(" OR ");
-      const binds = [...candidateMuniKeys, ...queryTerms.map((t) => `%${t}%`)];
-      const broadRes = await this.db
-        .prepare(
-          `SELECT id, municipality_key, street_name, street_normalized, district, zone_name, schedule_summary, notes, source_url
-           FROM municipal_street_schedules
-           WHERE municipality_key IN (${muniPlaceholders}) AND (${whereOr})
-           LIMIT 50`
-        )
-        .bind(...binds)
-        .all<Record<string, unknown>>();
-      const seenIds = new Set(results.map((r) => String(r.id)));
-      for (const row of broadRes.results ?? []) {
-        const rid = String(row.id);
-        if (!seenIds.has(rid)) {
-          seenIds.add(rid);
-          results.push(row);
+    if (terms.length > 0) {
+      const exactTerms = terms.filter((t) => t.includes(" ")).slice(0, 4);
+
+      // Phase 1: exact or suffix/prefix matches (avoids unordered LIMIT dropping exact hits)
+      if (exactTerms.length > 0) {
+        const exactWhere = exactTerms
+          .map(() => "(street_normalized = ? OR street_normalized LIKE ?)")
+          .join(" OR ");
+        const exactBinds: unknown[] = [...candidateMuniKeys];
+        for (const t of exactTerms) {
+          exactBinds.push(t, `%${t}%`);
+        }
+        const exactRes = await this.db
+          .prepare(
+            `SELECT id, municipality_key, street_name, street_normalized, district, zone_name, schedule_summary, notes, source_url
+             FROM municipal_street_schedules
+             WHERE municipality_key IN (${muniPlaceholders}) AND (${exactWhere})
+             LIMIT 30`
+          )
+          .bind(...exactBinds)
+          .all<Record<string, unknown>>();
+        results = exactRes.results ?? [];
+      }
+
+      // Phase 2: fallback to broad token LIKE only if exact phase found fewer than limit rows
+      if (results.length < limit) {
+        const queryTerms = terms.slice(0, 4);
+        const whereOr = queryTerms.map(() => "street_normalized LIKE ?").join(" OR ");
+        const binds = [...candidateMuniKeys, ...queryTerms.map((t) => `%${t}%`)];
+        const broadRes = await this.db
+          .prepare(
+            `SELECT id, municipality_key, street_name, street_normalized, district, zone_name, schedule_summary, notes, source_url
+             FROM municipal_street_schedules
+             WHERE municipality_key IN (${muniPlaceholders}) AND (${whereOr})
+             LIMIT 50`
+          )
+          .bind(...binds)
+          .all<Record<string, unknown>>();
+        const seenIds = new Set(results.map((r) => String(r.id)));
+        for (const row of broadRes.results ?? []) {
+          const rid = String(row.id);
+          if (!seenIds.has(rid)) {
+            seenIds.add(rid);
+            results.push(row);
+          }
         }
       }
     }
 
-    if (results.length === 0) return [];
+    // Phase 3: indexed exact-match locality / frazione / quartiere fallback (only if Phases 1–2 found 0 rows)
+    if (results.length === 0) {
+      const locTerms = extractLocalitySearchTerms(queryText);
+      if (locTerms.length === 0) return [];
+      const locPlaceholders = locTerms.map(() => "?").join(", ");
+      const locRes = await this.db
+        .prepare(
+          `SELECT id, municipality_key, street_name, street_normalized, district, zone_name, schedule_summary, notes, source_url
+           FROM municipal_street_schedules
+           WHERE municipality_key IN (${muniPlaceholders})
+             AND street_normalized IN (${locPlaceholders})
+           LIMIT ?`
+        )
+        .bind(...candidateMuniKeys, ...locTerms, Math.max(limit * 2, 12))
+        .all<Record<string, unknown>>();
+      const locRows = locRes.results ?? [];
+      if (locRows.length === 0) return [];
+      // Prefer longer exact locality matches first (e.g. "zai montorio" over "zai", "basse san michele" over "san michele").
+      const ranked = locRows
+        .map((row) => ({
+          id: String(row.id),
+          municipalityKey: String(row.municipality_key),
+          streetName: String(row.street_name),
+          streetNormalized: String(row.street_normalized ?? ""),
+          district: String(row.district),
+          zoneName: String(row.zone_name),
+          scheduleSummary: String(row.schedule_summary),
+          notes: row.notes ? String(row.notes) : null,
+          sourceUrl: row.source_url ? String(row.source_url) : null,
+        } satisfies MunicipalStreetScheduleRecord))
+        .sort((a, b) => b.streetNormalized.length - a.streetNormalized.length);
+      return ranked.slice(0, limit);
+    }
 
     const scoreRow = (streetNorm: string): number => {
       const rowTokens = new Set(streetNorm.split(" ").filter(Boolean));

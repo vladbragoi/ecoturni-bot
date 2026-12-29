@@ -8,12 +8,12 @@
 
 ## 1. Executive Summary
 
-La transizione al nuovo modello di raccolta porta a porta e l'adozione dei bidoni condominiali nelle Circoscrizioni di Verona (4ª, 5ª, 6ª e 7ª, e future estensioni) rappresentano un salto di qualità ambientale per la città. La sfida più delicata non è logistica, ma di **ultimo miglio comunicativo**: accompagnare ogni giorno cittadini, famiglie e condomini nella corretta esposizione e separazione dei rifiuti, senza aumentare il carico sul Numero Verde e sull'Ecosportello.
+La transizione al nuovo modello di raccolta porta a porta e l'adozione dei bidoni condominiali nelle Circoscrizioni di Verona (1ª–8ª Circoscrizione attive sul servizio AMIA) rappresentano un salto di qualità ambientale per la città. La sfida più delicata non è logistica, ma di **ultimo miglio comunicativo**: accompagnare ogni giorno cittadini, famiglie e condomini nella corretta esposizione e separazione dei rifiuti, senza aumentare il carico sul Numero Verde e sull'Ecosportello.
 
 **EcoTurni per AMIA** porta il servizio direttamente dove i cittadini sono già attivi ogni giorno — **WhatsApp e Telegram** — senza richiedere il download di nuove app, registrazioni o password. Grazie alla combinazione tra **Intelligenza Artificiale ancorata ai soli documenti ufficiali AMIA** e **motore di rotazione deterministico**, la piattaforma trasforma dubbi ripetitivi e attriti condominiali in un servizio digitale attivo 24/7, misurabile e nativamente rispettoso della privacy.
 
 **Asset già operativi oggi nel prototipo:**
-- Stradario porta a porta indicizzato con **574 vie mappate** sulle Circoscrizioni **4ª (124), 5ª (170), 6ª (152) e 7ª (128)**.
+- Stradario e zone porta a porta indicizzati con **755 voci mappate** (**693 vie/HUB + 62 località/quartieri/frazioni**) su tutte le **8 Circoscrizioni** attive: **1ª (52), 2ª (3), 3ª (5), 4ª (128), 5ª (235, incl. ZAI), 6ª (174), 7ª (138) e 8ª (20)**.
 - Regolamento differenziata strutturato e verificato (`is_verified = 1`), consultabile sia in modalità sintetica sia integrale.
 - Motore multi-condominio, multi-scala e multi-comune già verificato da **120 test automatizzati** (104 test Worker + 16 test Go con race detector).
 
@@ -35,8 +35,8 @@ La transizione al nuovo modello di raccolta porta a porta e l'adozione dei bidon
 ### 3.1 Assistente AI "Dove lo butto?" 24/7 (Testo e Foto)
 Il cittadino scrive in linguaggio naturale (o invia la **foto del rifiuto**) su WhatsApp o Telegram e riceve una risposta chiara, immediata e coerente con il **regolamento ufficiale verificato AMIA**: frazione corretta, errori comuni da evitare, indicazioni su Isole Ecologiche, Ecomobile, Ecosportello, conferimenti dedicati (RAEE, sfalci, ingombranti), tessera e modalità di esposizione.
 
-### 3.2 Stradario Porta a Porta Istantaneo (574 Vie Già Mappate)
-Chiedendo *"Quando passa la raccolta in via...?"* (anche con abbreviazioni come `v.le`, `c.so`, `l.go` o nome parziale), il bot interroga lo stradario indicizzato (**574 vie** su 4ª, 5ª, 6ª e 7ª Circoscrizione) con priorità di corrispondenza esatta e restituisce subito circoscrizione, zona e calendario della via.
+### 3.2 Stradario & Località Porta a Porta Istantanei (755 Voci Già Mappate)
+Chiedendo *"Quando passa la raccolta in via...?"* o *"a Montorio / San Massimo / Valpantena / Parona / ZAI?"* (anche con abbreviazioni come `v.le`, `c.so`, `l.go`), il bot interroga l'indice (**755 voci**: 693 vie/HUB + 62 località/quartieri/frazioni su **tutte le 8 Circoscrizioni**, inclusi i 5 calendari PaP integrale 2026 con turno estivo/ordinario, 5ª ZAI e 1ª Ansa Adige/Piazza Erbe UND) e restituisce subito circoscrizione, zona e calendario esatto.
 
 ### 3.3 Gestione Automatica dei Turni dei Bidoni Condominiali
 Aggiunto al gruppo WhatsApp o Telegram di una scala/condominio, EcoTurni azzera l'onere gestionale:
@@ -89,7 +89,7 @@ La dashboard direzionale separata consente di monitorare in modo **aggregato e p
 
 | Opzione | Target e Perimetro | Cosa Include | Tempistiche Indicative |
 |---|---|---|---|
-| **Opzione A — Pilota Controllato (90 giorni)** | 20–50 condomini volontari in 1–2 Circoscrizioni coinvolte nel nuovo Porta a Porta. | Attivazione assistita gruppi, base conoscenza AMIA + 574 vie, supporto diretto agli amministratori, dashboard KPI anonima e report finale esecutivo. | Go-live in ~2 settimane |
+| **Opzione A — Pilota Controllato (90 giorni)** | 20–50 condomini volontari in 1–2 Circoscrizioni coinvolte nel nuovo Porta a Porta. | Attivazione assistita gruppi, base conoscenza AMIA + 755 voci (1ª–8ª Circoscrizione), supporto diretto agli amministratori, dashboard KPI anonima e report finale esecutivo. | Go-live in ~2 settimane |
 | **Opzione B — White-Label "Assistente AMIA"** | Intera città di Verona (tutte le Circoscrizioni). | Brandizzazione AMIA, integrazione **WhatsApp Business Cloud API ufficiali di Meta**, canale Telegram, portale web/iCal personalizzato, sync programmato calendari/stradario e SLA operativo chiavi in mano. | 6–10 settimane post-pilota |
 | **Opzione C — Piattaforma Multi-Comune / Provincia** | AMIA + Comuni serviti dal gruppo / bacino provinciale. | Architettura nativamente multi-tenant e multi-comune, regolamenti e stradari isolati per singolo Comune, reporting aggregato per ente e governance centralizzata. | Pianificazione a lotti |
 
@@ -101,7 +101,7 @@ La dashboard direzionale separata consente di monitorare in modo **aggregato e p
 
 ```mermaid
 flowchart LR
-  P1["Fase 1: Pilota 90gg (20-50 condomini, KPI & feedback)"] --> P2["Fase 2: Estensione PaP (4a-7a Circoscrizione, tuning contenuti)"]
+  P1["Fase 1: Pilota 90gg (20-50 condomini, KPI & feedback)"] --> P2["Fase 2: Estensione PaP (1a-8a Circoscrizione, tuning contenuti)"]
   P2 --> P3["Fase 3: Rollout Cittadino (Brand AMIA + Meta Cloud API)"]
   P3 --> P4["Fase 4: Integrazione & Scalabilita (Sync stradario, portale, multi-comune)"]
 ```

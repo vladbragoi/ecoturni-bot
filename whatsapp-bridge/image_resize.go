@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	maxLLMImageDimension   = 1024
+	maxLLMImageDimension   = 768
 	maxDirectLLMImageBytes = 300 * 1024
 	maxImageDecodePixels   = 25_000_000
 	llmImageJPEGQuality    = 80
@@ -107,7 +107,7 @@ func downscaleBilinear(src image.Image, dstW, dstH int) *image.RGBA {
 }
 
 // optimizeImageForLLM downscales oversized HD photos (JPEG/PNG) and re-encodes them as compact
-// JPEGs (max 1024px edge, quality 80) so vision models respond quickly without timeouts.
+// JPEGs (max 768px edge, quality 80) so vision models respond quickly without timeouts.
 // Falls back cleanly to the original bytes on unsupported formats, decompression-bomb guards, or errors.
 func optimizeImageForLLM(data []byte, mimeType string) ([]byte, string) {
 	if len(data) == 0 || !isSupportedResizeMime(mimeType) {

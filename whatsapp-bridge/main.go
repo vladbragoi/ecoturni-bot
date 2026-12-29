@@ -633,9 +633,81 @@ func (b *Bridge) buildHTTPServer() *http.Server {
 			http.Error(w, "bridge_not_ready", http.StatusServiceUnavailable)
 			return
 		}
-		if _, err := b.client.SendMessage(r.Context(), jid, msg); err != nil {
+		resp, err := b.client.SendMessage(r.Context(), jid, msg)
+		if err != nil {
 			log.Printf("[bridge] send failed: %v", err)
 			http.Error(w, "send_failed", http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":        true,
+			"messageId": string(resp.ID),
+		})
+	})
+
+	mux.HandleFunc("/api/typing", func(w http.ResponseWriter, r *http.Request) {
+		body, ok := b.verifyRequest(w, r)
+		if !ok {
+			return
+		}
+		var req struct {
+			ChatID string `json:"chatId"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil || strings.TrimSpace(req.ChatID) == "" {
+			http.Error(w, "bad_request", http.StatusBadRequest)
+			return
+		}
+		jid, err := types.ParseJID(req.ChatID)
+		if err != nil || jid.User == "" {
+			http.Error(w, "invalid_chat_id", http.StatusBadRequest)
+			return
+		}
+		if b.client == nil {
+			http.Error(w, "bridge_not_ready", http.StatusServiceUnavailable)
+			return
+		}
+		if err := b.client.SendChatPresence(r.Context(), jid, types.ChatPresenceComposing, types.ChatPresenceMediaText); err != nil {
+			log.Printf("[bridge] typing failed: %v", err)
+			http.Error(w, "typing_failed", http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+	})
+
+	mux.HandleFunc("/api/edit", func(w http.ResponseWriter, r *http.Request) {
+		body, ok := b.verifyRequest(w, r)
+		if !ok {
+			return
+		}
+		var req struct {
+			ChatID    string `json:"chatId"`
+			MessageID string `json:"messageId"`
+			Text      string `json:"text"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil ||
+			strings.TrimSpace(req.ChatID) == "" ||
+			strings.TrimSpace(req.MessageID) == "" ||
+			strings.TrimSpace(req.Text) == "" {
+			http.Error(w, "bad_request", http.StatusBadRequest)
+			return
+		}
+		jid, err := types.ParseJID(req.ChatID)
+		if err != nil || jid.User == "" {
+			http.Error(w, "invalid_chat_id", http.StatusBadRequest)
+			return
+		}
+		if b.client == nil {
+			http.Error(w, "bridge_not_ready", http.StatusServiceUnavailable)
+			return
+		}
+		editMsg := b.client.BuildEdit(jid, types.MessageID(req.MessageID), &waE2E.Message{
+			Conversation: proto.String(req.Text),
+		})
+		if _, err := b.client.SendMessage(r.Context(), jid, editMsg); err != nil {
+			log.Printf("[bridge] edit failed: %v", err)
+			http.Error(w, "edit_failed", http.StatusBadGateway)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -664,15 +736,19 @@ func (b *Bridge) buildHTTPServer() *http.Server {
 			http.Error(w, "bridge_not_ready", http.StatusServiceUnavailable)
 			return
 		}
-		if _, err := b.client.SendMessage(r.Context(), jid.ToNonAD(), &waE2E.Message{
+		resp, err := b.client.SendMessage(r.Context(), jid.ToNonAD(), &waE2E.Message{
 			Conversation: proto.String(req.Text),
-		}); err != nil {
+		})
+		if err != nil {
 			log.Printf("[bridge] dm send failed: %v", err)
 			http.Error(w, "send_failed", http.StatusBadGateway)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":        true,
+			"messageId": string(resp.ID),
+		})
 	})
 
 	mux.HandleFunc("/api/group-members", func(w http.ResponseWriter, r *http.Request) {

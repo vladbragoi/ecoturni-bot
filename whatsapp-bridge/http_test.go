@@ -193,3 +193,72 @@ func TestResolveSenderPhoneUser(t *testing.T) {
 		t.Fatalf("expected fallback to LID user when SenderAlt is not PN, got %q", got)
 	}
 }
+
+func TestHTTPTypingAndEditEndpoints(t *testing.T) {
+	secret := "test-secret"
+	b := &Bridge{
+		cfg:        Config{SharedSecret: secret},
+		mediaCache: newMediaCache(),
+	}
+	srv := b.buildHTTPServer()
+	ts := time.Now().Unix()
+
+	signPost := func(path string, body []byte) *http.Request {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+		req.Header.Set("X-EcoTurni-Timestamp", strconv.FormatInt(ts, 10))
+		req.Header.Set("X-EcoTurni-Signature-V2", SignPayloadV2(secret, ts, http.MethodPost, path, body))
+		return req
+	}
+
+	// GET on /api/typing -> 405
+	getTyping := httptest.NewRequest(http.MethodGet, "/api/typing", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, getTyping)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for GET /api/typing, got %d", rec.Code)
+	}
+
+	// Invalid HMAC on /api/edit -> 401
+	badEdit := httptest.NewRequest(http.MethodPost, "/api/edit", bytes.NewReader([]byte(`{"chatId":"123@s.whatsapp.net","messageId":"m1","text":"hi"}`)))
+	badEdit.Header.Set("X-EcoTurni-Signature", "sha256=deadbeef")
+	rec = httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, badEdit)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for bad HMAC /api/edit, got %d", rec.Code)
+	}
+
+	// Missing chatId on /api/typing -> 400
+	rec = httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, signPost("/api/typing", []byte(`{}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing chatId on /api/typing, got %d", rec.Code)
+	}
+
+	// Invalid JID on /api/typing -> 400
+	rec = httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, signPost("/api/typing", []byte(`{"chatId":"not a jid"}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid chatId on /api/typing, got %d", rec.Code)
+	}
+
+	// Nil client on valid /api/typing -> 503
+	rec = httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, signPost("/api/typing", []byte(`{"chatId":"12345@s.whatsapp.net"}`)))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when client nil on /api/typing, got %d", rec.Code)
+	}
+
+	// Missing messageId/text on /api/edit -> 400
+	rec = httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, signPost("/api/edit", []byte(`{"chatId":"12345@s.whatsapp.net","messageId":"","text":"ciao"}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing messageId on /api/edit, got %d", rec.Code)
+	}
+
+	// Nil client on valid /api/edit -> 503
+	rec = httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, signPost("/api/edit", []byte(`{"chatId":"12345@s.whatsapp.net","messageId":"MSG123","text":"aggiornato"}`)))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when client nil on /api/edit, got %d", rec.Code)
+	}
+}

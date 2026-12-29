@@ -84,4 +84,7 @@ export interface ChannelAdapter {
   sendMessage(msg: OutgoingMessage): Promise<boolean>;
   sendDirectMessage(externalUserId: string, text: string): Promise<boolean>;
   fetchGroupParticipants(chatId: string): Promise<GroupParticipant[]>;
+  sendTyping?(chatId: string): Promise<void>;
+  sendMessageReturningId?(msg: OutgoingMessage): Promise<string | null>;
+  editMessage?(chatId: string, messageId: string, text: string): Promise<boolean>;
 }

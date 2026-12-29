@@ -29,7 +29,7 @@ func makeSyntheticJPEG(t *testing.T, w, h int, quality int) []byte {
 }
 
 func TestOptimizeImageForLLM(t *testing.T) {
-	// 1. Large 2400x1800 HD JPEG -> downscaled to 1024x768 and smaller bytes
+	// 1. Large 2400x1800 HD JPEG -> downscaled to 768x576 and smaller bytes
 	large := makeSyntheticJPEG(t, 2400, 1800, 92)
 	opt, mime := optimizeImageForLLM(large, "image/jpeg")
 	if mime != "image/jpeg" {
@@ -42,8 +42,8 @@ func TestOptimizeImageForLLM(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode optimized config: %v", err)
 	}
-	if cfg.Width != 1024 || cfg.Height != 768 {
-		t.Fatalf("expected 1024x768, got %dx%d", cfg.Width, cfg.Height)
+	if cfg.Width != 768 || cfg.Height != 576 {
+		t.Fatalf("expected 768x576, got %dx%d", cfg.Width, cfg.Height)
 	}
 
 	// 2. Small 400x300 JPEG -> returned untouched

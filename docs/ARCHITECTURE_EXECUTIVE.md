@@ -25,7 +25,7 @@ flowchart LR
 
   subgraph DATA["Dati & Osservabilita (D1 SQLite - weur)"]
     DB["Tabelle Dominio Isolate per Gruppo"]
-    KB["Base Conoscenza AMIA Verificata (is_verified=1, 574 vie)"]
+    KB["Base Conoscenza AMIA Verificata (is_verified=1, 755 voci)"]
     AN["Analytics Pseudo-Anonime (Zero-PII & Rollup)"]
   end
 
@@ -52,7 +52,7 @@ Il cuore applicativo comunica esclusivamente tramite un contratto JSON tipizzato
 
 ### 2.2 AI Governata + Motore Deterministico (Zero Allucinazioni)
 - **Date, rotazioni e scambi 100% deterministici:** nessun LLM decide chi è di turno o modifica il calendario. I turni vengono generati algoritmicamente e pubblicati in formato standard **RFC 5545 (`.ics`)** con line folding UTF-8 a 75 ottetti e promemoria serale (`VALARM -PT12H`).
-- **Grounding verificato:** le risposte sulla raccolta differenziata si basano su regolamenti pubblici protetti dal flag `is_verified = 1` (le conferme di un singolo gruppo condominiale non possono sovrascrivere la conoscenza ufficiale globale) e su uno stradario indicizzato con ricerca *exact-first* (**574 vie AMIA Verona** già caricate).
+- **Grounding verificato:** le risposte sulla raccolta differenziata si basano su regolamenti pubblici protetti dal flag `is_verified = 1` (le conferme di un singolo gruppo condominiale non possono sovrascrivere la conoscenza ufficiale globale) e su uno stradario indicizzato con ricerca *exact-first* (**755 voci AMIA Verona** già caricate (693 vie/HUB + 62 località su 1ª–8ª Circoscrizione)).
 - **Difesa da prompt injection:** tutti i dati esterni/utente (`<regulation_data>`, `<street_directory>`, `<user_query>`) vengono incapsulati in delimitatori XML separati dalle istruzioni di sistema, con estrazione JSON validata da schema rigoroso.
 - **Resilienza multi-provider:** `FreeLLMRouter` gestisce fallback automatico tra provider AI con **circuit breaker a TTL** (apertura dopo 2 errori consecutivi, cooldown 60s), deadline per richiesta (22s testo / 45s PDF) e telemetria `resolvedModel`.
 
@@ -91,7 +91,7 @@ sequenceDiagram
   W->>R: claimProcessedEvent (deduplica idempotente)
   R-->>W: Evento nuovo accettato
   W->>R: Carica SOLO contesto consentito (zero gruppi in DM)
-  R-->>W: Regolamento AMIA (is_verified=1) + match stradario (574 vie)
+  R-->>W: Regolamento AMIA (is_verified=1) + match stradario/località (755 voci)
   W->>L: Prompt con framing XML dati non fidati
   L-->>W: Risposta formattata (con fallback automatico su errore/timeout)
   W->>C: Invio risposta al cittadino/gruppo
@@ -107,7 +107,7 @@ sequenceDiagram
 | **Canale WhatsApp** | Bridge Go (`whatsmeow`) su VM Always Free con Caddy HTTPS. | **Meta WhatsApp Business Cloud API ufficiali** tramite nuovo adapter `ChannelAdapter` (nessuna modifica al core). |
 | **Database & Residenza Dati** | Cloudflare D1 SQLite con hint regione Europa Occidentale (`weur`). | Database gestito con residenza dati certificata UE e valutazione qualificazione ACN/AgID in base ai requisiti dell'ente. |
 | **Provider AI (LLM / Vision)** | OpenRouter Free + Cloudflare Workers AI (+ Gemini Free opzionale). | Endpoint Enterprise EU-hosted con **DPA firmato**, garanzia contrattuale **zero-data-retention** e nessun training sui dati inviati. |
-| **Base Conoscenza AMIA** | Migrazioni SQL + regolamento verificato (`is_verified = 1`) + 574 vie. | Pipeline di sincronizzazione automatica (API/CSV/CMS AMIA) con workflow di approvazione redazionale e audit log versioni. |
+| **Base Conoscenza AMIA** | Migrazioni SQL + regolamento verificato (`is_verified = 1`) + 755 voci (1ª–8ª Circoscrizione). | Pipeline di sincronizzazione automatica (API/CSV/CMS AMIA) con workflow di approvazione redazionale e audit log versioni. |
 | **Accesso Amministrativo** | Magic Link monouso passwordless + sessioni revocabili D1. | Integrazione **SSO / OIDC / Entra ID** aziendale AMIA con ruoli (RBAC: Operatore, Comunicazione, DPO, IT Admin). |
 | **Osservabilità & SLA** | `/health` con sonda D1, dashboard analytics anonima, GitHub Actions CI/CD. | SLA contrattuale, alerting proattivo (Pager/Teams/Email), metriche Prometheus/OpenTelemetry e backup automatici point-in-time. |
 | **Dominio & Branding** | `workers.dev` + UI standard EcoTurni. | Dominio ufficiale AMIA (es. `assistente.amia...`), identità visiva coordinata e pagine web/iCal brandizzate. |

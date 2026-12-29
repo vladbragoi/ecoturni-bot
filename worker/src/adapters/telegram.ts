@@ -170,6 +170,87 @@ export class TelegramAdapter implements ChannelAdapter {
     });
   }
 
+  async sendTyping(chatId: string): Promise<void> {
+    await this.sendTypingAction(chatId);
+  }
+
+  async sendMessageReturningId(msg: OutgoingMessage): Promise<string | null> {
+    const normalized = normalizeTelegramMarkdown(msg.text);
+    const chunk = splitTelegramMessage(normalized)[0] ?? "";
+    if (!chunk) return null;
+    const replyToMessageId =
+      msg.replyToEventId && /^\d+$/.test(msg.replyToEventId)
+        ? Number(msg.replyToEventId)
+        : undefined;
+    const replyFields =
+      replyToMessageId !== undefined
+        ? { reply_to_message_id: replyToMessageId, allow_sending_without_reply: true }
+        : {};
+    const previewFields = chunk.includes("/admin/login")
+      ? { link_preview_options: { is_disabled: true } }
+      : {};
+
+    let res = await this.callTelegram("sendMessage", {
+      chat_id: msg.chatId,
+      text: escapeTelegramMarkdownTokens(chunk),
+      parse_mode: "Markdown",
+      ...replyFields,
+      ...previewFields,
+    });
+    if (!res?.ok) {
+      res = await this.callTelegram("sendMessage", {
+        chat_id: msg.chatId,
+        text: chunk,
+        ...replyFields,
+        ...previewFields,
+      });
+    }
+    if (!res?.ok || !res.result || typeof res.result !== "object") {
+      return null;
+    }
+    const messageId = (res.result as Record<string, unknown>).message_id;
+    return typeof messageId === "number" && Number.isFinite(messageId)
+      ? String(messageId)
+      : null;
+  }
+
+  async editMessage(
+    chatId: string,
+    messageId: string,
+    text: string
+  ): Promise<boolean> {
+    if (!/^\d+$/.test(messageId)) return false;
+    const normalized = normalizeTelegramMarkdown(text);
+    const chunks = splitTelegramMessage(normalized);
+    const firstChunk = chunks[0];
+    if (!firstChunk) return false;
+    const previewFields = firstChunk.includes("/admin/login")
+      ? { link_preview_options: { is_disabled: true } }
+      : {};
+
+    let res = await this.callTelegram("editMessageText", {
+      chat_id: chatId,
+      message_id: Number(messageId),
+      text: escapeTelegramMarkdownTokens(firstChunk),
+      parse_mode: "Markdown",
+      ...previewFields,
+    });
+    if (!res?.ok) {
+      res = await this.callTelegram("editMessageText", {
+        chat_id: chatId,
+        message_id: Number(messageId),
+        text: firstChunk,
+        ...previewFields,
+      });
+    }
+    if (!res?.ok) return false;
+
+    for (let i = 1; i < chunks.length; i++) {
+      await this.sendMessage({ chatId, text: chunks[i]! }).catch(() => false);
+    }
+    return true;
+  }
+
   async fetchGroupParticipants(_chatId: string): Promise<GroupParticipant[]> {
     // Telegram Bot API restricts listing all non-admin members; members register via group replies/DMs
     return [];

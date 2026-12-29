@@ -1666,6 +1666,95 @@ describe("Passwordless Admin Magic Link Auth (Telegram & WhatsApp)", () => {
       fetchMock.mockRestore();
     }
   });
+
+  it("supports sendTyping, sendMessageReturningId, and editMessage on TelegramAdapter and HttpBridgeAdapter", async () => {
+    const { TelegramAdapter } = await import("../src/adapters/telegram.js");
+    const { HttpBridgeAdapter } = await import("../src/adapters/bridge.js");
+
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      calls.push({ url, body });
+
+      if (url.includes("/sendChatAction")) {
+        return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+      }
+      if (url.includes("/sendMessage")) {
+        if (body.parse_mode === "Markdown" && String(body.text).includes("FORCE_PLAIN")) {
+          return new Response("bad markdown", { status: 400 });
+        }
+        return new Response(
+          JSON.stringify({ ok: true, result: { message_id: 777 } }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/editMessageText")) {
+        if (body.parse_mode === "Markdown" && String(body.text).includes("FORCE_PLAIN")) {
+          return new Response("bad markdown", { status: 400 });
+        }
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 777 } }), {
+          status: 200,
+        });
+      }
+      if (url.endsWith("/api/typing")) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.endsWith("/api/send")) {
+        return new Response(JSON.stringify({ ok: true, messageId: "WA-MSG-1" }), { status: 200 });
+      }
+      if (url.endsWith("/api/edit")) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    try {
+      const tg = new TelegramAdapter("dummy-token");
+      await tg.sendTyping("12345");
+      expect(calls.some((c) => c.url.endsWith("/sendChatAction") && c.body.action === "typing")).toBe(true);
+
+      const id = await tg.sendMessageReturningId({
+        chatId: "12345",
+        text: "FORCE_PLAIN *attesa*",
+        replyToEventId: "10",
+      });
+      expect(id).toBe("777");
+      const plainSend = calls.filter((c) => c.url.endsWith("/sendMessage")).at(-1);
+      expect(plainSend?.body.parse_mode).toBeUndefined();
+      expect(plainSend?.body.reply_to_message_id).toBe(10);
+
+      // Non-numeric ID rejected cleanly
+      expect(await tg.editMessage("12345", "not-num", "ciao")).toBe(false);
+
+      // Multi-chunk edit edits first chunk and sends remainder
+      const longText = `${"a".repeat(3800)}\n\n${"b".repeat(400)}`;
+      const edited = await tg.editMessage("12345", "777", longText);
+      expect(edited).toBe(true);
+      expect(calls.some((c) => c.url.endsWith("/editMessageText") && c.body.message_id === 777)).toBe(true);
+      expect(calls.filter((c) => c.url.endsWith("/sendMessage") && String(c.body.text).includes("bbb")).length).toBe(1);
+
+      const bridge = new HttpBridgeAdapter({
+        channel: "whatsapp",
+        bridgeUrl: "https://bridge.example.com",
+        sharedSecret: "secret-123",
+      });
+      await bridge.sendTyping("393001@s.whatsapp.net");
+      const waId = await bridge.sendMessageReturningId({
+        chatId: "393001@s.whatsapp.net",
+        text: "⏳ Ricevuto",
+        replyToEventId: "IN1",
+      });
+      expect(waId).toBe("WA-MSG-1");
+      const waEdited = await bridge.editMessage("393001@s.whatsapp.net", "WA-MSG-1", "✅ Fatto");
+      expect(waEdited).toBe(true);
+
+      expect(calls.some((c) => c.url.endsWith("/api/typing"))).toBe(true);
+      expect(calls.some((c) => c.url.endsWith("/api/edit") && c.body.messageId === "WA-MSG-1")).toBe(true);
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
 });
 
 

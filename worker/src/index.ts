@@ -1342,30 +1342,7 @@ app.post("/webhook/telegram", async (c) => {
             }
           }
           if (willProcess && adapter instanceof TelegramAdapter) {
-            if (mediaRef.kind === "document") {
-              const pdfHintText = [event.text, event.replyToText]
-                .filter(Boolean)
-                .join(" ");
-              const isRegulationPdf =
-                /^\/regolamento\b/i.test(pdfHintText) || REGULATION_KEYWORD_RE.test(pdfHintText);
-              const isImportCalendarPdf =
-                /^\/importa(?:_calendario)?\b/i.test(pdfHintText) ||
-                IMPORT_CALENDAR_RE.test(pdfHintText);
-              const ackText = isRegulationPdf
-                ? "⏳ Ho ricevuto il PDF, sto leggendo il regolamento comunale dei rifiuti (può richiedere 15–30 secondi)..."
-                : isImportCalendarPdf
-                  ? "⏳ Ho ricevuto il PDF, sto importando il calendario condominiale dei turni (può richiedere 10–25 secondi)..."
-                  : "⏳ Ho ricevuto il PDF, sto estraendo il calendario comunale (può richiedere 15–30 secondi)...";
-              await adapter
-                .sendMessage({
-                  chatId: event.chatId,
-                  text: ackText,
-                  replyToEventId: event.eventId,
-                })
-                .catch(() => {});
-            } else if (mediaRef.kind === "image") {
-              await adapter.sendTypingAction(event.chatId).catch(() => {});
-            }
+            await adapter.sendTypingAction(event.chatId).catch(() => {});
             event.media = await adapter.downloadFile(mediaRef);
           }
         } else if (isAddressed && adapter instanceof TelegramAdapter) {

@@ -125,7 +125,7 @@ export class HttpBridgeAdapter implements ChannelAdapter {
   }
 
   async sendMessage(msg: OutgoingMessage): Promise<boolean> {
-    const res = await this.postJson<{ ok: boolean }>("/api/send", {
+    const res = await this.postJson<{ ok: boolean; messageId?: string }>("/api/send", {
       chatId: msg.chatId,
       text: normalizeChatMarkdown(msg.text),
       replyToEventId: msg.replyToEventId,
@@ -134,8 +134,37 @@ export class HttpBridgeAdapter implements ChannelAdapter {
     return Boolean(res?.ok);
   }
 
+  async sendMessageReturningId(msg: OutgoingMessage): Promise<string | null> {
+    const res = await this.postJson<{ ok: boolean; messageId?: string }>("/api/send", {
+      chatId: msg.chatId,
+      text: normalizeChatMarkdown(msg.text),
+      replyToEventId: msg.replyToEventId,
+      mentionUserIds: msg.mentionUserIds ?? [],
+    });
+    return res?.ok && typeof res.messageId === "string" && res.messageId.trim()
+      ? res.messageId
+      : null;
+  }
+
+  async sendTyping(chatId: string): Promise<void> {
+    await this.postJson<{ ok: boolean }>("/api/typing", { chatId }, 3_000);
+  }
+
+  async editMessage(
+    chatId: string,
+    messageId: string,
+    text: string
+  ): Promise<boolean> {
+    const res = await this.postJson<{ ok: boolean }>("/api/edit", {
+      chatId,
+      messageId,
+      text: normalizeChatMarkdown(text),
+    });
+    return Boolean(res?.ok);
+  }
+
   async sendDirectMessage(externalUserId: string, text: string): Promise<boolean> {
-    const res = await this.postJson<{ ok: boolean }>("/api/dm", {
+    const res = await this.postJson<{ ok: boolean; messageId?: string }>("/api/dm", {
       userId: externalUserId,
       text: normalizeChatMarkdown(text),
     });
