@@ -14,13 +14,13 @@ export const IMPORT_CALENDAR_RE =
   /\b(importa|copia\s+(uguale|esatt\w*|quest\w*)?|turnazione\s+attuale|calendario\s+(esistente|condominiale|turni))\b/i;
 
 export const UNMENTIONED_CONFIRM_CANCEL_RE =
-  /^(confermo|si confermo|sì confermo|ok confermo|procedi|annulla|no annulla|annullo)$/i;
+  /^(confermo|si confermo|sì confermo|ok confermo|procedi|annulla|no annulla|annullo)[!.,\s]*$/i;
 
 export const FALLBACK_CONFIRM_RE =
-  /^(confermo|si|sì|si confermo|sì confermo|ok confermo|procedi)$/i;
+  /^(confermo|si|sì|si confermo|sì confermo|ok confermo|procedi)[!.,\s]*$/i;
 
 export const FALLBACK_CANCEL_RE =
-  /^(annulla|no|no annulla|annullo|lascia stare)$/i;
+  /^(annulla|no|no annulla|annullo|lascia stare)[!.,\s]*$/i;
 
 export const PRIVATE_CHAT_GROUP_INFO_BLOCKED_REPLY =
   `🔒 *Informazioni condominiali non disponibili in chat privata*\n\n` +

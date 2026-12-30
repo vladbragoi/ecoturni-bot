@@ -238,6 +238,7 @@ const ADMIN_STAGING_COMMANDS_JSON_SCHEMA = {
               "show_shifts",
               "show_status",
               "show_links",
+              "create_household",
               "link_member",
               "exempt_member",
               "unlink_member",
@@ -250,6 +251,8 @@ const ADMIN_STAGING_COMMANDS_JSON_SCHEMA = {
           },
           memberSelector: { type: ["string", "null"] },
           householdSelector: { type: ["string", "null"] },
+          householdLabel: { type: ["string", "null"] },
+          participates: { type: ["boolean", "null"] },
           displayNameHint: { type: ["string", "null"] },
           municipality: { type: ["string", "null"] },
           shiftScope: { type: ["string", "null"], enum: ["today", "upcoming", null] },
@@ -1533,9 +1536,11 @@ export class FreeLLMRouter implements LLMClient {
       "- show_shifts (shiftScope='today'|'upcoming'): mostra turni di oggi o prossimi turni del gruppo in staging\n" +
       "- show_status: mostra stato riassuntivo del gruppo in staging\n" +
       "- show_links: restituisce link web e .ics del calendario\n" +
+      "- create_household (householdLabel, participates?): crea un nuovo nucleo familiare non ancora presente in Nuclei (N#). Usalo prima di link_member quando l'admin indica un nuovo nucleo (es. \"M4 e M7 appartengono allo stesso nucleo familiare: Mario Rossi (+39...)\") senza includere il numero di telefono in householdLabel.\n" +
       "- link_member (memberSelector, householdSelector, displayNameHint?): associa un membro a un nucleo. " +
-      "Usa '__SELF__' come householdSelector se l'admin dice 'nel mio nucleo', 'con me', 'nella mia famiglia', 'insieme a me'. " +
-      "Se l'admin cita un nome di persona leggibile insieme al numero/indice di un membro senza nome leggibile, inseriscilo in displayNameHint.\n" +
+      "Usa '__SELF__' come householdSelector SOLO quando l'admin usa esplicitamente la prima persona ('nel mio nucleo', 'con me', 'nella mia famiglia', 'mia moglie/mio marito', 'insieme a me'). " +
+      "NON usare MAI '__SELF__' o il nucleo dell'admin per frasi in terza persona come 'appartengono allo stesso nucleo familiare'. " +
+      "Imposta displayNameHint SOLO sul singolo membro esplicitamente associato a quel nome/numero (es. se il messaggio indica 'Mario Rossi (+39 ... 2835)', imposta displayNameHint='Mario Rossi' SOLO sul membro con last4=2835, MAI sugli altri membri dello stesso nucleo).\n" +
       "- exempt_member (memberSelector): segna un membro come esentato dai turni\n" +
       "- unlink_member (memberSelector): scollega un membro dal suo nucleo riportandolo a pending\n" +
       "- remove_member (memberSelector): rimuove un membro dall'elenco del gruppo (es. se l'admin dice \"M11 è il numero del bot\", \"M11 sei tu\", \"rimuovi/elimina M11 perché è il bot o non fa più parte del gruppo\").\n" +
@@ -1545,6 +1550,7 @@ export class FreeLLMRouter implements LLMClient {
       "- unknown: usa ONLY se il messaggio non è un comando di gestione del gruppo in staging.\n" +
       "Regole importanti:\n" +
       "- Preferisci sempre gli indici esatti 'M#' per memberSelector e 'N#' per householdSelector quando puoi dedurli con certezza da <group_context> (anche usando le ultime 4 cifre 'last4').\n" +
+      "- NON indovinare MAI un nucleo N# esistente se il nome richiesto NON è presente in Nuclei (N#): emetti `create_household` (con il nome pulito senza telefono) seguito dai `link_member`, oppure chiedi chiarimento con `clarificationQuestion`.\n" +
       "- Supporta più comandi nella stessa frase (restituisci tutti gli elementi in `commands`).\n" +
       "- Per domande generali sulla raccolta differenziata, dove buttare un rifiuto, orari comunali, vie o regolamento, restituisci SEMPRE `{ understood: false, commands: [{ command: 'unknown' }], clarificationQuestion: null }` così il messaggio prosegue al flusso normale.\n" +
       "- Rispondi esclusivamente con JSON valido conforme allo schema.";

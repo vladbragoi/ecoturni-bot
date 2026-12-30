@@ -555,14 +555,25 @@ export class CondoRepository {
     groupId: string,
     participants: GroupParticipant[]
   ): Promise<number> {
+    const botIds = participants
+      .filter((p) => p.isBot && p.externalUserId)
+      .map((p) => p.externalUserId);
     const valid = participants.filter((p) => !p.isBot && p.externalUserId);
-    if (valid.length === 0) return 0;
+    if (botIds.length === 0 && valid.length === 0) return 0;
 
-    const existingRows = await this.listMembers(groupId);
+    const existingRows = valid.length > 0 ? await this.listMembers(groupId) : [];
     const existingIds = new Set(existingRows.map((m) => m.externalUserId));
 
     const stmts: D1PreparedStatement[] = [];
     let inserted = 0;
+
+    for (const botId of botIds) {
+      stmts.push(
+        this.db
+          .prepare("DELETE FROM members WHERE group_id = ? AND external_user_id = ?")
+          .bind(groupId, botId)
+      );
+    }
 
     for (const p of valid) {
       if (!existingIds.has(p.externalUserId)) {

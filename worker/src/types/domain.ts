@@ -116,10 +116,15 @@ export type PendingAction =
 
 export type ResolvedAdminStagingOp =
   | {
+      kind: "create_household";
+      label: string;
+      participates: boolean;
+    }
+  | {
       kind: "link_member";
       memberId: string;
       memberDisplay: string;
-      householdId: string;
+      householdId: string | null;
       householdLabel: string;
       isPrimaryContact: boolean;
       upgradeDisplayName?: string;

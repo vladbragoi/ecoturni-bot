@@ -7337,4 +7337,238 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(stale?.armedSilentJoin).toBe(false);
     expect(stale?.expiredNotifiedAt).not.toBeNull();
   });
+
+  it("auto-prunes isBot members, creates new households cleanly in staging, deduplicates displayNameHint by phone, and blocks hallucinated self-links", async () => {
+    const localDb = createInMemoryD1();
+    const localRepo = new CondoRepository(localDb);
+    const analytics = new AnalyticsService(localDb, "self-guard-salt");
+    const adminAuth = new AdminAuthService(localDb, {
+      publicBaseUrl: "https://ecoturni.example.com",
+      sessionSecret: "self-guard-secret",
+      analyticsSalt: "self-guard-salt",
+      allowlist: {
+        telegramUserIds: [],
+        telegramUsernames: [],
+        whatsappNumbers: ["390001112222"],
+      },
+    });
+    const now = new Date("2026-12-30T21:15:00Z");
+    const adminId = "900200@lid";
+
+    const { group } = await localRepo.findOrCreateGroup({
+      channel: "whatsapp",
+      externalChatId: "120363000000000200@g.us",
+      name: "Condominio Test Nuclei",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+      initialOnboardingState: "active",
+      remindersMuted: true,
+    });
+    const adminHousehold = await localRepo.createHousehold({
+      groupId: group.id,
+      label: "Admin Demo",
+      participates: true,
+    });
+    await localRepo.createHousehold({
+      groupId: group.id,
+      label: "Famiglia Uno",
+      participates: true,
+    });
+
+    // Seed an existing imported shift to ensure create_household leaves it untouched
+    await localRepo.replaceFutureShifts(group.id, "2027-01-04", [
+      {
+        groupId: group.id,
+        shiftDate: "2027-01-04",
+        binName: "Umido",
+        householdId: adminHousehold.id,
+        status: "scheduled",
+        note: null,
+      },
+    ]);
+
+    // Seed participants including a stale bot row that existed before isBot filtering
+    await localRepo.upsertParticipants(group.id, [
+      { externalUserId: adminId, displayName: "Admin", phoneOrHandle: "390001112222" },
+      { externalUserId: "90020001@lid", displayName: "90020001", phoneOrHandle: "390001110044" },
+      { externalUserId: "90020002@lid", displayName: "90020002", phoneOrHandle: "390001110077" },
+      { externalUserId: "90020099@lid", displayName: "90020099", phoneOrHandle: "390001119999" },
+    ]);
+    const adminMember = (await localRepo.getMemberByExternalUser(group.id, adminId))!;
+    await localRepo.assignMemberToHousehold({
+      memberId: adminMember.id,
+      groupId: group.id,
+      householdId: adminHousehold.id,
+      participates: true,
+      isPrimaryContact: true,
+      censusStatus: "confirmed",
+    });
+
+    // 1. Auto-prune stale bot participant when upsertParticipants sees isBot: true
+    expect(await localRepo.getMemberByExternalUser(group.id, "90020099@lid")).not.toBeNull();
+    await localRepo.upsertParticipants(group.id, [
+      { externalUserId: "90020099@lid", displayName: "Bot", phoneOrHandle: "390001119999", isBot: true },
+    ]);
+    expect(await localRepo.getMemberByExternalUser(group.id, "90020099@lid")).toBeNull();
+
+    // Activate staging session
+    await localRepo.upsertAdminSilentStaging({
+      channel: "whatsapp",
+      adminUserId: adminId,
+      targetGroupId: group.id,
+      armedSilentJoin: false,
+      expiresAtIso: new Date(now.getTime() + 24 * 60 * 60_000).toISOString(),
+    });
+
+    let llmMode: "hallucinate_self" | "hallucinate_admin_n1" | "create_and_link" | "explicit_self" =
+      "hallucinate_self";
+    const mockLlm: LLMClient = {
+      isConfigured: true,
+      async parseCensusReply() { throw new Error("unused"); },
+      async extractMunicipalSchedule() { throw new Error("unused"); },
+      async extractExistingCalendar() { throw new Error("unused"); },
+      async extractWasteRegulation() { throw new Error("unused"); },
+      async summarizeWasteRegulation() { return "summary"; },
+      async classifyWasteItem() { return "ok"; },
+      async parseUserIntent() { throw new Error("unused"); },
+      async parseAdminStagingCommands() {
+        if (llmMode === "hallucinate_self") {
+          return {
+            understood: true,
+            commands: [
+              { command: "link_member", memberSelector: "M1", householdSelector: "__SELF__", displayNameHint: "Mario Rossi" },
+              { command: "link_member", memberSelector: "M2", householdSelector: "__SELF__", displayNameHint: "Mario Rossi" },
+            ],
+            clarificationQuestion: null,
+          };
+        }
+        if (llmMode === "hallucinate_admin_n1") {
+          return {
+            understood: true,
+            commands: [
+              { command: "link_member", memberSelector: "M1", householdSelector: "N1", displayNameHint: "Mario Rossi" },
+              { command: "link_member", memberSelector: "M2", householdSelector: "N1", displayNameHint: "Mario Rossi" },
+            ],
+            clarificationQuestion: null,
+          };
+        }
+        if (llmMode === "explicit_self") {
+          return {
+            understood: true,
+            commands: [
+              { command: "link_member", memberSelector: "M1", householdSelector: "__SELF__" },
+            ],
+            clarificationQuestion: null,
+          };
+        }
+        return {
+          understood: true,
+          commands: [
+            { command: "create_household", householdLabel: "Mario Rossi (+39 000 111 0044)", participates: true },
+            { command: "link_member", memberSelector: "M1", householdSelector: "Mario Rossi", displayNameHint: "Mario Rossi" },
+            { command: "link_member", memberSelector: "M2", householdSelector: "Mario Rossi", displayNameHint: "Mario Rossi" },
+          ],
+          clarificationQuestion: null,
+        };
+      },
+    };
+
+    const waAdapter = new MockAdapter();
+    const orch = new BotOrchestrator(
+      localRepo,
+      mockLlm,
+      {
+        defaultTimezone: "Europe/Rome",
+        defaultReminderTime: "09:00",
+        publicBaseUrl: "https://ecoturni.example.com",
+        censusDmsPerTick: 3,
+      },
+      analytics,
+      adminAuth
+    );
+
+    const sendDm = async (eventId: string, text: string) => {
+      await orch.handleEvent(
+        {
+          type: "message",
+          channel: "whatsapp",
+          eventId,
+          chatId: adminId,
+          isGroup: false,
+          senderId: adminId,
+          senderHandle: "390001112222",
+          senderName: "Admin",
+          text,
+          isMentioningBot: false,
+          isReplyToBot: false,
+          timestampIso: now.toISOString(),
+        },
+        waAdapter,
+        now
+      );
+      return waAdapter.directMessages.at(-1)?.text ?? "";
+    };
+
+    // 2. Reject hallucinated __SELF__ for third-person phrasing
+    const rejectSelf = await sendDm(
+      "sg-1",
+      "M1 e M2 appartengono allo stesso nucleo familiare: Mario Rossi (+39 000 111 0044)"
+    );
+    expect(rejectSelf).toContain('non hai indicato "nel mio nucleo"');
+    expect((await localRepo.getGroupById(group.id))?.pendingActionJson).toBeNull();
+
+    // 3. Reject hallucinated admin household index N1 for third-person phrasing
+    llmMode = "hallucinate_admin_n1";
+    const rejectN1 = await sendDm(
+      "sg-2",
+      "M1 e M2 appartengono allo stesso nucleo familiare: Mario Rossi (+39 000 111 0044)"
+    );
+    expect(rejectN1).toContain('non hai indicato "nel mio nucleo"');
+    expect((await localRepo.getGroupById(group.id))?.pendingActionJson).toBeNull();
+
+    // 4. create_household + link_member batch with phone-scoped displayNameHint deduplication
+    llmMode = "create_and_link";
+    const preview = await sendDm(
+      "sg-3",
+      "M1 e M2 appartengono allo stesso nucleo familiare: Mario Rossi (+39 000 111 0044)"
+    );
+    expect(preview).toContain("Conferma modifiche in staging");
+    expect(preview).toContain("Crea nuovo nucleo *Mario Rossi*");
+    expect(preview).not.toContain("+39 000 111 0044)*");
+    expect(preview).toContain('Associa *Mario Rossi (+390001110044)* al nucleo *Mario Rossi* _(salverò il nome "Mario Rossi")_');
+    expect(preview).toContain("Associa *+390001110077* al nucleo *Mario Rossi* (secondo contatto)");
+    expect(preview).not.toContain("Mario Rossi (+390001110077)");
+
+    // Confirm with trailing punctuation
+    const confirmReply = await sendDm("sg-4", "confermo!");
+    expect(confirmReply).toContain("Nuovo nucleo *Mario Rossi* creato");
+    expect(confirmReply).toContain("Mario Rossi (+390001110044)");
+    expect(confirmReply).toContain("secondo contatto");
+    expect(waAdapter.groupMessages).toHaveLength(0);
+
+    const householdsAfter = await localRepo.listHouseholds(group.id);
+    const createdHh = householdsAfter.find((h) => h.label === "Mario Rossi");
+    expect(createdHh).toBeDefined();
+
+    const m1After = await localRepo.getMemberByExternalUser(group.id, "90020001@lid");
+    const m2After = await localRepo.getMemberByExternalUser(group.id, "90020002@lid");
+    expect(m1After?.householdId).toBe(createdHh!.id);
+    expect(m1After?.displayName).toBe("Mario Rossi");
+    expect(m1After?.isPrimaryContact).toBe(true);
+    expect(m2After?.householdId).toBe(createdHh!.id);
+    expect(m2After?.displayName).toBe("90020002");
+    expect(m2After?.isPrimaryContact).toBe(false);
+
+    // Existing imported shift remains untouched
+    const shiftsAfter = await localRepo.getShiftsOnDate(group.id, "2027-01-04");
+    expect(shiftsAfter).toHaveLength(1);
+    expect(shiftsAfter[0]!.householdId).toBe(adminHousehold.id);
+    expect(shiftsAfter[0]!.binName).toBe("Umido");
+
+    // 5. Explicit first-person phrasing ("nel mio nucleo") still works via E3a fast path
+    llmMode = "explicit_self";
+    const selfReply = await sendDm("sg-5", "M1 è nel mio nucleo");
+    expect(selfReply).toContain("associato silenziosamente al nucleo *Admin Demo*");
+    expect(selfReply).toContain("Admin Demo");
+  });
 });

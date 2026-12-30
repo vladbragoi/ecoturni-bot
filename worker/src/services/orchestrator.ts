@@ -95,6 +95,8 @@ const ADMIN_UNMUTE_CMD_RE = /^\/(?:attiva|unmute)(?:@\w+)?(?:\s|$)/i;
 const ADMIN_MUTE_CMD_RE = /^\/(?:muta|silenzia)(?:@\w+)?(?:\s|$)/i;
 const ADMIN_SILENT_TTL_MS = 60 * 60_000;
 const ADMIN_SILENT_SESSION_TTL_MS = 24 * 60 * 60_000;
+const ADMIN_FIRST_PERSON_SELF_RE =
+  /\b(?:mi[oa]|mie[i]?|nostr[oaie]|(?:con|da|insieme\s+a|a)\s+me|con\s+noi|sono\s+io|io\s+sono)\b/i;
 const STAGING_PENDING_WARNING_WINDOW_MS = 16 * 60_000;
 const STAGING_ARMED_WARNING_WINDOW_MS = 16 * 60_000;
 const STAGING_SESSION_WARNING_WINDOW_MS = 60 * 60_000;
@@ -3086,22 +3088,58 @@ export class BotOrchestrator {
         await this.repo.updateGroupOnboarding(group.id, {
           pendingActionJson: null,
         });
-        const liveMembers = await this.listOrderedAdminMembers(group.id);
+        const [liveMembers, initialHouseholds] = await Promise.all([
+          this.listOrderedAdminMembers(group.id),
+          this.repo.listHouseholds(group.id),
+        ]);
+        const liveHouseholds: Household[] = [...initialHouseholds];
         const results: string[] = [];
 
         for (const op of pendingAction.operations) {
-          if (op.kind === "link_member") {
+          if (op.kind === "create_household") {
+            const normLabel = normalizeHouseholdName(op.label);
+            const existing = liveHouseholds.find(
+              (h) => normalizeHouseholdName(h.label) === normLabel
+            );
+            if (!existing) {
+              const created = await this.repo.createHousehold({
+                groupId: group.id,
+                label: op.label,
+                participates: op.participates,
+              });
+              liveHouseholds.push(created);
+              results.push(
+                `🏠 Nuovo nucleo *${created.label}* creato (${op.participates ? "attivo; i turni già importati restano invariati" : "non partecipante"}).`
+              );
+            } else {
+              results.push(`ℹ️ Nucleo *${existing.label}* già presente.`);
+            }
+          } else if (op.kind === "link_member") {
+            const targetHouseholdId =
+              op.householdId ??
+              liveHouseholds.find(
+                (h) =>
+                  normalizeHouseholdName(h.label) ===
+                  normalizeHouseholdName(op.householdLabel)
+              )?.id ??
+              null;
+            if (!targetHouseholdId) {
+              results.push(
+                `⚠️ Impossibile associare *${op.memberDisplay}*: nucleo *${op.householdLabel}* non trovato.`
+              );
+              continue;
+            }
             const hasOtherPrimary = liveMembers.some(
               (m) =>
                 m.id !== op.memberId &&
-                m.householdId === op.householdId &&
+                m.householdId === targetHouseholdId &&
                 m.isPrimaryContact
             );
             const isPrimaryContact = !hasOtherPrimary;
             await this.repo.assignMemberToHousehold({
               memberId: op.memberId,
               groupId: group.id,
-              householdId: op.householdId,
+              householdId: targetHouseholdId,
               participates: true,
               isPrimaryContact,
               censusStatus: "confirmed",
@@ -3111,7 +3149,7 @@ export class BotOrchestrator {
             if (localIdx >= 0) {
               liveMembers[localIdx] = {
                 ...liveMembers[localIdx]!,
-                householdId: op.householdId,
+                householdId: targetHouseholdId,
                 participates: true,
                 isPrimaryContact,
                 censusStatus: "confirmed",
@@ -5906,9 +5944,139 @@ export class BotOrchestrator {
     const operations: ResolvedAdminStagingOp[] = [];
     const errors: string[] = [];
     const simulatedMembers: GroupMember[] = params.members.map((m) => ({ ...m }));
+    const simulatedHouseholds: Household[] = params.households.map((h) => ({ ...h }));
+    const rawEventText = params.event.text ?? "";
+    const normalizedEventText = rawEventText.toLowerCase();
+    const hasFirstPersonCue = ADMIN_FIRST_PERSON_SELF_RE.test(rawEventText);
 
-    for (const cmd of params.commands) {
-      if (cmd.command === "link_member") {
+    // Pre-sort so create_household always runs before link_member while keeping relative order
+    const orderedCommands = [
+      ...params.commands.filter((c) => c.command === "create_household"),
+      ...params.commands.filter((c) => c.command !== "create_household"),
+    ];
+
+    // Extract normalized phone tails (last 8 digits) present in the admin message
+    const textPhoneTails = new Set<string>();
+    const phoneTokenRe = /(?:\+?\d[\d\s().-]{7,}\d)/g;
+    for (const m of rawEventText.matchAll(phoneTokenRe)) {
+      const digits = m[0].replace(/\D/g, "");
+      if (digits.length >= 8) {
+        textPhoneTails.add(digits.slice(-8));
+      }
+    }
+
+    // Extract explicit "<Name> (+39 ...)" / "<Name> <phone>" bindings in message text
+    const nameBoundPhoneTails = new Map<string, Set<string>>();
+    const namePhonePairRe =
+      /([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ'’.-]*(?:\s+[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ'’.-]*){0,3})\s*\(?\s*(\+?\d[\d\s().-]{7,}\d)\s*\)?/g;
+    for (const m of rawEventText.matchAll(namePhonePairRe)) {
+      const nameNorm = m[1]!.trim().toLowerCase().replace(/\s+/g, " ");
+      const digits = m[2]!.replace(/\D/g, "");
+      if (nameNorm.length >= 2 && digits.length >= 8) {
+        const tail = digits.slice(-8);
+        const set = nameBoundPhoneTails.get(nameNorm) ?? new Set<string>();
+        set.add(tail);
+        nameBoundPhoneTails.set(nameNorm, set);
+      }
+    }
+
+    const hintCounts = new Map<string, number>();
+    for (const cmd of orderedCommands) {
+      if (cmd.command !== "link_member") continue;
+      const rawMemberSel = cmd.memberSelector?.trim() ?? "";
+      const extractedRef = this.extractAdminMemberRef(rawMemberSel);
+      const hint = (
+        cmd.displayNameHint?.trim() ||
+        extractedRef?.displayNameHint?.trim() ||
+        ""
+      )
+        .toLowerCase()
+        .replace(/\s+/g, " ");
+      if (hint.length >= 2) {
+        hintCounts.set(hint, (hintCounts.get(hint) ?? 0) + 1);
+      }
+    }
+
+    const getMemberPhoneTail = (member: GroupMember): string | null => {
+      const digits = (member.phoneOrHandle ?? "").replace(/\D/g, "");
+      return digits.length >= 8 ? digits.slice(-8) : null;
+    };
+
+    const sanitizeDisplayNameHint = (
+      member: GroupMember,
+      hintCandidate: string
+    ): string | undefined => {
+      const trimmed = hintCandidate.trim();
+      if (trimmed.length < 2 || trimmed.length > 60) return undefined;
+      if (!this.isFallbackNumericDisplayName(member)) return undefined;
+
+      const normHint = trimmed.toLowerCase().replace(/\s+/g, " ");
+      const memberTail = getMemberPhoneTail(member);
+
+      // If text explicitly binds "<Name> <phone>" (or a suffix of normHint matches), bind strictly to matching phone tail
+      let boundTails: Set<string> | undefined = nameBoundPhoneTails.get(normHint);
+      if (!boundTails) {
+        for (const [k, tails] of nameBoundPhoneTails.entries()) {
+          if (k.endsWith(normHint) || normHint.endsWith(k)) {
+            boundTails = tails;
+            break;
+          }
+        }
+      }
+      if (boundTails && boundTails.size > 0) {
+        return memberTail && boundTails.has(memberTail) ? trimmed : undefined;
+      }
+
+      // If the same displayNameHint is repeated across 2+ distinct link_member commands, keep only phone-matched member
+      if ((hintCounts.get(normHint) ?? 0) >= 2) {
+        return memberTail && textPhoneTails.has(memberTail) ? trimmed : undefined;
+      }
+
+      return trimmed;
+    };
+
+    const rejectHallucinatedSelfLink = (member: GroupMember) => {
+      errors.push(
+        `⚠️ Non ho associato *${this.formatAdminMemberDisplay(member)}* al tuo nucleo perché nel messaggio non hai indicato "nel mio nucleo" / "con me". ` +
+          `Specifica un nucleo *N#* esistente oppure chiedi di creare un nuovo nucleo (es. _"Crea il nucleo Nome e associa M4 e M7"_).`
+      );
+    };
+
+    for (const cmd of orderedCommands) {
+      if (cmd.command === "create_household") {
+        const rawLabel =
+          cmd.householdLabel?.trim() || cmd.householdSelector?.trim() || "";
+        const cleanedLabel = rawLabel
+          .replace(/\(\s*\+?\d[\d\s().-]{5,}\d\s*\)/g, "")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 80);
+        if (!cleanedLabel) {
+          errors.push("⚠️ Specifica il nome del nuovo nucleo familiare da creare.");
+          continue;
+        }
+        const normLabel = normalizeHouseholdName(cleanedLabel);
+        const existing = simulatedHouseholds.find(
+          (h) => normalizeHouseholdName(h.label) === normLabel
+        );
+        if (existing) {
+          continue;
+        }
+        const participates = cmd.participates ?? true;
+        simulatedHouseholds.push({
+          id: `__NEW__:${normLabel}`,
+          groupId: params.target.id,
+          label: cleanedLabel,
+          participates,
+          rotationOrder: simulatedHouseholds.length,
+          notifyAllMembers: false,
+        });
+        operations.push({
+          kind: "create_household",
+          label: cleanedLabel,
+          participates,
+        });
+      } else if (cmd.command === "link_member") {
         const rawMemberSel = cmd.memberSelector?.trim() ?? "";
         const extractedRef = this.extractAdminMemberRef(rawMemberSel);
         const memberQuery = extractedRef?.memberQuery ?? rawMemberSel;
@@ -5921,6 +6089,7 @@ export class BotOrchestrator {
           continue;
         }
         const member = memberRes.member;
+        const adminMember = this.findAdminOwnMember(params.event, simulatedMembers);
 
         const rawHouseholdSel = cmd.householdSelector?.trim() ?? "";
         let household: Household | undefined;
@@ -5928,14 +6097,17 @@ export class BotOrchestrator {
           rawHouseholdSel === "__SELF__" ||
           this.isAdminSelfHouseholdRef(rawHouseholdSel)
         ) {
-          const adminMember = this.findAdminOwnMember(params.event, simulatedMembers);
+          if (!hasFirstPersonCue) {
+            rejectHallucinatedSelfLink(member);
+            continue;
+          }
           if (!adminMember || !adminMember.householdId) {
             errors.push(
               `⚠️ Non risulti ancora associato a nessun nucleo in *${params.target.name}*. Specifica il nome o l'indice *N#* del nucleo.`
             );
             continue;
           }
-          household = params.households.find((h) => h.id === adminMember.householdId);
+          household = simulatedHouseholds.find((h) => h.id === adminMember.householdId);
           if (!household) {
             errors.push(
               `⚠️ Nucleo associato al tuo account non trovato in *${params.target.name}*.`
@@ -5945,7 +6117,7 @@ export class BotOrchestrator {
         } else {
           const householdRes = this.resolveAdminHouseholdSelector(
             this.cleanAdminHouseholdQuery(rawHouseholdSel),
-            params.households
+            simulatedHouseholds
           );
           if (!householdRes.household) {
             errors.push(
@@ -5955,6 +6127,23 @@ export class BotOrchestrator {
             continue;
           }
           household = householdRes.household;
+
+          // Guard against LLM hallucinating the admin's own household for third-person phrasing
+          if (adminMember?.householdId && household.id === adminMember.householdId) {
+            const hhIdx = simulatedHouseholds.findIndex((h) => h.id === household!.id);
+            const mentionsIndex =
+              hhIdx >= 0 && new RegExp(`\\bN${hhIdx + 1}\\b`, "i").test(rawEventText);
+            const significantWords = normalizeHouseholdName(household.label)
+              .split(" ")
+              .filter((w) => w.length >= 3);
+            const mentionsLabelWord = significantWords.some((w) =>
+              normalizedEventText.includes(w)
+            );
+            if (!hasFirstPersonCue && !mentionsIndex && !mentionsLabelWord) {
+              rejectHallucinatedSelfLink(member);
+              continue;
+            }
+          }
         }
 
         const hasOtherPrimary = simulatedMembers.some(
@@ -5966,13 +6155,7 @@ export class BotOrchestrator {
         const isPrimaryContact = !hasOtherPrimary;
         const hintCandidate =
           cmd.displayNameHint?.trim() || extractedRef?.displayNameHint?.trim() || "";
-        const upgradeDisplayName =
-          hintCandidate &&
-          hintCandidate.length >= 2 &&
-          hintCandidate.length <= 60 &&
-          this.isFallbackNumericDisplayName(member)
-            ? hintCandidate
-            : undefined;
+        const upgradeDisplayName = sanitizeDisplayNameHint(member, hintCandidate);
 
         const displayMember = upgradeDisplayName
           ? { ...member, displayName: upgradeDisplayName }
@@ -5993,7 +6176,7 @@ export class BotOrchestrator {
           kind: "link_member",
           memberId: member.id,
           memberDisplay: this.formatAdminMemberDisplay(displayMember),
-          householdId: household.id,
+          householdId: household.id.startsWith("__NEW__:") ? null : household.id,
           householdLabel: household.label,
           isPrimaryContact,
           ...(upgradeDisplayName ? { upgradeDisplayName } : {}),
@@ -6102,6 +6285,9 @@ export class BotOrchestrator {
     operations: ResolvedAdminStagingOp[]
   ): string {
     const lines = operations.map((op) => {
+      if (op.kind === "create_household") {
+        return `• Crea nuovo nucleo *${op.label}* (${op.participates ? "attivo; i turni già importati restano invariati" : "non partecipante ai turni"})`;
+      }
       if (op.kind === "link_member") {
         const renameNote = op.upgradeDisplayName
           ? ` _(salverò il nome "${op.upgradeDisplayName}")_`
@@ -7464,6 +7650,7 @@ export class BotOrchestrator {
           );
           const mutatingCmds = plan.commands.filter(
             (c) =>
+              c.command === "create_household" ||
               c.command === "link_member" ||
               c.command === "exempt_member" ||
               c.command === "unlink_member" ||

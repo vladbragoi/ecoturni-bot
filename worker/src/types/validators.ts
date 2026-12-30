@@ -556,6 +556,7 @@ export type AdminStagingCommandName =
   | "show_shifts"
   | "show_status"
   | "show_links"
+  | "create_household"
   | "link_member"
   | "exempt_member"
   | "unlink_member"
@@ -569,6 +570,8 @@ export interface ParsedAdminStagingCommand {
   command: AdminStagingCommandName;
   memberSelector?: string | null;
   householdSelector?: string | null;
+  householdLabel?: string | null;
+  participates?: boolean | null;
   displayNameHint?: string | null;
   municipality?: string | null;
   shiftScope?: "today" | "upcoming" | null;
@@ -585,6 +588,7 @@ const VALID_ADMIN_STAGING_COMMANDS = new Set<AdminStagingCommandName>([
   "show_shifts",
   "show_status",
   "show_links",
+  "create_household",
   "link_member",
   "exempt_member",
   "unlink_member",
@@ -629,6 +633,8 @@ export function validateAdminStagingPlan(raw: unknown): ParsedAdminStagingPlan {
       command,
       memberSelector: asCappedNullableString(rec.memberSelector, 120),
       householdSelector: asCappedNullableString(rec.householdSelector, 120),
+      householdLabel: asCappedNullableString(rec.householdLabel, 120),
+      participates: typeof rec.participates === "boolean" ? rec.participates : null,
       displayNameHint: asCappedNullableString(rec.displayNameHint, 120),
       municipality: asCappedNullableString(rec.municipality, 120),
       shiftScope,

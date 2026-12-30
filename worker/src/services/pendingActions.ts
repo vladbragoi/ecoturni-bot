@@ -256,13 +256,23 @@ export function parsePendingAction(raw: string | null): PendingAction | null {
         if (!rawOp || typeof rawOp !== "object" || Array.isArray(rawOp)) continue;
         const op = rawOp as Record<string, unknown>;
         if (
+          op.kind === "create_household" &&
+          typeof op.label === "string" &&
+          op.label.trim() &&
+          typeof op.participates === "boolean"
+        ) {
+          operations.push({
+            kind: "create_household",
+            label: op.label.trim(),
+            participates: op.participates,
+          });
+        } else if (
           op.kind === "link_member" &&
           typeof op.memberId === "string" &&
           op.memberId &&
           typeof op.memberDisplay === "string" &&
           op.memberDisplay &&
-          typeof op.householdId === "string" &&
-          op.householdId &&
+          (op.householdId === null || (typeof op.householdId === "string" && op.householdId.length > 0)) &&
           typeof op.householdLabel === "string" &&
           op.householdLabel &&
           typeof op.isPrimaryContact === "boolean"
@@ -271,7 +281,7 @@ export function parsePendingAction(raw: string | null): PendingAction | null {
             kind: "link_member",
             memberId: op.memberId,
             memberDisplay: op.memberDisplay,
-            householdId: op.householdId,
+            householdId: typeof op.householdId === "string" && op.householdId ? op.householdId : null,
             householdLabel: op.householdLabel,
             isPrimaryContact: op.isPrimaryContact,
             ...(typeof op.upgradeDisplayName === "string" && op.upgradeDisplayName.trim()
