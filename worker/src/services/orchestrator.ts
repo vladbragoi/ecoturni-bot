@@ -92,6 +92,7 @@ const ADMIN_SILENT_CMD_RE = /^\/(?:silenzioso|staging|setup_silenzioso)(?:@\w+)?
 const ADMIN_UNMUTE_CMD_RE = /^\/(?:attiva|unmute)(?:@\w+)?(?:\s|$)/i;
 const ADMIN_MUTE_CMD_RE = /^\/(?:muta|silenzia)(?:@\w+)?(?:\s|$)/i;
 const ADMIN_SILENT_TTL_MS = 60 * 60_000;
+const ADMIN_SILENT_SESSION_TTL_MS = 24 * 60 * 60_000;
 const ADMIN_SILENT_HOWTO_RE =
   /(?:(?:aggiung\w*|inseri\w*|metter\w*|configur\w*)[\s\S]{0,30}\bgrupp\w*[\s\S]{0,30}\b(?:silenzios\w*|mut[oa]|senza\s+disturb\w*)|\b(?:modalit[àa]\s+silenzios\w*|grupp\w*\s+silenzios\w*|aggiung\w*\s+silenzios\w*))/i;
 const DM_STAGING_QUERY_RE =
@@ -770,7 +771,7 @@ export class BotOrchestrator {
           adminUserId: armed.adminUserId,
           targetGroupId: group.id,
           armedSilentJoin: false,
-          expiresAtIso: new Date(now.getTime() + ADMIN_SILENT_TTL_MS).toISOString(),
+          expiresAtIso: new Date(now.getTime() + ADMIN_SILENT_SESSION_TTL_MS).toISOString(),
         });
         await this.recordAnalytics({
           eventType: "group_joined",
@@ -6002,7 +6003,8 @@ export class BotOrchestrator {
       event.senderId,
       now.toISOString()
     );
-    const expiresAtIso = new Date(now.getTime() + ADMIN_SILENT_TTL_MS).toISOString();
+    const armExpiresAtIso = new Date(now.getTime() + ADMIN_SILENT_TTL_MS).toISOString();
+    const expiresAtIso = new Date(now.getTime() + ADMIN_SILENT_SESSION_TTL_MS).toISOString();
 
     if (isUnmuteCmd) {
       const arg = trimmedDm.replace(/^\/(?:attiva|unmute)(?:@\w+)?\s*/i, "");
@@ -6219,7 +6221,7 @@ export class BotOrchestrator {
         adminUserId: event.senderId,
         targetGroupId: null,
         armedSilentJoin: true,
-        expiresAtIso,
+        expiresAtIso: armExpiresAtIso,
       });
       await this.recordAnalytics({
         eventType: "admin_auth",
@@ -6576,13 +6578,82 @@ export class BotOrchestrator {
       return true;
     }
 
-    // E. Active staging session follow-ups (confirm/cancel or calendar import in DM)
+    // E. Active staging session follow-ups (with safe auto-resume if expired for clear staging intents)
+    let targetGroup: CondoGroup | null = null;
+    let wasAutoResumed = false;
     if (staging?.targetGroupId) {
-      const targetGroup = await this.repo.getGroupById(staging.targetGroupId);
+      targetGroup = await this.repo.getGroupById(staging.targetGroupId);
       if (!targetGroup) {
         await this.repo.clearAdminSilentStaging(event.channel, event.senderId);
         return false;
       }
+    } else if (
+      !isSilentCmd &&
+      !isUnmuteCmd &&
+      !isMuteCmd &&
+      !event.media &&
+      !trimmedDm.startsWith("/")
+    ) {
+      const nonEmptyLines = trimmedDm
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const isDeterministicMemberAction =
+        nonEmptyLines.length >= 1 &&
+        nonEmptyLines.length <= 20 &&
+        nonEmptyLines.every((l) => this.parseAdminStagingMemberActionLine(l) !== null);
+      const isExplicitStagingQuery =
+        !WASTE_QUESTION_RE.test(trimmedDm) &&
+        (DM_STAGING_MEMBERS_QUERY_RE.test(trimmedDm) ||
+          DM_STAGING_LINK_QUERY_RE.test(trimmedDm));
+      const isStagingMemberPhrasing =
+        !WASTE_QUESTION_RE.test(trimmedDm) &&
+        !REGULATION_KEYWORD_RE.test(trimmedDm) &&
+        /\b(?:nucle[oi]|membr\w*|associ\w*|colleg\w*|scolleg\w*|dissoci\w*|esent\w*)\b/i.test(
+          trimmedDm
+        );
+
+      if (isDeterministicMemberAction || isExplicitStagingQuery || isStagingMemberPhrasing) {
+        let resumedGroup: CondoGroup | null = null;
+        const lastStaging = await this.repo.getLastAdminSilentStaging(
+          event.channel,
+          event.senderId
+        );
+        if (lastStaging?.targetGroupId) {
+          resumedGroup = await this.repo.getGroupById(lastStaging.targetGroupId);
+        }
+        if (!resumedGroup) {
+          const allGroups = await this.repo.listAllGroups();
+          const mutedOnChannel = allGroups.filter(
+            (g) => g.channel === event.channel && Boolean(g.remindersMuted)
+          );
+          if (mutedOnChannel.length === 1) {
+            resumedGroup = mutedOnChannel[0]!;
+          }
+        }
+        if (!resumedGroup) {
+          await adapter.sendDirectMessage(
+            event.senderId,
+            "ℹ️ Nessun gruppo selezionato in staging.\nUsa */silenzioso gruppi* o */silenzioso seleziona <N>* per scegliere su quale gruppo operare."
+          );
+          return true;
+        }
+        await this.repo.upsertAdminSilentStaging({
+          channel: event.channel,
+          adminUserId: event.senderId,
+          targetGroupId: resumedGroup.id,
+          armedSilentJoin: false,
+          expiresAtIso,
+        });
+        targetGroup = resumedGroup;
+        wasAutoResumed = true;
+      }
+    }
+
+    if (targetGroup) {
+      const resumedPrefix = wasAutoResumed
+        ? `🔄 _Sessione staging riaperta su "${targetGroup.name}"._\n\n`
+        : "";
 
       const hasPending = Boolean(
         targetGroup.pendingActionJson ||
@@ -6680,6 +6751,76 @@ export class BotOrchestrator {
             this.parseAdminStagingMemberActionLine(l)
           );
           if (parsedActions.every((a) => a !== null)) {
+            if (wasAutoResumed) {
+              const commands: ParsedAdminStagingCommand[] = parsedActions
+                .filter((a): a is NonNullable<typeof a> => a !== null)
+                .map((action) => {
+                  if (action.kind === "link") {
+                    return {
+                      command: "link_member" as const,
+                      memberSelector: action.memberQuery,
+                      householdSelector: action.isSelfHousehold
+                        ? "__SELF__"
+                        : action.householdQuery,
+                      displayNameHint: action.displayNameHint ?? null,
+                    };
+                  }
+                  if (action.kind === "exempt") {
+                    return {
+                      command: "exempt_member" as const,
+                      memberSelector: action.memberQuery,
+                    };
+                  }
+                  return {
+                    command: "unlink_member" as const,
+                    memberSelector: action.memberQuery,
+                  };
+                });
+              const [members, households] = await Promise.all([
+                this.listOrderedAdminMembers(targetGroup.id),
+                this.repo.listHouseholds(targetGroup.id),
+              ]);
+              const { operations, errors } = this.resolveAdminStagingLlmMutations({
+                target: targetGroup,
+                commands,
+                members,
+                households,
+                event,
+              });
+              if (errors.length > 0 || operations.length === 0) {
+                const body =
+                  errors.length > 0
+                    ? errors.join("\n")
+                    : "⚠️ Non sono riuscito a risolvere gli elementi indicati. Usa */silenzioso membri* per vedere gli indici.";
+                await adapter.sendDirectMessage(event.senderId, `${resumedPrefix}${body}`);
+                return true;
+              }
+              const pending: PendingAction = {
+                type: "admin_staging_commands",
+                operations,
+                requestedBy: event.senderName,
+                requestedByUserId: event.senderId,
+                createdAtIso: now.toISOString(),
+              };
+              await this.repo.updateGroupOnboarding(targetGroup.id, {
+                pendingActionJson: JSON.stringify(pending),
+              });
+              await this.recordAnalytics({
+                eventType: "admin_auth",
+                channel: event.channel,
+                chatScope: "dm",
+                rawUserId: event.senderId,
+                rawGroupId: targetGroup.id,
+                action: "silent_staging_autoresumed_preview",
+                status: "ok",
+              });
+              await adapter.sendDirectMessage(
+                event.senderId,
+                `${resumedPrefix}${this.formatAdminStagingPendingPreview(targetGroup, operations)}`
+              );
+              return true;
+            }
+
             const results: string[] = [];
             for (const action of parsedActions) {
               if (!action) continue;
@@ -6746,7 +6887,7 @@ export class BotOrchestrator {
         const report = await this.formatAdminStagingMembersReport(targetGroup);
         await adapter.sendDirectMessage(
           event.senderId,
-          this.appendStagingPendingReminder(report, targetGroup, now)
+          `${resumedPrefix}${this.appendStagingPendingReminder(report, targetGroup, now)}`
         );
         return true;
       }
@@ -6771,7 +6912,7 @@ export class BotOrchestrator {
           `📲 *Abbonamento .ics:* ${icsUrl}`;
         await adapter.sendDirectMessage(
           event.senderId,
-          this.appendStagingPendingReminder(linkReply, targetGroup, now)
+          `${resumedPrefix}${this.appendStagingPendingReminder(linkReply, targetGroup, now)}`
         );
         return true;
       }
@@ -6802,7 +6943,7 @@ export class BotOrchestrator {
         );
         await adapter.sendDirectMessage(
           event.senderId,
-          this.appendStagingPendingReminder(report, targetGroup, now)
+          `${resumedPrefix}${this.appendStagingPendingReminder(report, targetGroup, now)}`
         );
         return true;
       }
@@ -6898,11 +7039,11 @@ export class BotOrchestrator {
               });
               await adapter.sendDirectMessage(
                 event.senderId,
-                this.appendStagingPendingReminder(
+                `${resumedPrefix}${this.appendStagingPendingReminder(
                   readChunks.join("\n\n"),
                   targetGroup,
                   now
-                )
+                )}`
               );
               return true;
             }
@@ -6923,7 +7064,10 @@ export class BotOrchestrator {
                   "⚠️ Non sono riuscito a risolvere gli elementi indicati. Usa */silenzioso membri* per vedere gli indici."
                 );
               }
-              await adapter.sendDirectMessage(event.senderId, parts.join("\n\n"));
+              await adapter.sendDirectMessage(
+                event.senderId,
+                `${resumedPrefix}${parts.join("\n\n")}`
+              );
               return true;
             }
 
@@ -6951,7 +7095,10 @@ export class BotOrchestrator {
               operations
             );
             const parts = [...readChunks, preview];
-            await adapter.sendDirectMessage(event.senderId, parts.join("\n\n"));
+            await adapter.sendDirectMessage(
+              event.senderId,
+              `${resumedPrefix}${parts.join("\n\n")}`
+            );
             return true;
           }
 
@@ -6971,11 +7118,11 @@ export class BotOrchestrator {
             });
             await adapter.sendDirectMessage(
               event.senderId,
-              this.appendStagingPendingReminder(
+              `${resumedPrefix}${this.appendStagingPendingReminder(
                 plan.clarificationQuestion,
                 targetGroup,
                 now
-              )
+              )}`
             );
             return true;
           }
@@ -7010,7 +7157,7 @@ export class BotOrchestrator {
         });
         await adapter.sendDirectMessage(
           event.senderId,
-          `ℹ️ Non ho capito l'operazione sui membri per *${targetGroup.name}*.\n\n` +
+          `${resumedPrefix}ℹ️ Non ho capito l'operazione sui membri per *${targetGroup.name}*.\n\n` +
             `Esempi rapidi:\n` +
             `• _mostrami i membri non associati_\n` +
             `• _+39... è nel nucleo con Nome_\n` +

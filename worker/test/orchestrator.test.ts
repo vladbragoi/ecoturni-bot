@@ -6747,4 +6747,190 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(nonAdminReply).toContain("Informazioni condominiali non disponibili in chat privata");
     expect(waAdapter.groupMessages).toHaveLength(0);
   });
+
+  it("extends selected staging TTL to 24h and safely auto-resumes expired admin sessions with confirmation preview", async () => {
+    const localDb = createInMemoryD1();
+    const localRepo = new CondoRepository(localDb);
+    const analytics = new AnalyticsService(localDb, "autoresume-salt");
+    const adminAuth = new AdminAuthService(localDb, {
+      publicBaseUrl: "https://ecoturni.example.com",
+      sessionSecret: "autoresume-session-secret",
+      analyticsSalt: "autoresume-salt",
+      allowlist: {
+        telegramUserIds: [],
+        telegramUsernames: [],
+        whatsappNumbers: ["390001112222"],
+      },
+    });
+
+    const { group } = await localRepo.findOrCreateGroup({
+      channel: "whatsapp",
+      externalChatId: "120363000000000104@g.us",
+      name: "Condominio Esempio - Scala Q",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+      initialOnboardingState: "active",
+      remindersMuted: true,
+    });
+
+    const hAlpha = await localRepo.createHousehold({
+      groupId: group.id,
+      label: "Famiglia Alpha",
+      participates: true,
+      rotationOrder: 0,
+    });
+    await localRepo.upsertParticipants(group.id, [
+      { externalUserId: "800001@lid", displayName: "Admin Example", phoneOrHandle: "390001112222" },
+      { externalUserId: "800002@lid", displayName: "800002000002", phoneOrHandle: "390001114444" },
+    ]);
+    const adminMember = (await localRepo.getMemberByExternalUser(group.id, "800001@lid"))!;
+    await localRepo.assignMemberToHousehold({
+      memberId: adminMember.id,
+      groupId: group.id,
+      householdId: hAlpha.id,
+      participates: true,
+      isPrimaryContact: true,
+      censusStatus: "confirmed",
+    });
+
+    const now = new Date("2026-12-30T20:19:00.000Z");
+    const adminId = "390001112222@s.whatsapp.net";
+    const nonAdminId = "390009998888@s.whatsapp.net";
+
+    // Seed an EXPIRED staging session (expired 2 hours ago)
+    await localRepo.upsertAdminSilentStaging({
+      channel: "whatsapp",
+      adminUserId: adminId,
+      targetGroupId: group.id,
+      armedSilentJoin: false,
+      expiresAtIso: new Date(now.getTime() - 2 * 60 * 60_000).toISOString(),
+    });
+
+    const wasteCalls: string[] = [];
+    const mockLlm: LLMClient = {
+      isConfigured: true,
+      async parseCensusReply() { throw new Error("unused"); },
+      async extractMunicipalSchedule() { throw new Error("unused"); },
+      async extractExistingCalendar() { throw new Error("unused"); },
+      async extractWasteRegulation() { throw new Error("unused"); },
+      async summarizeWasteRegulation() { return "summary"; },
+      async classifyWasteItem(params) {
+        wasteCalls.push(params.queryText);
+        return "La plastica va nel bidone giallo.";
+      },
+      async parseUserIntent() {
+        return {
+          intent: "census_status",
+          targetHouseholdHint: null,
+          wasteItemQuery: null,
+          binFilter: null,
+          targetDateIso: null,
+          municipalityName: null,
+          regulationText: null,
+          conversationalReply: null,
+        };
+      },
+    };
+
+    const waAdapter = new MockAdapter();
+    const orch = new BotOrchestrator(
+      localRepo,
+      mockLlm,
+      {
+        defaultTimezone: "Europe/Rome",
+        defaultReminderTime: "09:00",
+        publicBaseUrl: "https://ecoturni.example.com",
+        censusDmsPerTick: 3,
+      },
+      analytics,
+      adminAuth
+    );
+
+    const sendDm = async (eventId: string, senderId: string, text: string) => {
+      await orch.handleEvent(
+        {
+          type: "message",
+          channel: "whatsapp",
+          eventId,
+          chatId: senderId,
+          isGroup: false,
+          senderId,
+          senderName: "Admin",
+          text,
+          isMentioningBot: false,
+          isReplyToBot: false,
+          timestampIso: now.toISOString(),
+        },
+        waAdapter,
+        now
+      );
+      return waAdapter.directMessages.at(-1)?.text ?? "";
+    };
+
+    // 1. Expired staging + member action -> auto-resumes, renews 24h TTL, asks for confirmation (NO D1 write yet)
+    const resumedPreview = await sendDm(
+      "ar-1",
+      adminId,
+      "Chiara Test +39 000 111 4444 è nel mio nucleo"
+    );
+    expect(resumedPreview).toContain('Sessione staging riaperta su "Condominio Esempio - Scala Q"');
+    expect(resumedPreview).toContain("Conferma modifiche in staging");
+    expect(resumedPreview).toContain("Chiara Test (+390001114444)");
+    expect(resumedPreview).toContain("secondo contatto");
+    expect(resumedPreview).not.toContain("Informazioni condominiali non disponibili");
+    expect((await localRepo.getMemberByExternalUser(group.id, "800002@lid"))?.householdId).toBeNull();
+
+    const renewed = await localRepo.getActiveAdminSilentStaging("whatsapp", adminId, now.toISOString());
+    expect(renewed?.targetGroupId).toBe(group.id);
+    const ttlMs = Date.parse(renewed!.expiresAt) - now.getTime();
+    expect(ttlMs).toBeGreaterThan(23 * 60 * 60_000);
+
+    // Confirm applies mutation silently
+    const confirmReply = await sendDm("ar-confirm", adminId, "confermo");
+    expect(confirmReply).toContain("Chiara Test (+390001114444)");
+    expect(confirmReply).toContain("Nessun messaggio inviato al gruppo");
+    const mChiara = await localRepo.getMemberByExternalUser(group.id, "800002@lid");
+    expect(mChiara?.householdId).toBe(hAlpha.id);
+    expect(mChiara?.isPrimaryContact).toBe(false);
+    expect(mChiara?.displayName).toBe("Chiara Test");
+    expect(waAdapter.groupMessages).toHaveLength(0);
+
+    // 2. Normal waste question with expired staging does NOT auto-resume staging
+    await localRepo.clearAdminSilentStaging("whatsapp", adminId);
+    const wasteReply = await sendDm("ar-waste", adminId, "dove butto la plastica?");
+    expect(wasteReply).toContain("plastica");
+    expect(wasteCalls.length).toBeGreaterThan(0);
+    expect(await localRepo.getActiveAdminSilentStaging("whatsapp", adminId, now.toISOString())).toBeNull();
+
+    // 3. No staging row + SOLE muted group -> auto-resumes read-only
+    const soleReply = await sendDm("ar-sole", adminId, "mostrami i membri non associati");
+    expect(soleReply).toContain('Sessione staging riaperta su "Condominio Esempio - Scala Q"');
+    expect(soleReply).toContain("Membri e nuclei");
+
+    // 4. No staging row + TWO muted groups -> prompts selection instead of privacy block
+    await localRepo.clearAdminSilentStaging("whatsapp", adminId);
+    await localRepo.findOrCreateGroup({
+      channel: "whatsapp",
+      externalChatId: "120363000000000105@g.us",
+      name: "Condominio Esempio - Scala P",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+      initialOnboardingState: "active",
+      remindersMuted: true,
+    });
+    const ambigReply = await sendDm("ar-ambig", adminId, "mostrami i membri non associati");
+    expect(ambigReply).toContain("/silenzioso gruppi");
+    expect(ambigReply).toContain("/silenzioso seleziona");
+    expect(ambigReply).not.toContain("Informazioni condominiali non disponibili");
+
+    // 5. Non-admin remains strictly blocked by DM privacy
+    const deniedReply = await sendDm(
+      "ar-unauth",
+      nonAdminId,
+      "Chiara Test +39 000 111 4444 è nel mio nucleo"
+    );
+    expect(deniedReply).toContain("Informazioni condominiali non disponibili in chat privata");
+    expect(deniedReply).not.toContain("Scala Q");
+    expect(waAdapter.groupMessages).toHaveLength(0);
+  });
 });

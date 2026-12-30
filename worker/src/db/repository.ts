@@ -2133,6 +2133,28 @@ export class CondoRepository {
     };
   }
 
+  async getLastAdminSilentStaging(
+    channel: string,
+    adminUserId: string
+  ): Promise<AdminSilentStaging | null> {
+    const row = await this.db
+      .prepare(
+        `SELECT channel, admin_user_id, target_group_id, armed_silent_join, expires_at
+         FROM admin_silent_staging
+         WHERE channel = ? AND admin_user_id = ?`
+      )
+      .bind(channel, adminUserId)
+      .first<Record<string, unknown>>();
+    if (!row) return null;
+    return {
+      channel: String(row.channel),
+      adminUserId: String(row.admin_user_id),
+      targetGroupId: row.target_group_id ? String(row.target_group_id) : null,
+      armedSilentJoin: Number(row.armed_silent_join) === 1,
+      expiresAt: String(row.expires_at),
+    };
+  }
+
   async findArmedSilentJoinStaging(
     channel: string,
     candidateUserIds: string[],
