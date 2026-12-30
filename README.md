@@ -108,11 +108,13 @@ Per collegare WhatsApp in sicurezza (zero QR nei log), invia `/wa` in chat priva
 | `/comune <Nome|reset>` *(in DM)* | Imposta o cambia il comune personale per dubbi differenziata in privato |
 | `/riepilogo [anno]` | Riepilogo annuale personale (o aggregato nel gruppo) |
 | `/wa` / `/admin` *(solo admin in DM)* | Link monouso per pairing WhatsApp (zero QR nei log) o dashboard analytics anonima |
+| `/silenzioso` / `/attiva` / `/muta` *(solo admin)* | Ingresso silenzioso (link WhatsApp o finestra Telegram), import calendario in DM e modalità muta totale |
 
 ---
 
 ## Documentazione
 
+- [docs/ENGINEERING_STANDARDS.md](docs/ENGINEERING_STANDARDS.md) — Standard di buona programmazione, regole audit 6 specialisti, catalogo plugin/MCP e protocollo di verifica a 6 gate (vedi anche [AGENTS.md](AGENTS.md) e la skill [`.agents/skills/ecoturni-verify-release/SKILL.md`](.agents/skills/ecoturni-verify-release/SKILL.md)).
 - [docs/AMIA_PROPOSAL.md](docs/AMIA_PROPOSAL.md) — Proposta strategica, commerciale e marketing di alto livello per **AMIA Verona**.
 - [docs/amia-presentation-deck.html](docs/amia-presentation-deck.html) — Presentazione esecutiva interattiva offline (10 slide, zero CDN, esportabile in PDF 16:9) per l'incontro con **AMIA Verona**.
 - [docs/ARCHITECTURE_EXECUTIVE.md](docs/ARCHITECTURE_EXECUTIVE.md) — Architettura di alto livello, GDPR, sicurezza e roadmap Enterprise per IT & DPO AMIA.
