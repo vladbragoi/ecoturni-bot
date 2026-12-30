@@ -789,8 +789,30 @@ export class CondoRepository {
     participates: boolean;
     isPrimaryContact: boolean;
     censusStatus: CensusStatus;
+    displayName?: string;
   }): Promise<void> {
+    const trimmedName = params.displayName?.trim() || "";
     if (params.groupId) {
+      if (trimmedName) {
+        await this.db
+          .prepare(
+            `UPDATE members
+             SET household_id = ?, participates = ?, is_primary_contact = ?,
+                 census_status = ?, display_name = ?, confirmed_at = datetime('now')
+             WHERE id = ? AND group_id = ?`
+          )
+          .bind(
+            params.householdId,
+            params.participates ? 1 : 0,
+            params.isPrimaryContact ? 1 : 0,
+            params.censusStatus,
+            trimmedName,
+            params.memberId,
+            params.groupId
+          )
+          .run();
+        return;
+      }
       await this.db
         .prepare(
           `UPDATE members
@@ -805,6 +827,25 @@ export class CondoRepository {
           params.censusStatus,
           params.memberId,
           params.groupId
+        )
+        .run();
+      return;
+    }
+    if (trimmedName) {
+      await this.db
+        .prepare(
+          `UPDATE members
+           SET household_id = ?, participates = ?, is_primary_contact = ?,
+               census_status = ?, display_name = ?, confirmed_at = datetime('now')
+           WHERE id = ?`
+        )
+        .bind(
+          params.householdId,
+          params.participates ? 1 : 0,
+          params.isPrimaryContact ? 1 : 0,
+          params.censusStatus,
+          trimmedName,
+          params.memberId
         )
         .run();
       return;

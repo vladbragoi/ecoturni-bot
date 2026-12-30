@@ -4902,14 +4902,38 @@ export class BotOrchestrator {
   }
 
   private cleanAdminHouseholdQuery(raw: string): string {
-    return raw
+    let cleaned = raw
       .trim()
       .replace(/^["'“”‘’]+|["'“”‘’.,;!?]+$/g, "")
-      .replace(
-        /^(?:al\s+nucleo|nel\s+nucleo|il\s+nucleo|nucleo|alla\s+famiglia|la\s+famiglia|famiglia)\s+/i,
-        ""
-      )
       .trim();
+
+    // Iteratively peel Italian household phrases and connectors (e.g. "nel nucleo con X", "insieme a X")
+    for (let i = 0; i < 3; i++) {
+      const next = cleaned
+        .replace(
+          /^(?:(?:al|nel|nello|del|il)\s+(?:stesso\s+)?nucleo|(?:alla|nella|della|la)\s+(?:stessa\s+)?famiglia|in\s+famiglia|stesso\s+nucleo|nucleo|famiglia)\s+/i,
+          ""
+        )
+        .replace(
+          /^(?:insieme\s+a(?:l|lla|llo|gli|lle)?|con\s+(?:il|la|lo|l['’]|i|gli|le)|con|di|del|della|dello|dell['’]|a)\s+/i,
+          ""
+        )
+        .trim();
+      if (next === cleaned) break;
+      cleaned = next;
+    }
+
+    return cleaned;
+  }
+
+  private isAdminSelfHouseholdRef(raw: string): boolean {
+    const cleaned = raw
+      .trim()
+      .replace(/^["'“”‘’]+|["'“”‘’.,;!?]+$/g, "")
+      .trim();
+    return /^(?:(?:al|nel|nello|del|il)\s+)?(?:mio\s+(?:nucleo|appartamento|gruppo)|mia\s+famiglia|stesso\s+nucleo\s+(?:mio|con\s+me)|(?:insieme\s+a|con|da)\s+me|mio|me)$/i.test(
+      cleaned
+    );
   }
 
   private isExplicitAdminMemberRef(value: string): boolean {
@@ -4917,30 +4941,150 @@ export class BotOrchestrator {
     return /^m\d+$/i.test(trimmed) || /^\+?\d[\d\s\-]{6,18}\d$/.test(trimmed);
   }
 
-  private parseAdminLinkArgs(
+  private extractAdminMemberRef(
     raw: string
-  ): { memberQuery: string; householdQuery: string } | null {
+  ): { memberQuery: string; displayNameHint?: string } | null {
+    const cleaned = this.cleanAdminMemberQuery(raw);
+    if (!cleaned) return null;
+
+    if (this.isExplicitAdminMemberRef(cleaned)) {
+      return { memberQuery: cleaned };
+    }
+
+    const phoneMatch = cleaned.match(/(\+?\d[\d\s\-]{6,18}\d)/);
+    if (phoneMatch) {
+      const candidate = phoneMatch[1]!.trim();
+      const digits = candidate.replace(/\D/g, "");
+      if (digits.length >= 8 && digits.length <= 15) {
+        const before = cleaned.slice(0, phoneMatch.index ?? 0);
+        const after = cleaned.slice((phoneMatch.index ?? 0) + phoneMatch[0].length);
+        const remainder = this.cleanAdminMemberQuery(
+          `${before} ${after}`
+            .replace(/[()[\]{}]/g, " ")
+            .replace(/[,;:\-–—]+/g, " ")
+            .replace(/\s+/g, " ")
+            .trim()
+        );
+        const letterCount = (remainder.match(/[a-zA-ZÀ-ÿ]/g) ?? []).length;
+        const displayNameHint =
+          letterCount >= 2 && remainder.length >= 2 && remainder.length <= 60
+            ? remainder
+            : undefined;
+        return { memberQuery: candidate, ...(displayNameHint ? { displayNameHint } : {}) };
+      }
+    }
+
+    return null;
+  }
+
+  private isFallbackNumericDisplayName(member: GroupMember): boolean {
+    const rawName = member.displayName.trim();
+    const rawPhone = member.phoneOrHandle?.trim() ?? "";
+    return (
+      !rawName ||
+      rawName === member.externalUserId ||
+      (rawPhone !== "" && rawName === rawPhone) ||
+      /^\d{8,}$/.test(rawName)
+    );
+  }
+
+  private findAdminOwnMember(
+    event: IncomingMessageEvent,
+    members: GroupMember[]
+  ): GroupMember | null {
+    const exactId = members.find((m) => m.externalUserId === event.senderId);
+    if (exactId) return exactId;
+
+    const digitCandidates = new Set<string>();
+    for (const raw of [event.senderHandle, event.senderId]) {
+      const digits = (raw ?? "").replace(/\D/g, "");
+      if (digits.length >= 8) {
+        digitCandidates.add(digits);
+      }
+    }
+    if (digitCandidates.size > 0) {
+      const matches = members.filter((m) => {
+        const mDigits = [
+          (m.phoneOrHandle ?? "").replace(/\D/g, ""),
+          m.externalUserId.replace(/\D/g, ""),
+        ].filter((d) => d.length >= 8);
+        return mDigits.some((md) =>
+          [...digitCandidates].some(
+            (cd) =>
+              md === cd ||
+              (md.length >= 9 && cd.length >= 9 && (md.endsWith(cd) || cd.endsWith(md)))
+          )
+        );
+      });
+      if (matches.length === 1) return matches[0]!;
+    }
+
+    const normSenderName = this.normalizeAdminLookup(event.senderName ?? "");
+    if (normSenderName.length >= 3) {
+      const nameMatches = members.filter(
+        (m) => this.normalizeAdminLookup(m.displayName) === normSenderName
+      );
+      if (nameMatches.length === 1) return nameMatches[0]!;
+    }
+
+    return null;
+  }
+
+  private parseAdminLinkArgs(raw: string): {
+    memberQuery: string;
+    householdQuery: string;
+    isSelfHousehold?: boolean;
+    displayNameHint?: string;
+  } | null {
     const trimmed = raw.trim().replace(/[.,;!?]+$/g, "").trim();
     if (!trimmed) return null;
 
-    const finalize = (mRaw: string, hRaw: string) => {
-      const memberQuery = this.cleanAdminMemberQuery(mRaw);
-      const householdQuery = this.cleanAdminHouseholdQuery(hRaw);
-      return memberQuery && householdQuery ? { memberQuery, householdQuery } : null;
+    const finalizeMemberSide = (mRaw: string) => {
+      const extracted = this.extractAdminMemberRef(mRaw);
+      if (extracted) return extracted;
+      return { memberQuery: this.cleanAdminMemberQuery(mRaw) };
     };
 
+    const finalize = (mRaw: string, hRaw: string) => {
+      const memberSide = finalizeMemberSide(mRaw);
+      if (!memberSide.memberQuery) return null;
+      if (this.isAdminSelfHouseholdRef(hRaw)) {
+        return {
+          ...memberSide,
+          householdQuery: "__SELF__",
+          isSelfHousehold: true,
+        };
+      }
+      const householdQuery = this.cleanAdminHouseholdQuery(hRaw);
+      return householdQuery ? { ...memberSide, householdQuery } : null;
+    };
+
+    // 1. Trailing self-household suffix (e.g. "aggiungi +39 ... al mio nucleo", "Nome +39... con me")
+    const selfSuffixMatch = trimmed.match(
+      /^(.+?)\s+(?:(?:al|nel|nello|del)\s+(?:mio\s+(?:nucleo|appartamento|gruppo)|stesso\s+nucleo\s+(?:mio|con\s+me))|(?:alla|nella|della)\s+mia\s+famiglia|(?:insieme\s+a|con|da)\s+me)$/i
+    );
+    if (selfSuffixMatch) {
+      const memberSide = finalizeMemberSide(selfSuffixMatch[1]!);
+      return memberSide.memberQuery
+        ? { ...memberSide, householdQuery: "__SELF__", isSelfHousehold: true }
+        : null;
+    }
+
+    // 2. Explicit delimiter
     const delimMatch = trimmed.match(/^(.+?)\s*(?:->|=>|=|:)\s*(.+)$/);
     if (delimMatch) {
       return finalize(delimMatch[1]!, delimMatch[2]!);
     }
 
+    // 3. Natural-language preposition (longer phrases first)
     const prepMatch = trimmed.match(
-      /^(.+?)\s+(?:al\s+nucleo|nel\s+nucleo|alla\s+famiglia|con\s+il\s+nucleo|a|con)\s+(.+)$/i
+      /^(.+?)\s+(?:nello\s+stesso\s+nucleo\s+(?:di|con)|nel\s+nucleo\s+(?:di|con)|al\s+nucleo\s+(?:di|con)|del\s+nucleo\s+(?:di|con)|nella\s+famiglia\s+(?:di|con)|alla\s+famiglia\s+(?:di|con)|al\s+nucleo|nel\s+nucleo|alla\s+famiglia|nella\s+famiglia|con\s+il\s+nucleo|insieme\s+a|a|con)\s+(.+)$/i
     );
     if (prepMatch) {
       return finalize(prepMatch[1]!, prepMatch[2]!);
     }
 
+    // 4. Leading phone number (compact or spaced)
     const phoneMatch = trimmed.match(
       /^(\+?\d{8,15}|\+\d{1,3}(?:[\s\-]\d{2,4}){2,4})\s+([\s\S]+)$/
     );
@@ -4948,6 +5092,7 @@ export class BotOrchestrator {
       return finalize(phoneMatch[1]!, phoneMatch[2]!);
     }
 
+    // 5. Fallback first whitespace split
     const wsMatch = trimmed.match(/^(\S+)\s+([\s\S]+)$/);
     if (wsMatch) {
       return finalize(wsMatch[1]!, wsMatch[2]!);
@@ -4959,7 +5104,13 @@ export class BotOrchestrator {
   private parseAdminStagingMemberActionLine(
     line: string
   ):
-    | { kind: "link"; memberQuery: string; householdQuery: string }
+    | {
+        kind: "link";
+        memberQuery: string;
+        householdQuery: string;
+        isSelfHousehold?: boolean;
+        displayNameHint?: string;
+      }
     | { kind: "exempt"; memberQuery: string }
     | { kind: "unlink"; memberQuery: string }
     | null {
@@ -4971,12 +5122,18 @@ export class BotOrchestrator {
       .trim();
     if (!stripped) return null;
 
-    // 1. Exempt patterns
+    const extractTargetQuery = (raw: string): string => {
+      const ref = this.extractAdminMemberRef(raw);
+      if (ref) return ref.memberQuery;
+      return this.cleanAdminMemberQuery(raw);
+    };
+
+    // 1. Exempt patterns (checked BEFORE link verbs so "metti X come esentato" wins)
     const exemptVerbMatch = stripped.match(
       /^(?:esenta(?:re)?|esclud(?:i|ere))\s+(.+?)(?:\s+(?:dai\s+turni|dal\s+calendario|dalla\s+rotazione))?$/i
     );
     if (exemptVerbMatch) {
-      const memberQuery = this.cleanAdminMemberQuery(exemptVerbMatch[1]!);
+      const memberQuery = extractTargetQuery(exemptVerbMatch[1]!);
       return memberQuery ? { kind: "exempt", memberQuery } : null;
     }
 
@@ -4984,7 +5141,7 @@ export class BotOrchestrator {
       /^(?:segna(?:re)?|imposta(?:re)?|metti|mettere)\s+(.+?)\s+(?:come\s+esentat[oa]|come\s+esente|tra\s+gli\s+esentati)$/i
     );
     if (exemptMarkMatch) {
-      const memberQuery = this.cleanAdminMemberQuery(exemptMarkMatch[1]!);
+      const memberQuery = extractTargetQuery(exemptMarkMatch[1]!);
       return memberQuery ? { kind: "exempt", memberQuery } : null;
     }
 
@@ -4993,11 +5150,11 @@ export class BotOrchestrator {
     );
     if (exemptIdentityMatch) {
       const rawLeft = exemptIdentityMatch[1]!.trim();
-      const cleanedLeft = this.cleanAdminMemberQuery(rawLeft);
+      const ref = this.extractAdminMemberRef(rawLeft);
+      const cleanedLeft = ref?.memberQuery ?? this.cleanAdminMemberQuery(rawLeft);
       if (
         cleanedLeft &&
-        (this.isExplicitAdminMemberRef(cleanedLeft) ||
-          /^(?:il\s+numero|il\s+membro)\s+/i.test(rawLeft))
+        (Boolean(ref) || /^(?:il\s+numero|il\s+membro)\s+/i.test(rawLeft))
       ) {
         return { kind: "exempt", memberQuery: cleanedLeft };
       }
@@ -5008,7 +5165,7 @@ export class BotOrchestrator {
       /^(?:scollega(?:re)?|dissocia(?:re)?)\s+(.+?)(?:\s+(?:dal\s+nucleo|dal\s+calendario))?$/i
     );
     if (unlinkVerbMatch) {
-      const memberQuery = this.cleanAdminMemberQuery(unlinkVerbMatch[1]!);
+      const memberQuery = extractTargetQuery(unlinkVerbMatch[1]!);
       return memberQuery ? { kind: "unlink", memberQuery } : null;
     }
 
@@ -5016,7 +5173,7 @@ export class BotOrchestrator {
       /^(?:rimuovi|togli(?:ere)?)\s+(?:l['’]?associazione\s+(?:di|del|della)\s+)?(.+?)\s+dal\s+nucleo$/i
     );
     if (unlinkRemoveFromMatch) {
-      const memberQuery = this.cleanAdminMemberQuery(unlinkRemoveFromMatch[1]!);
+      const memberQuery = extractTargetQuery(unlinkRemoveFromMatch[1]!);
       return memberQuery ? { kind: "unlink", memberQuery } : null;
     }
 
@@ -5024,38 +5181,49 @@ export class BotOrchestrator {
       /^rimuovi\s+l['’]?associazione\s+(?:di|del|della)\s+(.+)$/i
     );
     if (unlinkAssocMatch) {
-      const memberQuery = this.cleanAdminMemberQuery(unlinkAssocMatch[1]!);
+      const memberQuery = extractTargetQuery(unlinkAssocMatch[1]!);
       return memberQuery ? { kind: "unlink", memberQuery } : null;
     }
 
-    // 3. Link patterns
+    // 3. Link verb patterns (including metti/aggiungi/inserisci)
     const linkVerbMatch = stripped.match(
-      /^(?:associa(?:re)?|collega(?:re)?|abbina(?:re)?)\s+(.+)$/i
+      /^(?:associa(?:re)?|collega(?:re)?|abbina(?:re)?|metti|mettere|aggiung(?:i|ere)|inserisc(?:i|ere))\s+(.+)$/i
     );
     if (linkVerbMatch) {
       const parsed = this.parseAdminLinkArgs(linkVerbMatch[1]!);
       return parsed ? { kind: "link", ...parsed } : null;
     }
 
-    // Explicit identity assignment "<A> è <B>" / "<A> e' <B>" / "<A> = <B>"
-    // Only when exactly one side is an explicit member ref (M# or phone number).
-    const identityMatch = stripped.match(/^(.+?)\s+(?:è|e'|e’|=)\s+(.+)$/i);
+    // 4. Identity / belonging sentence ("<A> è nel nucleo con <B>", "<Nome +39...> è nel mio nucleo", etc.)
+    const identityMatch = stripped.match(
+      /^(.+?)\s+(?:è|e'|e’|=|fa\s+parte|sta|vive|abita|condivide\s+(?:l['’]appartamento|casa))\s+(.+)$/i
+    );
     if (identityMatch) {
-      const leftRaw = this.cleanAdminMemberQuery(identityMatch[1]!);
-      const rightRaw = this.cleanAdminMemberQuery(identityMatch[2]!);
-      const leftIsRef = this.isExplicitAdminMemberRef(leftRaw);
-      const rightIsRef = this.isExplicitAdminMemberRef(rightRaw);
-      if (leftIsRef !== rightIsRef && leftRaw && rightRaw) {
-        if (leftIsRef) {
-          const householdQuery = this.cleanAdminHouseholdQuery(identityMatch[2]!);
-          return householdQuery
-            ? { kind: "link", memberQuery: leftRaw, householdQuery }
-            : null;
+      const leftRaw = identityMatch[1]!.trim();
+      const rightRaw = identityMatch[2]!.trim();
+      const leftRef = this.extractAdminMemberRef(leftRaw);
+      const rightRef = this.extractAdminMemberRef(rightRaw);
+      if (Boolean(leftRef) !== Boolean(rightRef)) {
+        const ref = (leftRef ?? rightRef)!;
+        const householdRaw = leftRef ? rightRaw : leftRaw;
+        if (this.isAdminSelfHouseholdRef(householdRaw)) {
+          return {
+            kind: "link",
+            memberQuery: ref.memberQuery,
+            ...(ref.displayNameHint ? { displayNameHint: ref.displayNameHint } : {}),
+            householdQuery: "__SELF__",
+            isSelfHousehold: true,
+          };
         }
-        const householdQuery = this.cleanAdminHouseholdQuery(identityMatch[1]!);
-        return householdQuery
-          ? { kind: "link", memberQuery: rightRaw, householdQuery }
-          : null;
+        const householdQuery = this.cleanAdminHouseholdQuery(householdRaw);
+        if (householdQuery) {
+          return {
+            kind: "link",
+            memberQuery: ref.memberQuery,
+            ...(ref.displayNameHint ? { displayNameHint: ref.displayNameHint } : {}),
+            householdQuery,
+          };
+        }
       }
     }
 
@@ -5066,6 +5234,8 @@ export class BotOrchestrator {
     target: CondoGroup;
     memberQuery: string;
     householdQuery: string;
+    isSelfHousehold?: boolean;
+    displayNameHint?: string;
     event: IncomingMessageEvent;
     expiresAtIso: string;
   }): Promise<string> {
@@ -5077,23 +5247,40 @@ export class BotOrchestrator {
     if (!memberRes.member) {
       return memberRes.error ?? "⚠️ Membro non trovato.";
     }
-    const householdRes = this.resolveAdminHouseholdSelector(
-      params.householdQuery,
-      households
-    );
-    if (!householdRes.household) {
-      return householdRes.error ?? "⚠️ Nucleo non trovato.";
+
+    let household: Household | undefined;
+    if (params.isSelfHousehold) {
+      const adminMember = this.findAdminOwnMember(params.event, members);
+      if (!adminMember || !adminMember.householdId) {
+        return `⚠️ Non risulti ancora associato a nessun nucleo in *${params.target.name}*. Specifica il nome o l'indice *N#* del nucleo (usa */silenzioso membri*).`;
+      }
+      household = households.find((h) => h.id === adminMember.householdId);
+      if (!household) {
+        return `⚠️ Nucleo associato al tuo account non trovato in *${params.target.name}*. Usa */silenzioso membri* per verificare.`;
+      }
+    } else {
+      const householdRes = this.resolveAdminHouseholdSelector(
+        params.householdQuery,
+        households
+      );
+      if (!householdRes.household) {
+        return householdRes.error ?? "⚠️ Nucleo non trovato.";
+      }
+      household = householdRes.household;
     }
 
     const member = memberRes.member;
-    const household = householdRes.household;
     const hasOtherPrimary = members.some(
       (m) =>
         m.id !== member.id &&
-        m.householdId === household.id &&
+        m.householdId === household!.id &&
         m.isPrimaryContact
     );
     const isPrimaryContact = !hasOtherPrimary;
+    const upgradedDisplayName =
+      params.displayNameHint && this.isFallbackNumericDisplayName(member)
+        ? params.displayNameHint.trim()
+        : undefined;
 
     await this.repo.assignMemberToHousehold({
       memberId: member.id,
@@ -5102,6 +5289,7 @@ export class BotOrchestrator {
       participates: true,
       isPrimaryContact,
       censusStatus: "confirmed",
+      ...(upgradedDisplayName ? { displayName: upgradedDisplayName } : {}),
     });
     await this.repo.upsertAdminSilentStaging({
       channel: params.event.channel,
@@ -5119,7 +5307,10 @@ export class BotOrchestrator {
       action: "silent_member_linked",
       status: "ok",
     });
-    return `✅ *${this.formatAdminMemberDisplay(member)}* associato silenziosamente al nucleo *${household.label}*${isPrimaryContact ? "" : " (secondo contatto)"}.`;
+    const displayMember = upgradedDisplayName
+      ? { ...member, displayName: upgradedDisplayName }
+      : member;
+    return `✅ *${this.formatAdminMemberDisplay(displayMember)}* associato silenziosamente al nucleo *${household.label}*${isPrimaryContact ? "" : " (secondo contatto)"}.`;
   }
 
   private async executeAdminExemptMember(params: {
@@ -5875,6 +6066,8 @@ export class BotOrchestrator {
           target,
           memberQuery: parsedArgs.memberQuery,
           householdQuery: parsedArgs.householdQuery,
+          isSelfHousehold: parsedArgs.isSelfHousehold,
+          displayNameHint: parsedArgs.displayNameHint,
           event,
           expiresAtIso,
         });
@@ -6098,6 +6291,8 @@ export class BotOrchestrator {
                     target: targetGroup,
                     memberQuery: action.memberQuery,
                     householdQuery: action.householdQuery,
+                    isSelfHousehold: action.isSelfHousehold,
+                    displayNameHint: action.displayNameHint,
                     event,
                     expiresAtIso,
                   })
@@ -6203,6 +6398,33 @@ export class BotOrchestrator {
           mode
         );
         await adapter.sendDirectMessage(event.senderId, report);
+        return true;
+      }
+
+      // E3d. Helpful admin staging syntax fallback instead of non-admin privacy block
+      if (
+        !event.media &&
+        !WASTE_QUESTION_RE.test(trimmedDm) &&
+        /\b(?:nucle[oi]|membr\w*|associ\w*|colleg\w*|scolleg\w*|dissoci\w*|esent\w*)\b/i.test(
+          trimmedDm
+        )
+      ) {
+        await this.repo.upsertAdminSilentStaging({
+          channel: event.channel,
+          adminUserId: event.senderId,
+          targetGroupId: targetGroup.id,
+          armedSilentJoin: false,
+          expiresAtIso,
+        });
+        await adapter.sendDirectMessage(
+          event.senderId,
+          `ℹ️ Non ho capito l'operazione sui membri per *${targetGroup.name}*.\n\n` +
+            `Esempi rapidi:\n` +
+            `• _mostrami i membri non associati_\n` +
+            `• _+39... è nel nucleo con Nome_\n` +
+            `• _Nome +39... è nel mio nucleo_\n` +
+            `• _esenta M4_ / _scollega M2_`
+        );
         return true;
       }
     }
