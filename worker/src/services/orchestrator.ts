@@ -4427,8 +4427,8 @@ export class BotOrchestrator {
       if (!adapter) continue;
 
       try {
-        // 1. Paced anti-spam census DM dispatch
-        if (group.onboardingState === "census_in_progress") {
+        // 1. Paced anti-spam census DM dispatch (never dispatch for muted groups)
+        if (group.onboardingState === "census_in_progress" && !group.remindersMuted) {
           censusDmsSent += await this.census.dispatchStaggeredDms(
             group,
             adapter,
@@ -4696,11 +4696,305 @@ export class BotOrchestrator {
       `• */silenzioso telegram* — arma l'ingresso silenzioso su Telegram (60 min)\n` +
       `• */silenzioso gruppi* — elenca e seleziona un gruppo\n` +
       `• */silenzioso turni* / */silenzioso stato* — consulta turni o stato del gruppo in staging\n` +
+      `• */silenzioso membri* — mostra nuclei scoperti e membri non associati\n` +
+      `• */silenzioso associa <M#> <N#>* — collega un membro a un nucleo\n` +
+      `• */silenzioso esenta <M#>* / */silenzioso scollega <M#>* — esenta o scollega un membro\n` +
       `• */silenzioso comune <Nome>* — imposta il comune in silenzio\n` +
       `• */silenzioso link* — ottieni link web e .ics\n` +
       `• */attiva* / */muta* — attiva o metti in pausa il gruppo\n` +
       `• */silenzioso fine* — esci dallo staging`
     );
+  }
+
+  private normalizeAdminLookup(value: string): string {
+    return value
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  private formatAdminMemberDisplay(member: GroupMember): string {
+    const rawPhone = member.phoneOrHandle?.trim() ?? "";
+    const formattedPhone = rawPhone
+      ? /^\d{8,}$/.test(rawPhone)
+        ? `+${rawPhone}`
+        : rawPhone
+      : "";
+    const rawName = member.displayName.trim();
+    const isFallbackName =
+      !rawName ||
+      rawName === member.externalUserId ||
+      (rawPhone !== "" && rawName === rawPhone) ||
+      /^\d{8,}$/.test(rawName);
+
+    if (isFallbackName) {
+      return formattedPhone || rawName || member.externalUserId;
+    }
+    if (formattedPhone) {
+      const nameDigits = rawName.replace(/\D/g, "");
+      const phoneDigits = formattedPhone.replace(/\D/g, "");
+      const alreadyIncluded =
+        rawName.toLowerCase().includes(formattedPhone.toLowerCase()) ||
+        (phoneDigits.length >= 6 && nameDigits.includes(phoneDigits));
+      if (!alreadyIncluded) {
+        return `${rawName} (${formattedPhone})`;
+      }
+    }
+    return rawName;
+  }
+
+  private async listOrderedAdminMembers(groupId: string): Promise<GroupMember[]> {
+    const members = await this.repo.listMembers(groupId);
+    return [...members].sort((a, b) => {
+      const cmp = this.formatAdminMemberDisplay(a)
+        .toLowerCase()
+        .localeCompare(this.formatAdminMemberDisplay(b).toLowerCase());
+      return cmp !== 0 ? cmp : a.id.localeCompare(b.id);
+    });
+  }
+
+  private resolveAdminMemberSelector(
+    query: string,
+    members: GroupMember[]
+  ): { member?: GroupMember; error?: string } {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      return {
+        error: "⚠️ Specifica il membro (es. *M1* o ultime cifre del numero). Usa */silenzioso membri* per l'elenco.",
+      };
+    }
+
+    const indexMatch = trimmed.match(/^m(\d+)$/i) ?? trimmed.match(/^(\d{1,3})$/);
+    if (indexMatch) {
+      const idx = Number.parseInt(indexMatch[1]!, 10);
+      if (idx >= 1 && idx <= members.length) {
+        return { member: members[idx - 1]! };
+      }
+      return {
+        error: `⚠️ Indice membro *${trimmed}* fuori intervallo (disponibili: *M1*–*M${members.length}*). Usa */silenzioso membri* per l'elenco.`,
+      };
+    }
+
+    const hasAsciiLetters = /[a-z]/i.test(trimmed);
+    const queryDigits = trimmed.replace(/\D/g, "");
+    if (!hasAsciiLetters && queryDigits.length >= 4) {
+      const matches = members.filter((m) => {
+        const phoneDigits = (m.phoneOrHandle ?? "").replace(/\D/g, "");
+        const extDigits = m.externalUserId.replace(/\D/g, "");
+        return (
+          phoneDigits === queryDigits ||
+          extDigits === queryDigits ||
+          (phoneDigits.length >= queryDigits.length && phoneDigits.endsWith(queryDigits)) ||
+          (extDigits.length >= queryDigits.length && extDigits.endsWith(queryDigits))
+        );
+      });
+      if (matches.length === 1) return { member: matches[0]! };
+      if (matches.length > 1) {
+        return {
+          error: `⚠️ Più membri corrispondono a *${trimmed}* (${matches.length}). Usa l'indice *M#* da */silenzioso membri*.`,
+        };
+      }
+      return {
+        error: `⚠️ Nessun membro trovato per *${trimmed}*. Usa */silenzioso membri* per verificare indici e numeri.`,
+      };
+    }
+
+    const normQuery = this.normalizeAdminLookup(trimmed);
+    const exactMatches = members.filter((m) => {
+      const candidates = [
+        m.displayName,
+        this.formatAdminMemberDisplay(m),
+        m.phoneOrHandle ?? "",
+      ];
+      return candidates.some((c) => c && this.normalizeAdminLookup(c) === normQuery);
+    });
+    if (exactMatches.length === 1) return { member: exactMatches[0]! };
+    if (exactMatches.length > 1) {
+      return {
+        error: `⚠️ Più membri corrispondono a *${trimmed}*. Usa l'indice *M#* da */silenzioso membri*.`,
+      };
+    }
+
+    const partialMatches = members.filter((m) => {
+      const candidates = [
+        m.displayName,
+        this.formatAdminMemberDisplay(m),
+        m.phoneOrHandle ?? "",
+      ];
+      return candidates.some((c) => c && this.normalizeAdminLookup(c).includes(normQuery));
+    });
+    if (partialMatches.length === 1) return { member: partialMatches[0]! };
+    if (partialMatches.length > 1) {
+      return {
+        error: `⚠️ Troppi risultati per *${trimmed}* (${partialMatches.length}). Usa l'indice *M#* da */silenzioso membri*.`,
+      };
+    }
+
+    return {
+      error: `⚠️ Nessun membro trovato per *${trimmed}*. Usa */silenzioso membri* per l'elenco.`,
+    };
+  }
+
+  private resolveAdminHouseholdSelector(
+    query: string,
+    households: Household[]
+  ): { household?: Household; error?: string } {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      return {
+        error: "⚠️ Specifica il nucleo (es. *N1* o nome). Usa */silenzioso membri* per l'elenco.",
+      };
+    }
+
+    const indexMatch = trimmed.match(/^n(\d+)$/i) ?? trimmed.match(/^(\d{1,3})$/);
+    if (indexMatch) {
+      const idx = Number.parseInt(indexMatch[1]!, 10);
+      if (idx >= 1 && idx <= households.length) {
+        return { household: households[idx - 1]! };
+      }
+      return {
+        error: `⚠️ Indice nucleo *${trimmed}* fuori intervallo (disponibili: *N1*–*N${households.length}*). Usa */silenzioso membri* per l'elenco.`,
+      };
+    }
+
+    const normQuery = this.normalizeAdminLookup(trimmed);
+    const exactMatches = households.filter(
+      (h) => this.normalizeAdminLookup(h.label) === normQuery
+    );
+    if (exactMatches.length === 1) return { household: exactMatches[0]! };
+    if (exactMatches.length > 1) {
+      return {
+        error: `⚠️ Più nuclei corrispondono a *${trimmed}*. Usa l'indice *N#* da */silenzioso membri*.`,
+      };
+    }
+
+    const partialMatches = households.filter((h) =>
+      this.normalizeAdminLookup(h.label).includes(normQuery)
+    );
+    if (partialMatches.length === 1) return { household: partialMatches[0]! };
+    if (partialMatches.length > 1) {
+      return {
+        error: `⚠️ Troppi nuclei corrispondono a *${trimmed}* (${partialMatches.length}). Usa l'indice *N#* da */silenzioso membri*.`,
+      };
+    }
+
+    return {
+      error: `⚠️ Nessun nucleo trovato per *${trimmed}*. Usa */silenzioso membri* per l'elenco.`,
+    };
+  }
+
+  private parseAdminLinkArgs(
+    raw: string
+  ): { memberQuery: string; householdQuery: string } | null {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+
+    const delimMatch = trimmed.match(/^(.+?)\s*(?:->|=>|=|:)\s*(.+)$/);
+    if (delimMatch) {
+      const memberQuery = delimMatch[1]!.trim();
+      const householdQuery = delimMatch[2]!.trim();
+      return memberQuery && householdQuery ? { memberQuery, householdQuery } : null;
+    }
+
+    const wsMatch = trimmed.match(/^(\S+)\s+([\s\S]+)$/);
+    if (wsMatch) {
+      const memberQuery = wsMatch[1]!.trim();
+      const householdQuery = wsMatch[2]!.trim();
+      return memberQuery && householdQuery ? { memberQuery, householdQuery } : null;
+    }
+
+    return null;
+  }
+
+  private async formatAdminStagingMembersReport(group: CondoGroup): Promise<string> {
+    const muteLabel = group.remindersMuted ? "🔇 Muto" : "✅ Attivo";
+    const [households, members] = await Promise.all([
+      this.repo.listHouseholds(group.id),
+      this.listOrderedAdminMembers(group.id),
+    ]);
+
+    const memberIndexById = new Map<string, number>();
+    members.forEach((m, i) => memberIndexById.set(m.id, i + 1));
+
+    const membersByHousehold = new Map<string, GroupMember[]>();
+    for (const m of members) {
+      if (!m.householdId) continue;
+      const list = membersByHousehold.get(m.householdId) ?? [];
+      list.push(m);
+      membersByHousehold.set(m.householdId, list);
+    }
+
+    const uncoveredHouseholds: Array<{ idx: number; household: Household }> = [];
+    const linkedHouseholds: Array<{ idx: number; household: Household; contacts: GroupMember[] }> = [];
+    households.forEach((h, i) => {
+      const contacts = membersByHousehold.get(h.id) ?? [];
+      if (contacts.length === 0) {
+        uncoveredHouseholds.push({ idx: i + 1, household: h });
+      } else {
+        linkedHouseholds.push({ idx: i + 1, household: h, contacts });
+      }
+    });
+
+    const unlinkedMembers: Array<{ idx: number; member: GroupMember }> = [];
+    const exemptMembers: Array<{ idx: number; member: GroupMember }> = [];
+    members.forEach((m, i) => {
+      if (m.householdId !== null) return;
+      if (m.censusStatus === "exempt") {
+        exemptMembers.push({ idx: i + 1, member: m });
+      } else {
+        unlinkedMembers.push({ idx: i + 1, member: m });
+      }
+    });
+
+    const sections: string[] = [`👥 *Membri e nuclei — "${group.name}"* (${muteLabel})`];
+
+    if (uncoveredHouseholds.length > 0) {
+      const lines = uncoveredHouseholds.map(
+        ({ idx, household }) => `• *N${idx}* — ${household.label}`
+      );
+      sections.push(
+        `⚠️ *Nuclei nel calendario senza contatto (${uncoveredHouseholds.length}):*\n${lines.join("\n")}`
+      );
+    }
+
+    if (unlinkedMembers.length > 0) {
+      const lines = unlinkedMembers.map(
+        ({ idx, member }) => `• *M${idx}* — ${this.formatAdminMemberDisplay(member)}`
+      );
+      sections.push(
+        `❓ *Membri del gruppo non associati (${unlinkedMembers.length}):*\n${lines.join("\n")}`
+      );
+    }
+
+    if (linkedHouseholds.length > 0) {
+      const lines = linkedHouseholds.map(({ idx, household, contacts }) => {
+        const contactStr = contacts
+          .map((c) => `M${memberIndexById.get(c.id)} ${this.formatAdminMemberDisplay(c)}`)
+          .join(", ");
+        return `• *N${idx}* — ${household.label}: ${contactStr}`;
+      });
+      sections.push(`✅ *Nuclei collegati (${linkedHouseholds.length}):*\n${lines.join("\n")}`);
+    }
+
+    if (exemptMembers.length > 0) {
+      const lines = exemptMembers.map(
+        ({ idx, member }) => `• *M${idx}* — ${this.formatAdminMemberDisplay(member)}`
+      );
+      sections.push(`🚫 *Membri esentati (${exemptMembers.length}):*\n${lines.join("\n")}`);
+    }
+
+    if (households.length === 0 && members.length === 0) {
+      sections.push("ℹ️ Nessun membro o nucleo registrato in questo gruppo.");
+    }
+
+    sections.push(
+      `• */silenzioso associa M<n> N<k>* — collega membro a nucleo\n` +
+        `• */silenzioso esenta M<n>* / */silenzioso scollega M<n>* — esenta o scollega`
+    );
+
+    return sections.join("\n\n");
   }
 
   private async formatAdminStagingGroupReport(
@@ -4710,11 +5004,22 @@ export class BotOrchestrator {
   ): Promise<string> {
     const muteLabel = group.remindersMuted ? "🔇 Muto" : "✅ Attivo";
     const { isoDate: todayIso } = getLocalDateTime(now, group.timezone);
-    const [upcoming, households] = await Promise.all([
+    const [upcoming, households, members] = await Promise.all([
       this.repo.listUpcomingShifts(group.id, todayIso, 10),
       this.repo.listHouseholds(group.id),
+      this.repo.listMembers(group.id),
     ]);
     const activeHouseholds = households.filter((h) => h.participates);
+    const linkedHouseholdIds = new Set(
+      members.map((m) => m.householdId).filter((id): id is string => Boolean(id))
+    );
+    const linkedMembersCount = members.filter((m) => m.householdId !== null).length;
+    const unlinkedMembersCount = members.filter(
+      (m) => m.householdId === null && m.censusStatus !== "exempt"
+    ).length;
+    const uncoveredHouseholdsCount = activeHouseholds.filter(
+      (h) => !linkedHouseholdIds.has(h.id)
+    ).length;
 
     if (mode === "today") {
       if (upcoming.length === 0) {
@@ -4744,11 +5049,16 @@ export class BotOrchestrator {
       );
     }
 
+    const membersDetail =
+      unlinkedMembersCount > 0 || uncoveredHouseholdsCount > 0
+        ? ` (${unlinkedMembersCount} non associati, ${uncoveredHouseholdsCount} nuclei senza contatto)`
+        : "";
     const lines = [
       `📊 *Stato gruppo in staging — "${group.name}"*`,
       `• Canale: *${group.channel}* (${muteLabel})`,
       `• Comune: *${group.municipality ?? "Non specificato"}*`,
       `• Nuclei attivi: *${activeHouseholds.length}*`,
+      `• Membri collegati: *${linkedMembersCount}/${members.length}*${membersDetail}`,
       `• Prossimi turni futuri caricati: *${upcoming.length}${upcoming.length === 10 ? "+" : ""}*`,
     ];
     if (upcoming.length > 0) {
@@ -5109,7 +5419,7 @@ export class BotOrchestrator {
         await adapter.sendDirectMessage(
           event.senderId,
           `✅ *Staging attivo su "${group.name}" [${group.channel}]* (${group.remindersMuted ? "🔇 Muto" : "✅ Attivo"})\n\n` +
-            `Ora puoi inviarmi qui foto/PDF/testo del calendario, usare */silenzioso comune <Nome>*, */silenzioso link*, */attiva* o */silenzioso fine*.`
+            `Ora puoi inviarmi qui foto/PDF/testo del calendario, usare */silenzioso membri*, */silenzioso comune <Nome>*, */silenzioso link*, */attiva* o */silenzioso fine*.`
         );
         return true;
       }
@@ -5225,6 +5535,227 @@ export class BotOrchestrator {
         }
         const report = await this.formatAdminStagingGroupReport(target, now, "upcoming");
         await adapter.sendDirectMessage(event.senderId, report);
+        return true;
+      }
+
+      if (sub === "membri" || sub === "nuclei" || sub === "contatti") {
+        if (!staging?.targetGroupId) {
+          await adapter.sendDirectMessage(
+            event.senderId,
+            "ℹ️ Nessun gruppo in staging. Usa prima */silenzioso <link-whatsapp>* o */silenzioso seleziona <N>*."
+          );
+          return true;
+        }
+        const target = await this.repo.getGroupById(staging.targetGroupId);
+        if (!target) {
+          await this.repo.clearAdminSilentStaging(event.channel, event.senderId);
+          await adapter.sendDirectMessage(event.senderId, "⚠️ Gruppo in staging non più trovato.");
+          return true;
+        }
+        await this.repo.upsertAdminSilentStaging({
+          channel: event.channel,
+          adminUserId: event.senderId,
+          targetGroupId: target.id,
+          armedSilentJoin: false,
+          expiresAtIso,
+        });
+        const report = await this.formatAdminStagingMembersReport(target);
+        await adapter.sendDirectMessage(event.senderId, report);
+        return true;
+      }
+
+      if (sub === "associa" || sub === "collega") {
+        if (!staging?.targetGroupId) {
+          await adapter.sendDirectMessage(
+            event.senderId,
+            "ℹ️ Nessun gruppo in staging. Usa prima */silenzioso <link-whatsapp>* o */silenzioso seleziona <N>*."
+          );
+          return true;
+        }
+        const target = await this.repo.getGroupById(staging.targetGroupId);
+        if (!target) {
+          await this.repo.clearAdminSilentStaging(event.channel, event.senderId);
+          await adapter.sendDirectMessage(event.senderId, "⚠️ Gruppo in staging non più trovato.");
+          return true;
+        }
+        const parsedArgs = this.parseAdminLinkArgs(subArg);
+        if (!parsedArgs) {
+          await adapter.sendDirectMessage(
+            event.senderId,
+            `Uso: */silenzioso associa M1 N3* oppure */silenzioso associa +39... Nome Nucleo*\nUsa */silenzioso membri* per vedere gli indici.`
+          );
+          return true;
+        }
+        const [members, households] = await Promise.all([
+          this.listOrderedAdminMembers(target.id),
+          this.repo.listHouseholds(target.id),
+        ]);
+        const memberRes = this.resolveAdminMemberSelector(parsedArgs.memberQuery, members);
+        if (!memberRes.member) {
+          await adapter.sendDirectMessage(event.senderId, memberRes.error ?? "⚠️ Membro non trovato.");
+          return true;
+        }
+        const householdRes = this.resolveAdminHouseholdSelector(
+          parsedArgs.householdQuery,
+          households
+        );
+        if (!householdRes.household) {
+          await adapter.sendDirectMessage(
+            event.senderId,
+            householdRes.error ?? "⚠️ Nucleo non trovato."
+          );
+          return true;
+        }
+
+        const member = memberRes.member;
+        const household = householdRes.household;
+        const hasOtherPrimary = members.some(
+          (m) =>
+            m.id !== member.id &&
+            m.householdId === household.id &&
+            m.isPrimaryContact
+        );
+        const isPrimaryContact = !hasOtherPrimary;
+
+        await this.repo.assignMemberToHousehold({
+          memberId: member.id,
+          groupId: target.id,
+          householdId: household.id,
+          participates: true,
+          isPrimaryContact,
+          censusStatus: "confirmed",
+        });
+        await this.repo.upsertAdminSilentStaging({
+          channel: event.channel,
+          adminUserId: event.senderId,
+          targetGroupId: target.id,
+          armedSilentJoin: false,
+          expiresAtIso,
+        });
+        await this.recordAnalytics({
+          eventType: "admin_auth",
+          channel: event.channel,
+          chatScope: "dm",
+          rawUserId: event.senderId,
+          rawGroupId: target.id,
+          action: "silent_member_linked",
+          status: "ok",
+        });
+        await adapter.sendDirectMessage(
+          event.senderId,
+          `✅ *${this.formatAdminMemberDisplay(member)}* associato silenziosamente al nucleo *${household.label}*${isPrimaryContact ? "" : " (secondo contatto)"}.\n_(Nessun messaggio inviato al gruppo.)_`
+        );
+        return true;
+      }
+
+      if (sub === "esenta") {
+        if (!staging?.targetGroupId) {
+          await adapter.sendDirectMessage(
+            event.senderId,
+            "ℹ️ Nessun gruppo in staging. Usa prima */silenzioso <link-whatsapp>* o */silenzioso seleziona <N>*."
+          );
+          return true;
+        }
+        const target = await this.repo.getGroupById(staging.targetGroupId);
+        if (!target) {
+          await this.repo.clearAdminSilentStaging(event.channel, event.senderId);
+          await adapter.sendDirectMessage(event.senderId, "⚠️ Gruppo in staging non più trovato.");
+          return true;
+        }
+        if (!subArg) {
+          await adapter.sendDirectMessage(
+            event.senderId,
+            `Uso: */silenzioso esenta M1*\nUsa */silenzioso membri* per vedere gli indici.`
+          );
+          return true;
+        }
+        const members = await this.listOrderedAdminMembers(target.id);
+        const memberRes = this.resolveAdminMemberSelector(subArg, members);
+        if (!memberRes.member) {
+          await adapter.sendDirectMessage(event.senderId, memberRes.error ?? "⚠️ Membro non trovato.");
+          return true;
+        }
+        const member = memberRes.member;
+        await this.repo.assignMemberToHousehold({
+          memberId: member.id,
+          groupId: target.id,
+          householdId: null,
+          participates: false,
+          isPrimaryContact: false,
+          censusStatus: "exempt",
+        });
+        await this.repo.upsertAdminSilentStaging({
+          channel: event.channel,
+          adminUserId: event.senderId,
+          targetGroupId: target.id,
+          armedSilentJoin: false,
+          expiresAtIso,
+        });
+        await this.recordAnalytics({
+          eventType: "admin_auth",
+          channel: event.channel,
+          chatScope: "dm",
+          rawUserId: event.senderId,
+          rawGroupId: target.id,
+          action: "silent_member_exempted",
+          status: "ok",
+        });
+        await adapter.sendDirectMessage(
+          event.senderId,
+          `🚫 *${this.formatAdminMemberDisplay(member)}* segnato come esentato in *${target.name}*.\n_(Nessun messaggio inviato al gruppo.)_`
+        );
+        return true;
+      }
+
+      if (sub === "scollega" || sub === "dissocia") {
+        if (!staging?.targetGroupId) {
+          await adapter.sendDirectMessage(
+            event.senderId,
+            "ℹ️ Nessun gruppo in staging. Usa prima */silenzioso <link-whatsapp>* o */silenzioso seleziona <N>*."
+          );
+          return true;
+        }
+        const target = await this.repo.getGroupById(staging.targetGroupId);
+        if (!target) {
+          await this.repo.clearAdminSilentStaging(event.channel, event.senderId);
+          await adapter.sendDirectMessage(event.senderId, "⚠️ Gruppo in staging non più trovato.");
+          return true;
+        }
+        if (!subArg) {
+          await adapter.sendDirectMessage(
+            event.senderId,
+            `Uso: */silenzioso scollega M1*\nUsa */silenzioso membri* per vedere gli indici.`
+          );
+          return true;
+        }
+        const members = await this.listOrderedAdminMembers(target.id);
+        const memberRes = this.resolveAdminMemberSelector(subArg, members);
+        if (!memberRes.member) {
+          await adapter.sendDirectMessage(event.senderId, memberRes.error ?? "⚠️ Membro non trovato.");
+          return true;
+        }
+        const member = memberRes.member;
+        await this.repo.unlinkMember(member.id, target.id);
+        await this.repo.upsertAdminSilentStaging({
+          channel: event.channel,
+          adminUserId: event.senderId,
+          targetGroupId: target.id,
+          armedSilentJoin: false,
+          expiresAtIso,
+        });
+        await this.recordAnalytics({
+          eventType: "admin_auth",
+          channel: event.channel,
+          chatScope: "dm",
+          rawUserId: event.senderId,
+          rawGroupId: target.id,
+          action: "silent_member_unlinked",
+          status: "ok",
+        });
+        await adapter.sendDirectMessage(
+          event.senderId,
+          `↩️ *${this.formatAdminMemberDisplay(member)}* scollegato dal nucleo in *${target.name}* (stato riportato a *pending*).\n_(Nessun messaggio inviato al gruppo.)_`
+        );
         return true;
       }
 

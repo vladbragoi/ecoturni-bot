@@ -784,11 +784,31 @@ export class CondoRepository {
 
   async assignMemberToHousehold(params: {
     memberId: string;
+    groupId?: string;
     householdId: string | null;
     participates: boolean;
     isPrimaryContact: boolean;
     censusStatus: CensusStatus;
   }): Promise<void> {
+    if (params.groupId) {
+      await this.db
+        .prepare(
+          `UPDATE members
+           SET household_id = ?, participates = ?, is_primary_contact = ?,
+               census_status = ?, confirmed_at = datetime('now')
+           WHERE id = ? AND group_id = ?`
+        )
+        .bind(
+          params.householdId,
+          params.participates ? 1 : 0,
+          params.isPrimaryContact ? 1 : 0,
+          params.censusStatus,
+          params.memberId,
+          params.groupId
+        )
+        .run();
+      return;
+    }
     await this.db
       .prepare(
         `UPDATE members
@@ -803,6 +823,18 @@ export class CondoRepository {
         params.censusStatus,
         params.memberId
       )
+      .run();
+  }
+
+  async unlinkMember(memberId: string, groupId: string): Promise<void> {
+    await this.db
+      .prepare(
+        `UPDATE members
+         SET household_id = NULL, participates = NULL, is_primary_contact = 0,
+             census_status = 'pending', confirmed_at = NULL
+         WHERE id = ? AND group_id = ?`
+      )
+      .bind(memberId, groupId)
       .run();
   }
 

@@ -5893,4 +5893,215 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(reminder.text).toContain("Gino Esterno");
     expect(reminder.text).toContain("_(esterno al gruppo)_");
   });
+
+  it("supports admin-only silent member-household commands (/silenzioso membri, associa, esenta, scollega) and blocks census DMs on muted groups", async () => {
+    const localDb = createInMemoryD1();
+    const localRepo = new CondoRepository(localDb);
+    const analytics = new AnalyticsService(localDb, "silent-members-salt");
+    const adminAuth = new AdminAuthService(localDb, {
+      publicBaseUrl: "https://ecoturni.example.com",
+      sessionSecret: "silent-members-session-secret",
+      analyticsSalt: "silent-members-salt",
+      allowlist: {
+        telegramUserIds: [],
+        telegramUsernames: [],
+        whatsappNumbers: ["390001112222"],
+      },
+    });
+
+    const { group } = await localRepo.findOrCreateGroup({
+      channel: "whatsapp",
+      externalChatId: "120363000000000088@g.us",
+      name: "Condominio Esempio - Scala Z",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+      initialOnboardingState: "active",
+      remindersMuted: true,
+    });
+
+    const hAlpha = await localRepo.createHousehold({
+      groupId: group.id,
+      label: "Famiglia Alpha",
+      participates: true,
+      rotationOrder: 0,
+    });
+    const hBeta = await localRepo.createHousehold({
+      groupId: group.id,
+      label: "Mario Beta",
+      participates: true,
+      rotationOrder: 1,
+    });
+
+    await localRepo.upsertParticipants(group.id, [
+      { externalUserId: "300001@lid", displayName: "Anna Alpha", phoneOrHandle: "390001110011" },
+      { externalUserId: "100000000000001@lid", displayName: "100000000000001", phoneOrHandle: "390001119999" },
+      { externalUserId: "300003@lid", displayName: "Luca Gamma", phoneOrHandle: "390001110033" },
+    ]);
+
+    const memberAlpha = (await localRepo.getMemberByExternalUser(group.id, "300001@lid"))!;
+    await localRepo.assignMemberToHousehold({
+      memberId: memberAlpha.id,
+      groupId: group.id,
+      householdId: hAlpha.id,
+      participates: true,
+      isPrimaryContact: true,
+      censusStatus: "confirmed",
+    });
+
+    const now = new Date("2026-12-30T10:00:00.000Z");
+    await localRepo.upsertAdminSilentStaging({
+      channel: "whatsapp",
+      adminUserId: "390001112222@s.whatsapp.net",
+      targetGroupId: group.id,
+      armedSilentJoin: false,
+      expiresAtIso: new Date(now.getTime() + 60 * 60_000).toISOString(),
+    });
+
+    const mockLlm: LLMClient = {
+      isConfigured: false,
+      async parseCensusReply() { throw new Error("unused"); },
+      async extractMunicipalSchedule() { throw new Error("unused"); },
+      async extractExistingCalendar() { throw new Error("unused"); },
+      async extractWasteRegulation() { throw new Error("unused"); },
+      async summarizeWasteRegulation() { return "summary"; },
+      async classifyWasteItem() { return "ok"; },
+      async parseUserIntent() { throw new Error("unused"); },
+    };
+
+    const waAdapter = new MockAdapter();
+    const orch = new BotOrchestrator(
+      localRepo,
+      mockLlm,
+      {
+        defaultTimezone: "Europe/Rome",
+        defaultReminderTime: "09:00",
+        publicBaseUrl: "https://ecoturni.example.com",
+        censusDmsPerTick: 3,
+      },
+      analytics,
+      adminAuth
+    );
+
+    const sendDm = async (eventId: string, senderId: string, text: string) => {
+      await orch.handleEvent(
+        {
+          type: "message",
+          channel: "whatsapp",
+          eventId,
+          chatId: senderId,
+          isGroup: false,
+          senderId,
+          senderName: "Sender",
+          text,
+          isMentioningBot: false,
+          isReplyToBot: false,
+          timestampIso: now.toISOString(),
+        },
+        waAdapter,
+        now
+      );
+      return waAdapter.directMessages.at(-1)?.text ?? "";
+    };
+
+    const adminId = "390001112222@s.whatsapp.net";
+    const nonAdminId = "390009998888@s.whatsapp.net";
+
+    // 1. Non-admin is blocked on all four subcommands
+    for (const [idx, cmd] of [
+      "/silenzioso membri",
+      "/silenzioso associa M1 N2",
+      "/silenzioso esenta M1",
+      "/silenzioso scollega M1",
+    ].entries()) {
+      const denied = await sendDm(`sm-unauth-${idx}`, nonAdminId, cmd);
+      expect(denied).toContain("⛔ Accesso non autorizzato.");
+    }
+
+    // 2. /silenzioso membri orders deterministically: M1=+390001119999, M2=Anna Alpha, M3=Luca Gamma
+    //    and households: N1=Famiglia Alpha, N2=Mario Beta
+    const listReply = await sendDm("sm-list-1", adminId, "/silenzioso membri");
+    expect(listReply).toContain("*N2* — Mario Beta");
+    expect(listReply).toContain("*M1* — +390001119999");
+    expect(listReply).toContain("*M3* — Luca Gamma");
+    expect(listReply).toContain("*N1* — Famiglia Alpha");
+    expect(listReply).toContain("M2 Anna Alpha (+390001110011)");
+    expect(listReply).not.toContain("**");
+    expect(waAdapter.groupMessages).toHaveLength(0);
+
+    // /silenzioso stato includes linked/unlinked/uncovered summary
+    const statusReply = await sendDm("sm-status-1", adminId, "/silenzioso stato");
+    expect(statusReply).toContain("Membri collegati: *1/3* (2 non associati, 1 nuclei senza contatto)");
+
+    // 3. /silenzioso associa M1 N2 links LID member to uncovered household as primary contact
+    const linkReply1 = await sendDm("sm-link-1", adminId, "/silenzioso associa M1 N2");
+    expect(linkReply1).toContain("+390001119999");
+    expect(linkReply1).toContain("Mario Beta");
+    expect(linkReply1).not.toContain("secondo contatto");
+    const mLid = await localRepo.getMemberByExternalUser(group.id, "100000000000001@lid");
+    expect(mLid?.householdId).toBe(hBeta.id);
+    expect(mLid?.isPrimaryContact).toBe(true);
+    expect(mLid?.participates).toBe(true);
+    expect(mLid?.censusStatus).toBe("confirmed");
+    expect(waAdapter.groupMessages).toHaveLength(0);
+
+    // 4. /silenzioso associa by phone suffix and household label adds second contact
+    const linkReply2 = await sendDm("sm-link-2", adminId, "/silenzioso associa 0033 -> Famiglia Alpha");
+    expect(linkReply2).toContain("Luca Gamma");
+    expect(linkReply2).toContain("Famiglia Alpha");
+    expect(linkReply2).toContain("(secondo contatto)");
+    const mGammaLinked = await localRepo.getMemberByExternalUser(group.id, "300003@lid");
+    expect(mGammaLinked?.householdId).toBe(hAlpha.id);
+    expect(mGammaLinked?.isPrimaryContact).toBe(false);
+    expect(mGammaLinked?.censusStatus).toBe("confirmed");
+    const mAlphaStill = await localRepo.getMemberByExternalUser(group.id, "300001@lid");
+    expect(mAlphaStill?.householdId).toBe(hAlpha.id);
+    expect(mAlphaStill?.isPrimaryContact).toBe(true);
+
+    // 5. /silenzioso scollega M3 resets member to pending with null household & participates
+    const unlinkReply = await sendDm("sm-unlink-1", adminId, "/silenzioso scollega M3");
+    expect(unlinkReply).toContain("scollegato");
+    const mGammaUnlinked = await localRepo.getMemberByExternalUser(group.id, "300003@lid");
+    expect(mGammaUnlinked?.householdId).toBeNull();
+    expect(mGammaUnlinked?.participates).toBeNull();
+    expect(mGammaUnlinked?.isPrimaryContact).toBe(false);
+    expect(mGammaUnlinked?.censusStatus).toBe("pending");
+
+    // 6. /silenzioso esenta M3 marks member exempt and shows in exempt section
+    const exemptReply = await sendDm("sm-exempt-1", adminId, "/silenzioso esenta M3");
+    expect(exemptReply).toContain("esentato");
+    const mGammaExempt = await localRepo.getMemberByExternalUser(group.id, "300003@lid");
+    expect(mGammaExempt?.householdId).toBeNull();
+    expect(mGammaExempt?.participates).toBe(false);
+    expect(mGammaExempt?.censusStatus).toBe("exempt");
+
+    const listReply2 = await sendDm("sm-list-2", adminId, "/silenzioso membri");
+    expect(listReply2).toContain("🚫 *Membri esentati (1):*");
+    expect(listReply2).toContain("*M3* — Luca Gamma (+390001110033)");
+    expect(waAdapter.groupMessages).toHaveLength(0);
+
+    // 7. Cron defense-in-depth: muted group never dispatches staggered census DMs
+    const { group: mutedCensusGroup } = await localRepo.findOrCreateGroup({
+      channel: "whatsapp",
+      externalChatId: "120363000000000099@g.us",
+      name: "Condominio Muto Censimento",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+      initialOnboardingState: "census_in_progress",
+      remindersMuted: true,
+    });
+    await localRepo.upsertParticipants(mutedCensusGroup.id, [
+      { externalUserId: "400001@lid", displayName: "Test Pending", phoneOrHandle: "390001110099" },
+    ]);
+    const dmCountBefore = waAdapter.directMessages.length;
+    const tickRes = await orch.runScheduledTick(
+      (ch) => (ch === "whatsapp" ? waAdapter : null),
+      now
+    );
+    expect(tickRes.censusDmsSent).toBe(0);
+    expect(waAdapter.directMessages.length).toBe(dmCountBefore);
+    expect(waAdapter.groupMessages).toHaveLength(0);
+    const pendingStill = await localRepo.getMemberByExternalUser(mutedCensusGroup.id, "400001@lid");
+    expect(pendingStill?.censusStatus).toBe("pending");
+    expect(pendingStill?.dmSentAt).toBeNull();
+  });
 });
