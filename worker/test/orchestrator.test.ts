@@ -6104,4 +6104,210 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(pendingStill?.censusStatus).toBe("pending");
     expect(pendingStill?.dmSentAt).toBeNull();
   });
+
+  it("supports natural-language member management in active admin staging without bypassing non-admin DM privacy", async () => {
+    const localDb = createInMemoryD1();
+    const localRepo = new CondoRepository(localDb);
+    const analytics = new AnalyticsService(localDb, "silent-nl-salt");
+    const adminAuth = new AdminAuthService(localDb, {
+      publicBaseUrl: "https://ecoturni.example.com",
+      sessionSecret: "silent-nl-session-secret",
+      analyticsSalt: "silent-nl-salt",
+      allowlist: {
+        telegramUserIds: [],
+        telegramUsernames: [],
+        whatsappNumbers: ["390001112222"],
+      },
+    });
+
+    const { group } = await localRepo.findOrCreateGroup({
+      channel: "whatsapp",
+      externalChatId: "120363000000000101@g.us",
+      name: "Condominio Esempio - Scala W",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+      initialOnboardingState: "active",
+      remindersMuted: true,
+    });
+
+    const hAlpha = await localRepo.createHousehold({
+      groupId: group.id,
+      label: "Famiglia Alpha",
+      participates: true,
+      rotationOrder: 0,
+    });
+    const hBeta = await localRepo.createHousehold({
+      groupId: group.id,
+      label: "Mario Beta",
+      participates: true,
+      rotationOrder: 1,
+    });
+
+    await localRepo.upsertParticipants(group.id, [
+      { externalUserId: "500001@lid", displayName: "Anna Alpha", phoneOrHandle: "390001110011" },
+      { externalUserId: "500002@lid", displayName: "500002000002", phoneOrHandle: "390001119999" },
+      { externalUserId: "500003@lid", displayName: "Luca Gamma", phoneOrHandle: "390001110033" },
+      { externalUserId: "500004@lid", displayName: "500004000004", phoneOrHandle: "390001114444" },
+    ]);
+
+    const memberAlpha = (await localRepo.getMemberByExternalUser(group.id, "500001@lid"))!;
+    await localRepo.assignMemberToHousehold({
+      memberId: memberAlpha.id,
+      groupId: group.id,
+      householdId: hAlpha.id,
+      participates: true,
+      isPrimaryContact: true,
+      censusStatus: "confirmed",
+    });
+
+    const now = new Date("2026-12-30T10:00:00.000Z");
+    await localRepo.upsertAdminSilentStaging({
+      channel: "whatsapp",
+      adminUserId: "390001112222@s.whatsapp.net",
+      targetGroupId: group.id,
+      armedSilentJoin: false,
+      expiresAtIso: new Date(now.getTime() + 60 * 60_000).toISOString(),
+    });
+
+    const wasteQueries: string[] = [];
+    const mockLlm: LLMClient = {
+      isConfigured: true,
+      async parseCensusReply() { throw new Error("unused"); },
+      async extractMunicipalSchedule() { throw new Error("unused"); },
+      async extractExistingCalendar() { throw new Error("unused"); },
+      async extractWasteRegulation() { throw new Error("unused"); },
+      async summarizeWasteRegulation() { return "summary"; },
+      async classifyWasteItem(params) {
+        wasteQueries.push(params.queryText);
+        return "La bottiglia di plastica va nel bidone della plastica.";
+      },
+      async parseUserIntent(params) {
+        if (/mostrami i membri|associa/i.test(params.messageText)) {
+          return {
+            intent: "census_status",
+            targetHouseholdHint: null,
+            wasteItemQuery: null,
+            binFilter: null,
+            targetDateIso: null,
+            municipalityName: null,
+            regulationText: null,
+            conversationalReply: null,
+          };
+        }
+        return {
+          intent: "waste_question",
+          targetHouseholdHint: null,
+          wasteItemQuery: params.messageText,
+          binFilter: null,
+          targetDateIso: null,
+          municipalityName: null,
+          regulationText: null,
+          conversationalReply: null,
+        };
+      },
+    };
+
+    const waAdapter = new MockAdapter();
+    const orch = new BotOrchestrator(
+      localRepo,
+      mockLlm,
+      {
+        defaultTimezone: "Europe/Rome",
+        defaultReminderTime: "09:00",
+        publicBaseUrl: "https://ecoturni.example.com",
+        censusDmsPerTick: 3,
+      },
+      analytics,
+      adminAuth
+    );
+
+    const sendDm = async (eventId: string, senderId: string, text: string) => {
+      await orch.handleEvent(
+        {
+          type: "message",
+          channel: "whatsapp",
+          eventId,
+          chatId: senderId,
+          isGroup: false,
+          senderId,
+          senderName: "Sender",
+          text,
+          isMentioningBot: false,
+          isReplyToBot: false,
+          timestampIso: now.toISOString(),
+        },
+        waAdapter,
+        now
+      );
+      return waAdapter.directMessages.at(-1)?.text ?? "";
+    };
+
+    const adminId = "390001112222@s.whatsapp.net";
+    const nonAdminId = "390009998888@s.whatsapp.net";
+
+    // 1. Natural-language listing in active staging
+    const list1 = await sendDm("nl-list-1", adminId, "mostrami i membri non associati");
+    expect(list1).toContain("*N2* — Mario Beta");
+    expect(list1).toContain("+390001119999");
+    expect(list1).toContain("+390001114444");
+    expect(list1).toContain("Luca Gamma");
+    expect(waAdapter.groupMessages).toHaveLength(0);
+
+    const list2 = await sendDm("nl-list-2", adminId, "chi manca nel calendario?");
+    expect(list2).toContain("*N2* — Mario Beta");
+    expect(list2).toContain("Membri del gruppo non associati (3)");
+
+    // 2. Natural-language link with spaced phone + preposition & reversed identity
+    const link1 = await sendDm("nl-link-1", adminId, "associa +39 000 111 9999 a Mario Beta");
+    expect(link1).toContain("+390001119999");
+    expect(link1).toContain("Mario Beta");
+    expect(link1).toContain("Nessun messaggio inviato al gruppo");
+    expect((await localRepo.getMemberByExternalUser(group.id, "500002@lid"))?.householdId).toBe(hBeta.id);
+
+    const link2 = await sendDm("nl-link-2", adminId, "Famiglia Alpha è +39 000 111 0033");
+    expect(link2).toContain("Luca Gamma");
+    expect(link2).toContain("Famiglia Alpha");
+    expect(link2).toContain("(secondo contatto)");
+    const mGamma = await localRepo.getMemberByExternalUser(group.id, "500003@lid");
+    expect(mGamma?.householdId).toBe(hAlpha.id);
+    expect(mGamma?.isPrimaryContact).toBe(false);
+
+    // 3. Natural-language unlink and exempt
+    const unlinkReply = await sendDm("nl-unlink-1", adminId, "scollega +39 000 111 0033 dal nucleo");
+    expect(unlinkReply).toContain("scollegato");
+    expect((await localRepo.getMemberByExternalUser(group.id, "500003@lid"))?.censusStatus).toBe("pending");
+
+    const exemptReply = await sendDm("nl-exempt-1", adminId, "escludi Luca Gamma dai turni");
+    expect(exemptReply).toContain("esentato");
+    expect((await localRepo.getMemberByExternalUser(group.id, "500003@lid"))?.censusStatus).toBe("exempt");
+
+    // 4. Multi-line batch NL commands (reset one via unlink and re-link + exempt another)
+    // Ordered members: M1=+390001114444, M2=+390001119999, M3=Anna Alpha, M4=Luca Gamma
+    const batchReply = await sendDm(
+      "nl-batch-1",
+      adminId,
+      "scollega M2\nesenta M1"
+    );
+    expect(batchReply).toContain("scollegato");
+    expect(batchReply).toContain("esentato");
+    expect(batchReply).toContain("Nessun messaggio inviato al gruppo");
+    expect((await localRepo.getMemberByExternalUser(group.id, "500002@lid"))?.censusStatus).toBe("pending");
+    expect((await localRepo.getMemberByExternalUser(group.id, "500004@lid"))?.censusStatus).toBe("exempt");
+    expect(waAdapter.groupMessages).toHaveLength(0);
+
+    // 5. Normal waste question is NOT hijacked by NL staging handlers
+    const wasteReply = await sendDm("nl-waste-1", adminId, "dove butto la plastica?");
+    expect(wasteReply).toContain("plastica");
+    expect(wasteQueries.length).toBeGreaterThan(0);
+
+    // 6. Non-admin sending NL staging queries/actions is blocked by DM privacy and does NOT mutate D1
+    const nonAdminList = await sendDm("nl-unauth-1", nonAdminId, "mostrami i membri non associati");
+    expect(nonAdminList).toContain("Informazioni condominiali non disponibili in chat privata");
+    expect(nonAdminList).not.toContain("Mario Beta");
+
+    const nonAdminLink = await sendDm("nl-unauth-2", nonAdminId, "associa +39 000 111 9999 a Mario Beta");
+    expect(nonAdminLink).toContain("Informazioni condominiali non disponibili in chat privata");
+    expect((await localRepo.getMemberByExternalUser(group.id, "500002@lid"))?.householdId).toBeNull();
+    expect(waAdapter.groupMessages).toHaveLength(0);
+  });
 });
