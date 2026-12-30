@@ -241,6 +241,7 @@ const ADMIN_STAGING_COMMANDS_JSON_SCHEMA = {
               "link_member",
               "exempt_member",
               "unlink_member",
+              "remove_member",
               "set_municipality",
               "mute_group",
               "unmute_group",
@@ -1537,6 +1538,7 @@ export class FreeLLMRouter implements LLMClient {
       "Se l'admin cita un nome di persona leggibile insieme al numero/indice di un membro senza nome leggibile, inseriscilo in displayNameHint.\n" +
       "- exempt_member (memberSelector): segna un membro come esentato dai turni\n" +
       "- unlink_member (memberSelector): scollega un membro dal suo nucleo riportandolo a pending\n" +
+      "- remove_member (memberSelector): rimuove un membro dall'elenco del gruppo (es. se l'admin dice \"M11 è il numero del bot\", \"M11 sei tu\", \"rimuovi/elimina M11 perché è il bot o non fa più parte del gruppo\").\n" +
       "- set_municipality (municipality): imposta il comune del gruppo\n" +
       "- mute_group: mette il gruppo in modalità silenziosa\n" +
       "- unmute_group: attiva promemoria e risposte nel gruppo\n" +

@@ -559,6 +559,7 @@ export type AdminStagingCommandName =
   | "link_member"
   | "exempt_member"
   | "unlink_member"
+  | "remove_member"
   | "set_municipality"
   | "mute_group"
   | "unmute_group"
@@ -587,6 +588,7 @@ const VALID_ADMIN_STAGING_COMMANDS = new Set<AdminStagingCommandName>([
   "link_member",
   "exempt_member",
   "unlink_member",
+  "remove_member",
   "set_municipality",
   "mute_group",
   "unmute_group",

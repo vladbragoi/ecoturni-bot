@@ -879,6 +879,13 @@ export class CondoRepository {
       .run();
   }
 
+  async deleteMember(memberId: string, groupId: string): Promise<void> {
+    await this.db
+      .prepare("DELETE FROM members WHERE id = ? AND group_id = ?")
+      .bind(memberId, groupId)
+      .run();
+  }
+
   async setHouseholdParticipates(
     householdId: string,
     participates: boolean,

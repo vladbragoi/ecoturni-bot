@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -176,5 +177,93 @@ func TestMediaCache(t *testing.T) {
 	// TTL expiration
 	if got := cache.get("chat1", "m4", now.Add(15*time.Minute)); got != nil {
 		t.Fatalf("expected m4 expired after TTL, got %+v", got)
+	}
+}
+
+func TestIsBotParticipant(t *testing.T) {
+	botUser := "390001110000"
+	botLID := "999000111222"
+
+	tests := []struct {
+		name      string
+		p         types.GroupParticipant
+		phoneUser string
+		botUser   string
+		botLID    string
+		want      bool
+	}{
+		{
+			name:    "direct phone JID match",
+			p:       types.GroupParticipant{JID: types.NewJID(botUser, types.DefaultUserServer)},
+			botUser: botUser,
+			botLID:  botLID,
+			want:    true,
+		},
+		{
+			name: "LID JID with matching PhoneNumber",
+			p: types.GroupParticipant{
+				JID:         types.NewJID("123456789012345", types.HiddenUserServer),
+				PhoneNumber: types.NewJID(botUser, types.DefaultUserServer),
+			},
+			botUser: botUser,
+			botLID:  botLID,
+			want:    true,
+		},
+		{
+			name: "LID JID with empty PhoneNumber but matching resolved phoneUser",
+			p: types.GroupParticipant{
+				JID: types.NewJID("123456789012345", types.HiddenUserServer),
+			},
+			phoneUser: botUser,
+			botUser:   botUser,
+			botLID:    botLID,
+			want:      true,
+		},
+		{
+			name: "LID JID matching botLID",
+			p: types.GroupParticipant{
+				JID: types.NewJID(botLID, types.HiddenUserServer),
+			},
+			botUser: botUser,
+			botLID:  botLID,
+			want:    true,
+		},
+		{
+			name: "participant LID field matching botLID",
+			p: types.GroupParticipant{
+				JID: types.NewJID("390009998888", types.DefaultUserServer),
+				LID: types.NewJID(botLID, types.HiddenUserServer),
+			},
+			botUser: botUser,
+			botLID:  botLID,
+			want:    true,
+		},
+		{
+			name: "unrelated participant",
+			p: types.GroupParticipant{
+				JID:         types.NewJID("555666777888999", types.HiddenUserServer),
+				PhoneNumber: types.NewJID("390009998888", types.DefaultUserServer),
+			},
+			phoneUser: "390009998888",
+			botUser:   botUser,
+			botLID:    botLID,
+			want:      false,
+		},
+		{
+			name: "empty botUser and botLID never match",
+			p: types.GroupParticipant{
+				JID: types.NewJID("", types.DefaultUserServer),
+			},
+			want: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := isBotParticipant(tc.p, tc.phoneUser, tc.botUser, tc.botLID)
+			if got != tc.want {
+				t.Fatalf("isBotParticipant() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

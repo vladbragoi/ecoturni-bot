@@ -6933,4 +6933,150 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(deniedReply).not.toContain("Scala Q");
     expect(waAdapter.groupMessages).toHaveLength(0);
   });
+
+  it("supports remove_member (bot self-ID and /silenzioso rimuovi) with confirmation and defers unmatched identity sentences to E4 LLM router", async () => {
+    const localDb = createInMemoryD1();
+    const localRepo = new CondoRepository(localDb);
+    const analytics = new AnalyticsService(localDb, "remove-member-salt");
+    const adminAuth = new AdminAuthService(localDb, {
+      publicBaseUrl: "https://ecoturni.example.com",
+      sessionSecret: "remove-member-session-secret",
+      analyticsSalt: "remove-member-salt",
+      allowlist: {
+        telegramUserIds: [],
+        telegramUsernames: [],
+        whatsappNumbers: ["390001112222"],
+      },
+    });
+
+    const { group } = await localRepo.findOrCreateGroup({
+      channel: "whatsapp",
+      externalChatId: "120363000000000106@g.us",
+      name: "Condominio Esempio - Scala N",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+      initialOnboardingState: "active",
+      remindersMuted: true,
+    });
+
+    await localRepo.createHousehold({
+      groupId: group.id,
+      label: "Famiglia Alpha",
+      participates: true,
+      rotationOrder: 0,
+    });
+
+    // Ordered members: M1=+390001110033, M2=+390001110088, M3=+390001119999
+    await localRepo.upsertParticipants(group.id, [
+      { externalUserId: "900001@lid", displayName: "900001000001", phoneOrHandle: "390001110033" },
+      { externalUserId: "900002@lid", displayName: "900002000002", phoneOrHandle: "390001110088" },
+      { externalUserId: "900003@lid", displayName: "900003000003", phoneOrHandle: "390001119999" },
+    ]);
+
+    const now = new Date("2026-12-30T20:50:00.000Z");
+    const adminId = "390001112222@s.whatsapp.net";
+    await localRepo.upsertAdminSilentStaging({
+      channel: "whatsapp",
+      adminUserId: adminId,
+      targetGroupId: group.id,
+      armedSilentJoin: false,
+      expiresAtIso: new Date(now.getTime() + 24 * 60 * 60_000).toISOString(),
+    });
+
+    const llmCalls: string[] = [];
+    const mockLlm: LLMClient = {
+      isConfigured: true,
+      async parseCensusReply() { throw new Error("unused"); },
+      async extractMunicipalSchedule() { throw new Error("unused"); },
+      async extractExistingCalendar() { throw new Error("unused"); },
+      async extractWasteRegulation() { throw new Error("unused"); },
+      async summarizeWasteRegulation() { return "summary"; },
+      async classifyWasteItem() { return "ok"; },
+      async parseUserIntent() { throw new Error("unused"); },
+      async parseAdminStagingCommands(params) {
+        llmCalls.push(params.messageText);
+        if (/amministratore/i.test(params.messageText)) {
+          return {
+            understood: true,
+            commands: [{ command: "exempt_member", memberSelector: "M2" }],
+            clarificationQuestion: null,
+          };
+        }
+        return {
+          understood: false,
+          commands: [{ command: "unknown" }],
+          clarificationQuestion: null,
+        };
+      },
+    };
+
+    const waAdapter = new MockAdapter();
+    const orch = new BotOrchestrator(
+      localRepo,
+      mockLlm,
+      {
+        defaultTimezone: "Europe/Rome",
+        defaultReminderTime: "09:00",
+        publicBaseUrl: "https://ecoturni.example.com",
+        censusDmsPerTick: 3,
+      },
+      analytics,
+      adminAuth
+    );
+
+    const sendDm = async (eventId: string, text: string) => {
+      await orch.handleEvent(
+        {
+          type: "message",
+          channel: "whatsapp",
+          eventId,
+          chatId: adminId,
+          isGroup: false,
+          senderId: adminId,
+          senderName: "Admin",
+          text,
+          isMentioningBot: false,
+          isReplyToBot: false,
+          timestampIso: now.toISOString(),
+        },
+        waAdapter,
+        now
+      );
+      return waAdapter.directMessages.at(-1)?.text ?? "";
+    };
+
+    // 1. "M2 è il numero del bot" -> previews remove_member, keeps row in D1 until confirmed
+    const botPreview = await sendDm("rm-bot-1", "M2 è il numero del bot");
+    expect(botPreview).toContain("Conferma modifiche in staging");
+    expect(botPreview).toContain("Rimuovi *+390001110088* dall'elenco membri del gruppo");
+    expect(await localRepo.getMemberByExternalUser(group.id, "900002@lid")).not.toBeNull();
+
+    const botConfirm = await sendDm("rm-bot-ok", "confermo");
+    expect(botConfirm).toContain("rimosso dall'elenco membri del gruppo");
+    expect(await localRepo.getMemberByExternalUser(group.id, "900002@lid")).toBeNull();
+    expect(waAdapter.groupMessages).toHaveLength(0);
+
+    // 2. After deletion, ordered members are: M1=+390001110033, M2=+390001119999
+    //    Send loose identity sentence referencing M2 whose RHS is NOT a household -> defers to E4 LLM router
+    const handoffPreview = await sendDm("rm-handoff", "M2 è l'amministratore del palazzo");
+    expect(llmCalls).toEqual(["M2 è l'amministratore del palazzo"]);
+    expect(handoffPreview).not.toContain("Nessun nucleo trovato");
+    expect(handoffPreview).toContain("Conferma modifiche in staging");
+    expect(handoffPreview).toContain("Esenta");
+
+    await sendDm("rm-handoff-ok", "confermo");
+    expect((await localRepo.getMemberByExternalUser(group.id, "900003@lid"))?.censusStatus).toBe("exempt");
+    expect(waAdapter.groupMessages).toHaveLength(0);
+
+    // 3. /silenzioso rimuovi M1 stages remove_member preview and deletes only after confirmation
+    const slashPreview = await sendDm("rm-slash-1", "/silenzioso rimuovi M1");
+    expect(slashPreview).toContain("Conferma modifiche in staging");
+    expect(slashPreview).toContain("Rimuovi *+390001110033* dall'elenco membri del gruppo");
+    expect(await localRepo.getMemberByExternalUser(group.id, "900001@lid")).not.toBeNull();
+
+    const slashConfirm = await sendDm("rm-slash-ok", "confermo");
+    expect(slashConfirm).toContain("rimosso dall'elenco membri del gruppo");
+    expect(await localRepo.getMemberByExternalUser(group.id, "900001@lid")).toBeNull();
+    expect(waAdapter.groupMessages).toHaveLength(0);
+  });
 });

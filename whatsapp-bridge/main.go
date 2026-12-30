@@ -265,13 +265,29 @@ func (b *Bridge) resolveSenderPhoneUser(ctx context.Context, sender types.JID, s
 	return sender.User
 }
 
+func isBotParticipant(p types.GroupParticipant, phoneUser, botUser, botLID string) bool {
+	if botUser != "" && (p.JID.User == botUser || phoneUser == botUser || p.PhoneNumber.User == botUser) {
+		return true
+	}
+	if botLID != "" && (p.JID.User == botLID || p.LID.User == botLID) {
+		return true
+	}
+	return false
+}
+
 func (b *Bridge) extractParticipants(groupInfo *types.GroupInfo) []GroupParticipant {
 	if groupInfo == nil {
 		return nil
 	}
 	botUser := ""
-	if b.client != nil && b.client.Store != nil && b.client.Store.ID != nil {
-		botUser = b.client.Store.ID.User
+	botLID := ""
+	if b.client != nil && b.client.Store != nil {
+		if b.client.Store.ID != nil {
+			botUser = b.client.Store.ID.User
+		}
+		if !b.client.Store.LID.IsEmpty() {
+			botLID = b.client.Store.LID.User
+		}
 	}
 	participants := make([]GroupParticipant, 0, len(groupInfo.Participants))
 	for _, p := range groupInfo.Participants {
@@ -289,11 +305,12 @@ func (b *Bridge) extractParticipants(groupInfo *types.GroupInfo) []GroupParticip
 		if name == "" {
 			name = p.JID.User
 		}
+		phoneUser := b.resolveSenderPhoneUser(context.Background(), p.JID, p.PhoneNumber)
 		participants = append(participants, GroupParticipant{
 			ExternalUserID: userID,
 			DisplayName:    name,
-			PhoneOrHandle:  b.resolveSenderPhoneUser(context.Background(), p.JID, p.PhoneNumber),
-			IsBot:          p.JID.User == botUser,
+			PhoneOrHandle:  phoneUser,
+			IsBot:          isBotParticipant(p, phoneUser, botUser, botLID),
 		})
 	}
 	return participants

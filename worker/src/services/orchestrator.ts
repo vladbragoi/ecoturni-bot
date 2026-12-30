@@ -3140,6 +3140,15 @@ export class BotOrchestrator {
             results.push(
               `↩️ *${op.memberDisplay}* scollegato dal nucleo (stato *pending*).`
             );
+          } else if (op.kind === "remove_member") {
+            await this.repo.deleteMember(op.memberId, group.id);
+            const localIdx = liveMembers.findIndex((m) => m.id === op.memberId);
+            if (localIdx >= 0) {
+              liveMembers.splice(localIdx, 1);
+            }
+            results.push(
+              `🗑️ *${op.memberDisplay}* rimosso dall'elenco membri del gruppo.`
+            );
           } else if (op.kind === "set_municipality") {
             await this.repo.updateGroupOnboarding(group.id, {
               municipality: op.municipality,
@@ -4818,6 +4827,7 @@ export class BotOrchestrator {
       `• */silenzioso membri* — mostra nuclei scoperti e membri non associati\n` +
       `• */silenzioso associa <M#> <N#>* — collega un membro a un nucleo\n` +
       `• */silenzioso esenta <M#>* / */silenzioso scollega <M#>* — esenta o scollega un membro\n` +
+      `• */silenzioso rimuovi <M#>* — rimuove un membro dall'elenco (es. numero del bot)\n` +
       `• */silenzioso comune <Nome>* — imposta il comune in silenzio\n` +
       `• */silenzioso link* — ottieni link web e .ics\n` +
       `• */attiva* / */muta* — attiva o metti in pausa il gruppo\n` +
@@ -5225,9 +5235,11 @@ export class BotOrchestrator {
         householdQuery: string;
         isSelfHousehold?: boolean;
         displayNameHint?: string;
+        inferredFromIdentity?: boolean;
       }
     | { kind: "exempt"; memberQuery: string }
     | { kind: "unlink"; memberQuery: string }
+    | { kind: "remove"; memberQuery: string }
     | null {
     const stripped = line
       .trim()
@@ -5275,7 +5287,7 @@ export class BotOrchestrator {
       }
     }
 
-    // 2. Unlink patterns
+    // 2. Unlink patterns (checked BEFORE remove patterns so "rimuovi X dal nucleo" unlinks)
     const unlinkVerbMatch = stripped.match(
       /^(?:scollega(?:re)?|dissocia(?:re)?)\s+(.+?)(?:\s+(?:dal\s+nucleo|dal\s+calendario))?$/i
     );
@@ -5298,6 +5310,31 @@ export class BotOrchestrator {
     if (unlinkAssocMatch) {
       const memberQuery = extractTargetQuery(unlinkAssocMatch[1]!);
       return memberQuery ? { kind: "unlink", memberQuery } : null;
+    }
+
+    // 2b. Remove patterns (bot self-identification or explicit member deletion)
+    const botIdentityMatch = stripped.match(
+      /^(.+?)\s+(?:(?:è|e['’]|=)\s+(?:il\s+(?:numero\s+del\s+|contatto\s+del\s+|account\s+del\s+)?)?(?:tuo\s+numero|bot)(?:\s+stesso)?|sei\s+tu)$/i
+    );
+    if (botIdentityMatch) {
+      const rawLeft = botIdentityMatch[1]!.trim();
+      const ref = this.extractAdminMemberRef(rawLeft);
+      if (ref || /^(?:il\s+numero|il\s+membro)\s+/i.test(rawLeft)) {
+        const memberQuery = ref?.memberQuery ?? this.cleanAdminMemberQuery(rawLeft);
+        return memberQuery ? { kind: "remove", memberQuery } : null;
+      }
+    }
+
+    const removeVerbMatch = stripped.match(
+      /^(?:rimuovi|elimina)(?:re)?\s+(?:il\s+membro\s+|il\s+numero\s+)?(.+?)(?:\s+dall['’]?elenco(?:\s+membri)?|\s+dal\s+gruppo|\s+dalla\s+lista)?$/i
+    );
+    if (removeVerbMatch) {
+      const rawTarget = removeVerbMatch[1]!.trim();
+      const ref = this.extractAdminMemberRef(rawTarget);
+      if (ref || /^(?:il\s+numero|il\s+membro)\s+/i.test(rawTarget)) {
+        const memberQuery = ref?.memberQuery ?? this.cleanAdminMemberQuery(rawTarget);
+        return memberQuery ? { kind: "remove", memberQuery } : null;
+      }
     }
 
     // 3. Link verb patterns (including metti/aggiungi/inserisci)
@@ -5328,6 +5365,7 @@ export class BotOrchestrator {
             ...(ref.displayNameHint ? { displayNameHint: ref.displayNameHint } : {}),
             householdQuery: "__SELF__",
             isSelfHousehold: true,
+            inferredFromIdentity: true,
           };
         }
         const householdQuery = this.cleanAdminHouseholdQuery(householdRaw);
@@ -5337,6 +5375,7 @@ export class BotOrchestrator {
             memberQuery: ref.memberQuery,
             ...(ref.displayNameHint ? { displayNameHint: ref.displayNameHint } : {}),
             householdQuery,
+            inferredFromIdentity: true,
           };
         }
       }
@@ -5715,6 +5754,28 @@ export class BotOrchestrator {
           memberId: member.id,
           memberDisplay: this.formatAdminMemberDisplay(member),
         });
+      } else if (cmd.command === "remove_member") {
+        const rawMemberSel = cmd.memberSelector?.trim() ?? "";
+        const extractedRef = this.extractAdminMemberRef(rawMemberSel);
+        const memberQuery = extractedRef?.memberQuery ?? rawMemberSel;
+        const memberRes = this.resolveAdminMemberSelector(memberQuery, simulatedMembers);
+        if (!memberRes.member) {
+          errors.push(
+            memberRes.error ??
+              `⚠️ Membro non trovato per *${rawMemberSel || "(non specificato)"}*.`
+          );
+          continue;
+        }
+        const member = memberRes.member;
+        const simIdx = simulatedMembers.findIndex((m) => m.id === member.id);
+        if (simIdx >= 0) {
+          simulatedMembers.splice(simIdx, 1);
+        }
+        operations.push({
+          kind: "remove_member",
+          memberId: member.id,
+          memberDisplay: this.formatAdminMemberDisplay(member),
+        });
       } else if (cmd.command === "set_municipality") {
         const municipality = cmd.municipality?.trim().slice(0, 120) ?? "";
         if (!municipality) {
@@ -5752,6 +5813,9 @@ export class BotOrchestrator {
       }
       if (op.kind === "unlink_member") {
         return `• Scollega *${op.memberDisplay}* dal nucleo (torna *pending*)`;
+      }
+      if (op.kind === "remove_member") {
+        return `• Rimuovi *${op.memberDisplay}* dall'elenco membri del gruppo`;
       }
       if (op.kind === "set_municipality") {
         return `• Imposta comune da *${op.previousMunicipality ?? "Non specificato"}* a *${op.municipality}*`;
@@ -5866,7 +5930,8 @@ export class BotOrchestrator {
 
     sections.push(
       `• */silenzioso associa M<n> N<k>* — collega membro a nucleo\n` +
-        `• */silenzioso esenta M<n>* / */silenzioso scollega M<n>* — esenta o scollega`
+        `• */silenzioso esenta M<n>* / */silenzioso scollega M<n>* — esenta o scollega\n` +
+        `• */silenzioso rimuovi M<n>* — rimuove un membro dall'elenco`
     );
 
     return sections.join("\n\n");
@@ -6552,6 +6617,78 @@ export class BotOrchestrator {
         return true;
       }
 
+      if (sub === "rimuovi" || sub === "elimina") {
+        if (!staging?.targetGroupId) {
+          await adapter.sendDirectMessage(
+            event.senderId,
+            "ℹ️ Nessun gruppo in staging. Usa prima */silenzioso <link-whatsapp>* o */silenzioso seleziona <N>*."
+          );
+          return true;
+        }
+        const target = await this.repo.getGroupById(staging.targetGroupId);
+        if (!target) {
+          await this.repo.clearAdminSilentStaging(event.channel, event.senderId);
+          await adapter.sendDirectMessage(event.senderId, "⚠️ Gruppo in staging non più trovato.");
+          return true;
+        }
+        if (!subArg) {
+          await adapter.sendDirectMessage(
+            event.senderId,
+            `Uso: */silenzioso rimuovi M1*\nUsa */silenzioso membri* per vedere gli indici.`
+          );
+          return true;
+        }
+        const [members, households] = await Promise.all([
+          this.listOrderedAdminMembers(target.id),
+          this.repo.listHouseholds(target.id),
+        ]);
+        const { operations, errors } = this.resolveAdminStagingLlmMutations({
+          target,
+          commands: [{ command: "remove_member", memberSelector: subArg }],
+          members,
+          households,
+          event,
+        });
+        if (errors.length > 0 || operations.length === 0) {
+          await adapter.sendDirectMessage(
+            event.senderId,
+            errors.join("\n") || "⚠️ Membro non trovato. Usa */silenzioso membri* per vedere gli indici."
+          );
+          return true;
+        }
+        const pending: PendingAction = {
+          type: "admin_staging_commands",
+          operations,
+          requestedBy: event.senderName,
+          requestedByUserId: event.senderId,
+          createdAtIso: now.toISOString(),
+        };
+        await this.repo.updateGroupOnboarding(target.id, {
+          pendingActionJson: JSON.stringify(pending),
+        });
+        await this.repo.upsertAdminSilentStaging({
+          channel: event.channel,
+          adminUserId: event.senderId,
+          targetGroupId: target.id,
+          armedSilentJoin: false,
+          expiresAtIso,
+        });
+        await this.recordAnalytics({
+          eventType: "admin_auth",
+          channel: event.channel,
+          chatScope: "dm",
+          rawUserId: event.senderId,
+          rawGroupId: target.id,
+          action: "silent_member_remove_preview",
+          status: "ok",
+        });
+        await adapter.sendDirectMessage(
+          event.senderId,
+          this.formatAdminStagingPendingPreview(target, operations)
+        );
+        return true;
+      }
+
       if (sub === "stato" && staging?.targetGroupId) {
         const target = await this.repo.getGroupById(staging.targetGroupId);
         if (target) {
@@ -6751,10 +6888,38 @@ export class BotOrchestrator {
             this.parseAdminStagingMemberActionLine(l)
           );
           if (parsedActions.every((a) => a !== null)) {
-            if (wasAutoResumed) {
-              const commands: ParsedAdminStagingCommand[] = parsedActions
-                .filter((a): a is NonNullable<typeof a> => a !== null)
-                .map((action) => {
+            const validActions = parsedActions.filter(
+              (a): a is NonNullable<typeof a> => a !== null
+            );
+
+            // Do not hijack loose identity sentences (e.g. "M3 è l'amministratore del palazzo")
+            // if the RHS does not match an existing household and the LLM Command Router can handle it.
+            let shouldDeferToLlm = false;
+            const inferredLinks = validActions.filter(
+              (a): a is Extract<typeof a, { kind: "link" }> =>
+                a.kind === "link" &&
+                Boolean(a.inferredFromIdentity) &&
+                !a.isSelfHousehold
+            );
+            if (
+              inferredLinks.length > 0 &&
+              this.llm.isConfigured &&
+              this.llm.parseAdminStagingCommands
+            ) {
+              const households = await this.repo.listHouseholds(targetGroup.id);
+              const allResolved = inferredLinks.every((a) =>
+                Boolean(this.resolveAdminHouseholdSelector(a.householdQuery, households).household)
+              );
+              if (!allResolved) {
+                shouldDeferToLlm = true;
+              }
+            }
+
+            if (!shouldDeferToLlm) {
+              const requiresConfirmation =
+                wasAutoResumed || validActions.some((a) => a.kind === "remove");
+              if (requiresConfirmation) {
+                const commands: ParsedAdminStagingCommand[] = validActions.map((action) => {
                   if (action.kind === "link") {
                     return {
                       command: "link_member" as const,
@@ -6771,102 +6936,110 @@ export class BotOrchestrator {
                       memberSelector: action.memberQuery,
                     };
                   }
+                  if (action.kind === "remove") {
+                    return {
+                      command: "remove_member" as const,
+                      memberSelector: action.memberQuery,
+                    };
+                  }
                   return {
                     command: "unlink_member" as const,
                     memberSelector: action.memberQuery,
                   };
                 });
-              const [members, households] = await Promise.all([
-                this.listOrderedAdminMembers(targetGroup.id),
-                this.repo.listHouseholds(targetGroup.id),
-              ]);
-              const { operations, errors } = this.resolveAdminStagingLlmMutations({
-                target: targetGroup,
-                commands,
-                members,
-                households,
-                event,
-              });
-              if (errors.length > 0 || operations.length === 0) {
-                const body =
-                  errors.length > 0
-                    ? errors.join("\n")
-                    : "⚠️ Non sono riuscito a risolvere gli elementi indicati. Usa */silenzioso membri* per vedere gli indici.";
-                await adapter.sendDirectMessage(event.senderId, `${resumedPrefix}${body}`);
+                const [members, households] = await Promise.all([
+                  this.listOrderedAdminMembers(targetGroup.id),
+                  this.repo.listHouseholds(targetGroup.id),
+                ]);
+                const { operations, errors } = this.resolveAdminStagingLlmMutations({
+                  target: targetGroup,
+                  commands,
+                  members,
+                  households,
+                  event,
+                });
+                if (errors.length > 0 || operations.length === 0) {
+                  const body =
+                    errors.length > 0
+                      ? errors.join("\n")
+                      : "⚠️ Non sono riuscito a risolvere gli elementi indicati. Usa */silenzioso membri* per vedere gli indici.";
+                  await adapter.sendDirectMessage(event.senderId, `${resumedPrefix}${body}`);
+                  return true;
+                }
+                const pending: PendingAction = {
+                  type: "admin_staging_commands",
+                  operations,
+                  requestedBy: event.senderName,
+                  requestedByUserId: event.senderId,
+                  createdAtIso: now.toISOString(),
+                };
+                await this.repo.updateGroupOnboarding(targetGroup.id, {
+                  pendingActionJson: JSON.stringify(pending),
+                });
+                await this.recordAnalytics({
+                  eventType: "admin_auth",
+                  channel: event.channel,
+                  chatScope: "dm",
+                  rawUserId: event.senderId,
+                  rawGroupId: targetGroup.id,
+                  action: wasAutoResumed
+                    ? "silent_staging_autoresumed_preview"
+                    : "silent_member_remove_preview",
+                  status: "ok",
+                });
+                await adapter.sendDirectMessage(
+                  event.senderId,
+                  `${resumedPrefix}${this.formatAdminStagingPendingPreview(targetGroup, operations)}`
+                );
                 return true;
               }
-              const pending: PendingAction = {
-                type: "admin_staging_commands",
-                operations,
-                requestedBy: event.senderName,
-                requestedByUserId: event.senderId,
-                createdAtIso: now.toISOString(),
-              };
-              await this.repo.updateGroupOnboarding(targetGroup.id, {
-                pendingActionJson: JSON.stringify(pending),
-              });
-              await this.recordAnalytics({
-                eventType: "admin_auth",
-                channel: event.channel,
-                chatScope: "dm",
-                rawUserId: event.senderId,
-                rawGroupId: targetGroup.id,
-                action: "silent_staging_autoresumed_preview",
-                status: "ok",
-              });
+
+              const results: string[] = [];
+              for (const action of validActions) {
+                if (action.kind === "link") {
+                  results.push(
+                    await this.executeAdminLinkMember({
+                      target: targetGroup,
+                      memberQuery: action.memberQuery,
+                      householdQuery: action.householdQuery,
+                      isSelfHousehold: action.isSelfHousehold,
+                      displayNameHint: action.displayNameHint,
+                      event,
+                      expiresAtIso,
+                    })
+                  );
+                } else if (action.kind === "exempt") {
+                  results.push(
+                    await this.executeAdminExemptMember({
+                      target: targetGroup,
+                      memberQuery: action.memberQuery,
+                      event,
+                      expiresAtIso,
+                    })
+                  );
+                } else if (action.kind === "unlink") {
+                  results.push(
+                    await this.executeAdminUnlinkMember({
+                      target: targetGroup,
+                      memberQuery: action.memberQuery,
+                      event,
+                      expiresAtIso,
+                    })
+                  );
+                }
+              }
+              const hasMutation = results.some(
+                (r) => r.startsWith("✅") || r.startsWith("🚫") || r.startsWith("↩️")
+              );
+              const suffix = hasMutation
+                ? `\n_(Nessun messaggio inviato al gruppo.)_`
+                : "";
               await adapter.sendDirectMessage(
                 event.senderId,
-                `${resumedPrefix}${this.formatAdminStagingPendingPreview(targetGroup, operations)}`
+                `${results.join("\n")}${suffix}`
               );
               return true;
             }
-
-            const results: string[] = [];
-            for (const action of parsedActions) {
-              if (!action) continue;
-              if (action.kind === "link") {
-                results.push(
-                  await this.executeAdminLinkMember({
-                    target: targetGroup,
-                    memberQuery: action.memberQuery,
-                    householdQuery: action.householdQuery,
-                    isSelfHousehold: action.isSelfHousehold,
-                    displayNameHint: action.displayNameHint,
-                    event,
-                    expiresAtIso,
-                  })
-                );
-              } else if (action.kind === "exempt") {
-                results.push(
-                  await this.executeAdminExemptMember({
-                    target: targetGroup,
-                    memberQuery: action.memberQuery,
-                    event,
-                    expiresAtIso,
-                  })
-                );
-              } else {
-                results.push(
-                  await this.executeAdminUnlinkMember({
-                    target: targetGroup,
-                    memberQuery: action.memberQuery,
-                    event,
-                    expiresAtIso,
-                  })
-                );
-              }
-            }
-            const hasMutation = results.some(
-              (r) => r.startsWith("✅") || r.startsWith("🚫") || r.startsWith("↩️")
-            );
-            const suffix = hasMutation
-              ? `\n_(Nessun messaggio inviato al gruppo.)_`
-              : "";
-            await adapter.sendDirectMessage(
-              event.senderId,
-              `${results.join("\n")}${suffix}`
-            );
-            return true;
           }
         }
       }
@@ -6990,6 +7163,7 @@ export class BotOrchestrator {
               c.command === "link_member" ||
               c.command === "exempt_member" ||
               c.command === "unlink_member" ||
+              c.command === "remove_member" ||
               c.command === "set_municipality" ||
               c.command === "mute_group" ||
               c.command === "unmute_group"

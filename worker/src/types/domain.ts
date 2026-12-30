@@ -127,6 +127,11 @@ export type ResolvedAdminStagingOp =
       memberDisplay: string;
     }
   | {
+      kind: "remove_member";
+      memberId: string;
+      memberDisplay: string;
+    }
+  | {
       kind: "set_municipality";
       municipality: string;
       previousMunicipality: string | null;

@@ -283,6 +283,18 @@ export function parsePendingAction(raw: string | null): PendingAction | null {
             memberDisplay: op.memberDisplay,
           });
         } else if (
+          op.kind === "remove_member" &&
+          typeof op.memberId === "string" &&
+          op.memberId &&
+          typeof op.memberDisplay === "string" &&
+          op.memberDisplay
+        ) {
+          operations.push({
+            kind: "remove_member",
+            memberId: op.memberId,
+            memberDisplay: op.memberDisplay,
+          });
+        } else if (
           op.kind === "set_municipality" &&
           typeof op.municipality === "string" &&
           op.municipality.trim()
