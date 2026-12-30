@@ -22,6 +22,68 @@ export const FALLBACK_CONFIRM_RE =
 export const FALLBACK_CANCEL_RE =
   /^(annulla|no|no annulla|annullo|lascia stare)[!.,\s]*$/i;
 
+function damerauLevenshteinDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+
+  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+  for (let i = 0; i <= m; i++) dp[i]![0] = i;
+  for (let j = 0; j <= n; j++) dp[0]![j] = j;
+
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      let val = Math.min(
+        dp[i - 1]![j]! + 1,
+        dp[i]![j - 1]! + 1,
+        dp[i - 1]![j - 1]! + cost
+      );
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        val = Math.min(val, dp[i - 2]![j - 2]! + cost);
+      }
+      dp[i]![j] = val;
+    }
+  }
+  return dp[m]![n]!;
+}
+
+function normalizeSingleAlphaWord(text: string): string | null {
+  const cleaned = text.trim().replace(/[!.,\s]+$/g, "").toLowerCase();
+  if (!cleaned || !/^[a-zà-ÿ]+$/i.test(cleaned)) return null;
+  return cleaned;
+}
+
+const CONFIRM_FUZZY_TARGETS = ["confermo", "conferma", "procedi"] as const;
+const CANCEL_FUZZY_TARGETS = ["annulla", "annullo"] as const;
+const ALL_CONFIRM_CANCEL_FUZZY_TARGETS = [
+  ...CONFIRM_FUZZY_TARGETS,
+  ...CANCEL_FUZZY_TARGETS,
+] as const;
+
+export function isFuzzyConfirmReply(text: string): boolean {
+  if (FALLBACK_CONFIRM_RE.test(text)) return true;
+  const word = normalizeSingleAlphaWord(text);
+  if (!word || word.length < 6) return false;
+  return CONFIRM_FUZZY_TARGETS.some((t) => damerauLevenshteinDistance(word, t) <= 1);
+}
+
+export function isFuzzyCancelReply(text: string): boolean {
+  if (FALLBACK_CANCEL_RE.test(text)) return true;
+  const word = normalizeSingleAlphaWord(text);
+  if (!word || word.length < 5) return false;
+  return CANCEL_FUZZY_TARGETS.some((t) => damerauLevenshteinDistance(word, t) <= 1);
+}
+
+export function isNearConfirmOrCancelTypo(text: string): boolean {
+  const word = normalizeSingleAlphaWord(text);
+  if (!word || word.length < 5) return false;
+  return ALL_CONFIRM_CANCEL_FUZZY_TARGETS.some(
+    (t) => damerauLevenshteinDistance(word, t) <= 2
+  );
+}
+
 export const PRIVATE_CHAT_GROUP_INFO_BLOCKED_REPLY =
   `🔒 *Informazioni condominiali non disponibili in chat privata*\n\n` +
   `Per motivi di privacy, in chat diretta non fornisco né modifico informazioni sui condomini, sui gruppi configurati, sui nuclei o sui turni.\n\n` +

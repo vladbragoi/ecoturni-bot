@@ -60,6 +60,9 @@ import {
   REGULATION_KEYWORD_RE,
   UNMENTIONED_CONFIRM_CANCEL_RE,
   WASTE_QUESTION_RE,
+  isFuzzyCancelReply,
+  isFuzzyConfirmReply,
+  isNearConfirmOrCancelTypo,
 } from "./intentPatterns.js";
 import {
   describePendingAction,
@@ -2147,10 +2150,10 @@ export class BotOrchestrator {
           group.onboardingState === "awaiting_schedule_confirm"
       );
       if (hasPendingConfirmation) {
-        if (FALLBACK_CONFIRM_RE.test(trimmed)) {
+        if (isFuzzyConfirmReply(trimmed)) {
           return this.handleConfirmPending(group, adapter, now, isDm, event.senderId);
         }
-        if (FALLBACK_CANCEL_RE.test(trimmed)) {
+        if (isFuzzyCancelReply(trimmed)) {
           return this.handleCancelPending(group, now, event.senderId);
         }
       }
@@ -7287,7 +7290,7 @@ export class BotOrchestrator {
       );
       if (hasPending) {
         if (
-          FALLBACK_CONFIRM_RE.test(trimmedDm) ||
+          isFuzzyConfirmReply(trimmedDm) ||
           /^\/confermo(?:@\w+)?$/i.test(trimmedDm)
         ) {
           const reply = await this.handleConfirmPending(
@@ -7304,7 +7307,7 @@ export class BotOrchestrator {
           return true;
         }
         if (
-          FALLBACK_CANCEL_RE.test(trimmedDm) ||
+          isFuzzyCancelReply(trimmedDm) ||
           /^\/annulla(?:@\w+)?$/i.test(trimmedDm)
         ) {
           const reply = await this.handleCancelPending(
@@ -7831,6 +7834,27 @@ export class BotOrchestrator {
             `• _esenta M4_ / _scollega M2_`
         );
         return true;
+      }
+
+      // E3e. Guard near confirm/cancel typos and short acknowledgements while a staging action is pending
+      if (
+        hasPending &&
+        !event.media &&
+        !WASTE_QUESTION_RE.test(trimmedDm) &&
+        !REGULATION_KEYWORD_RE.test(trimmedDm) &&
+        !DM_PUBLIC_COLLECTION_RE.test(trimmedDm) &&
+        (isNearConfirmOrCancelTypo(trimmedDm) || DM_META_OR_ACK_RE.test(trimmedDm))
+      ) {
+        const pendingAction = parsePendingAction(targetGroup.pendingActionJson);
+        if (!(pendingAction && isPendingActionExpired(pendingAction, now))) {
+          await adapter.sendDirectMessage(
+            event.senderId,
+            `⏳ *Modifica in attesa di conferma — "${targetGroup.name}"*\n\n` +
+              `• ${describePendingAction(targetGroup) ?? "operazione in staging"}\n\n` +
+              `✅ Rispondi *"confermo"* per applicare in silenzio, oppure *"annulla"* per annullare.`
+          );
+          return true;
+        }
       }
     }
 

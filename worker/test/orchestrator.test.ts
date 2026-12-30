@@ -7571,4 +7571,139 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(selfReply).toContain("associato silenziosamente al nucleo *Admin Demo*");
     expect(selfReply).toContain("Admin Demo");
   });
+
+  it("handles confirm/cancel typos in staging without falling back to waste classifier", async () => {
+    const localDb = createInMemoryD1();
+    const localRepo = new CondoRepository(localDb);
+    const analytics = new AnalyticsService(localDb, "typo-salt");
+    const adminAuth = new AdminAuthService(localDb, {
+      publicBaseUrl: "https://ecoturni.example.com",
+      sessionSecret: "typo-secret",
+      analyticsSalt: "typo-salt",
+      allowlist: {
+        telegramUserIds: [],
+        telegramUsernames: [],
+        whatsappNumbers: ["390001112222"],
+      },
+    });
+    const now = new Date("2026-12-30T21:25:00Z");
+    const adminId = "390001112222@s.whatsapp.net";
+
+    const { group } = await localRepo.findOrCreateGroup({
+      channel: "whatsapp",
+      externalChatId: "120363000000000250@g.us",
+      name: "Condominio Test Typo",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+      initialOnboardingState: "active",
+      remindersMuted: true,
+    });
+    await localRepo.upsertParticipants(group.id, [
+      { externalUserId: "90030001@lid", displayName: "90030001", phoneOrHandle: "390001110055" },
+      { externalUserId: "90030002@lid", displayName: "90030002", phoneOrHandle: "390001110066" },
+    ]);
+    await localRepo.upsertAdminSilentStaging({
+      channel: "whatsapp",
+      adminUserId: adminId,
+      targetGroupId: group.id,
+      armedSilentJoin: false,
+      expiresAtIso: new Date(now.getTime() + 24 * 60 * 60_000).toISOString(),
+    });
+
+    const wasteCalls: string[] = [];
+    const mockLlm: LLMClient = {
+      isConfigured: true,
+      async parseCensusReply() { throw new Error("unused"); },
+      async extractMunicipalSchedule() { throw new Error("unused"); },
+      async extractExistingCalendar() { throw new Error("unused"); },
+      async extractWasteRegulation() { throw new Error("unused"); },
+      async summarizeWasteRegulation() { return "summary"; },
+      async classifyWasteItem(params) {
+        wasteCalls.push(params.queryText);
+        return "Batterie -> ecocentro";
+      },
+      async parseUserIntent() {
+        return {
+          intent: "waste_question",
+          targetHouseholdHint: null,
+          wasteItemQuery: "batterie",
+          binFilter: null,
+          targetDateIso: null,
+          municipalityName: null,
+          regulationText: null,
+          conversationalReply: null,
+        };
+      },
+      async parseAdminStagingCommands() {
+        return { understood: false, commands: [{ command: "unknown" }], clarificationQuestion: null };
+      },
+    };
+
+    const waAdapter = new MockAdapter();
+    const orch = new BotOrchestrator(
+      localRepo,
+      mockLlm,
+      {
+        defaultTimezone: "Europe/Rome",
+        defaultReminderTime: "09:00",
+        publicBaseUrl: "https://ecoturni.example.com",
+        censusDmsPerTick: 3,
+      },
+      analytics,
+      adminAuth
+    );
+
+    const sendDm = async (eventId: string, text: string) => {
+      await orch.handleEvent(
+        {
+          type: "message",
+          channel: "whatsapp",
+          eventId,
+          chatId: adminId,
+          isGroup: false,
+          senderId: adminId,
+          senderName: "Admin",
+          text,
+          isMentioningBot: false,
+          isReplyToBot: false,
+          timestampIso: now.toISOString(),
+        },
+        waAdapter,
+        now
+      );
+      return waAdapter.directMessages.at(-1)?.text ?? "";
+    };
+
+    // Stage remove_member on M1 (390001110055)
+    const preview1 = await sendDm("tp-prev-1", "/silenzioso rimuovi M1");
+    expect(preview1).toContain("Conferma modifiche in staging");
+
+    // 2-char typo ("confrrmoo") and short ack ("ok") re-prompt without calling waste classifier
+    const nearTypo = await sendDm("tp-near", "confrrmoo");
+    expect(nearTypo).toContain("Modifica in attesa di conferma");
+    const ackReply = await sendDm("tp-ok", "ok");
+    expect(ackReply).toContain("Modifica in attesa di conferma");
+    expect(wasteCalls).toHaveLength(0);
+
+    // Genuine waste question still routes to classifyWasteItem
+    const wasteReply = await sendDm("tp-waste", "dove butto le batterie?");
+    expect(wasteReply).toContain("Batterie -> ecocentro");
+    expect(wasteCalls).toHaveLength(1);
+
+    // 1-char typo ("Comfermo") confirms and deletes M1 cleanly
+    const confirmReply = await sendDm("tp-comf", "Comfermo");
+    expect(confirmReply).toContain("rimosso dall'elenco membri del gruppo");
+    expect(await localRepo.getMemberByExternalUser(group.id, "90030001@lid")).toBeNull();
+    expect(wasteCalls).toHaveLength(1);
+    expect(waAdapter.groupMessages).toHaveLength(0);
+
+    // Stage remove_member on remaining M1 (390001110066), cancel via 1-char typo ("Anulla")
+    const preview2 = await sendDm("tp-prev-2", "/silenzioso rimuovi M1");
+    expect(preview2).toContain("Conferma modifiche in staging");
+    const cancelReply = await sendDm("tp-anul", "Anulla");
+    expect(cancelReply).toContain("annullat");
+    expect(await localRepo.getMemberByExternalUser(group.id, "90030002@lid")).not.toBeNull();
+    expect(wasteCalls).toHaveLength(1);
+    expect(waAdapter.groupMessages).toHaveLength(0);
+  });
 });
