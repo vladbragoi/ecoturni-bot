@@ -9,7 +9,10 @@ import type { LLMClient } from "../src/llm/router.js";
 import type { HttpBridgeAdapter } from "../src/adapters/bridge.js";
 import { AdminAuthService } from "../src/services/adminAuth.js";
 import { AnalyticsService } from "../src/services/analytics.js";
-import { BotOrchestrator } from "../src/services/orchestrator.js";
+import {
+  BotOrchestrator,
+  extractHouseholdMemberLinksFromText,
+} from "../src/services/orchestrator.js";
 import type { ChannelAdapter, GroupParticipant, OutgoingMessage } from "../src/types/channel.js";
 import { renderCalendarHtml } from "../src/web/calendarPage.js";
 import { createTestD1 } from "./helpers/d1.js";
@@ -5641,5 +5644,253 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(waAdapter.directMessages.at(-1)?.text).toContain(
       "Informazioni condominiali non disponibili"
     );
+  });
+
+  it("auto-links group members deterministically by phone, glued Name+phone, national digits, couple lines, @handle, and exact name on import_calendar", async () => {
+    const mkMember = (
+      id: string,
+      externalUserId: string,
+      displayName: string,
+      phoneOrHandle: string | null
+    ) => ({
+      id,
+      groupId: "g1",
+      externalUserId,
+      displayName,
+      phoneOrHandle,
+      householdId: null,
+      isPrimaryContact: true,
+      participates: null,
+      censusStatus: "pending" as const,
+      dmSentAt: null,
+      confirmedAt: null,
+    });
+
+    const unitMembers = [
+      mkMember("m1", "100001@lid", "100001", "390001110001"),
+      mkMember("m2", "100002@lid", "100002", "390001110002"),
+      mkMember("m3", "100003@lid", "100003", "390001110003"),
+      mkMember("m4", "100004@lid", "100004", "390001110004"),
+      mkMember("m5", "100005@lid", "100005", "390001110005"),
+      mkMember("m6", "990006", "Elena Blu", "elena_blu"),
+      mkMember("m7", "100007@lid", "Marco Giallo", null),
+    ];
+    const households = [
+      "Anna Verdi",
+      "Mario Rossi",
+      "Luca Neri",
+      "Famiglia Bianchi",
+      "Elena Blu",
+      "Marco Giallo",
+      "Esterno Senza Telefono",
+    ];
+    const mappingText = [
+      "Condomino Telefono",
+      "Anna Verdi +390001110001",
+      "Mario Rossi+390001110002",
+      "Luca Neri 0001110003",
+      "Famiglia Bianchi +390001110004 +390001110005",
+      "Elena Blu @elena_blu",
+      "Esterno Senza Telefono Esterno Senza Telefono",
+      "23/11/2026 Umido - Anna Verdi",
+      "Luca Neri +390009998888",
+    ].join("\n");
+
+    const { links, unmatchedPhones } = extractHouseholdMemberLinksFromText({
+      text: mappingText,
+      households,
+      members: unitMembers,
+    });
+
+    expect(unmatchedPhones).toBe(1);
+    expect(links).toEqual([
+      { householdLabel: "Anna Verdi", memberId: "m1", displayName: "100001", isPrimaryContact: true },
+      { householdLabel: "Mario Rossi", memberId: "m2", displayName: "100002", isPrimaryContact: true },
+      { householdLabel: "Luca Neri", memberId: "m3", displayName: "100003", isPrimaryContact: true },
+      { householdLabel: "Famiglia Bianchi", memberId: "m4", displayName: "100004", isPrimaryContact: true },
+      { householdLabel: "Famiglia Bianchi", memberId: "m5", displayName: "100005", isPrimaryContact: false },
+      { householdLabel: "Elena Blu", memberId: "m6", displayName: "Elena Blu", isPrimaryContact: true },
+      { householdLabel: "Marco Giallo", memberId: "m7", displayName: "Marco Giallo", isPrimaryContact: true },
+    ]);
+
+    // End-to-end silent WhatsApp staging import with @lid members & phoneOrHandle
+    const localDb = createInMemoryD1();
+    const localRepo = new CondoRepository(localDb);
+    const analytics = new AnalyticsService(localDb, "autolink-e2e-salt");
+    const adminAuth = new AdminAuthService(localDb, {
+      publicBaseUrl: "https://ecoturni.example.com",
+      sessionSecret: "autolink-session-secret",
+      analyticsSalt: "autolink-e2e-salt",
+      allowlist: {
+        telegramUserIds: [],
+        telegramUsernames: [],
+        whatsappNumbers: ["390001112222"],
+      },
+    });
+
+    const { group } = await localRepo.findOrCreateGroup({
+      channel: "whatsapp",
+      externalChatId: "120363000000000077@g.us",
+      name: "Scala D Test",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+      initialOnboardingState: "active",
+      remindersMuted: true,
+    });
+    await localRepo.upsertParticipants(group.id, [
+      { externalUserId: "200001@lid", displayName: "200001", phoneOrHandle: "390001110001" },
+      { externalUserId: "200002@lid", displayName: "200002", phoneOrHandle: "390001110002" },
+    ]);
+    const now = new Date("2026-12-30T10:00:00.000Z");
+    await localRepo.upsertAdminSilentStaging({
+      channel: "whatsapp",
+      adminUserId: "390001112222@s.whatsapp.net",
+      targetGroupId: group.id,
+      armedSilentJoin: false,
+      expiresAtIso: new Date(now.getTime() + 60 * 60_000).toISOString(),
+    });
+
+    const mockLlm: LLMClient = {
+      isConfigured: true,
+      async parseCensusReply() { throw new Error("unused"); },
+      async extractMunicipalSchedule() { throw new Error("unused"); },
+      async extractExistingCalendar() {
+        return {
+          municipality: null,
+          households: ["Anna Verdi", "Mario Rossi", "Gino Esterno"],
+          rules: [],
+          holidays: [],
+          explicitShifts: [
+            { shiftDate: "2026-12-30", binName: "Umido", householdLabel: "Anna Verdi", note: null },
+            { shiftDate: "2026-12-30", binName: "Plastica", householdLabel: "Gino Esterno", note: null },
+          ],
+          weeklyAssignments: [],
+        };
+      },
+      async extractWasteRegulation() { throw new Error("unused"); },
+      async summarizeWasteRegulation() { return "summary"; },
+      async classifyWasteItem() { return "ok"; },
+      async parseUserIntent() {
+        return {
+          intent: "unknown",
+          targetHouseholdHint: null,
+          wasteItemQuery: null,
+          binFilter: null,
+          targetDateIso: null,
+          municipalityName: null,
+          regulationText: null,
+          conversationalReply: null,
+        };
+      },
+    };
+
+    const waAdapter = new MockAdapter();
+    const orch = new BotOrchestrator(
+      localRepo,
+      mockLlm,
+      {
+        defaultTimezone: "Europe/Rome",
+        defaultReminderTime: "09:00",
+        publicBaseUrl: "https://ecoturni.example.com",
+        censusDmsPerTick: 2,
+      },
+      analytics,
+      adminAuth
+    );
+
+    const dmText = [
+      "Importa questo calendario con questi membri:",
+      "Condomino Telefono",
+      "Anna Verdi +390001110001",
+      "Mario Rossi+390001110002",
+      "Gino Esterno Gino Esterno",
+    ].join("\n");
+
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "al-import-1",
+        chatId: "390001112222@s.whatsapp.net",
+        isGroup: false,
+        senderId: "390001112222@s.whatsapp.net",
+        senderName: "Admin",
+        text: dmText,
+        media: { kind: "document", mimeType: "application/pdf", dataBase64: "JVBERi0=" },
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      waAdapter,
+      now
+    );
+
+    const preview = waAdapter.directMessages.at(-1)?.text ?? "";
+    expect(preview).toContain("*Anna Verdi* _(collegato al gruppo ✅)_");
+    expect(preview).toContain("*Mario Rossi* _(collegato al gruppo ✅)_");
+    expect(preview).toContain("*Gino Esterno* _(nuovo, esterno al gruppo)_");
+    expect(preview).not.toContain("390001110001");
+    expect(preview).not.toContain("390001110002");
+    expect(waAdapter.groupMessages).toHaveLength(0);
+
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "al-confirm-1",
+        chatId: "390001112222@s.whatsapp.net",
+        isGroup: false,
+        senderId: "390001112222@s.whatsapp.net",
+        senderName: "Admin",
+        text: "confermo",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      waAdapter,
+      now
+    );
+
+    const confirmReply = waAdapter.directMessages.at(-1)?.text ?? "";
+    expect(confirmReply).toContain("Nuclei collegati nel gruppo: *2* · Esterni: *1*");
+    expect(waAdapter.groupMessages).toHaveLength(0);
+
+    const linkedAnna = await localRepo.getMemberByExternalUser(group.id, "200001@lid");
+    const linkedMario = await localRepo.getMemberByExternalUser(group.id, "200002@lid");
+    expect(linkedAnna?.householdId).toBeTruthy();
+    expect(linkedAnna?.censusStatus).toBe("confirmed");
+    expect(linkedAnna?.participates).toBe(true);
+    expect(linkedMario?.householdId).toBeTruthy();
+    expect(linkedMario?.censusStatus).toBe("confirmed");
+
+    // Unmute and verify cron reminder @mentions the linked member and tags the unlinked one as external
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "al-unmute",
+        chatId: "390001112222@s.whatsapp.net",
+        isGroup: false,
+        senderId: "390001112222@s.whatsapp.net",
+        senderName: "Admin",
+        text: "/attiva",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      waAdapter,
+      now
+    );
+
+    await orch.runScheduledTick(
+      (ch) => (ch === "whatsapp" ? waAdapter : null),
+      now
+    );
+    expect(waAdapter.groupMessages).toHaveLength(1);
+    const reminder = waAdapter.groupMessages[0]!;
+    expect(reminder.mentionUserIds).toEqual(["200001@lid"]);
+    expect(reminder.text).toContain("@390001110001");
+    expect(reminder.text).toContain("Gino Esterno");
+    expect(reminder.text).toContain("_(esterno al gruppo)_");
   });
 });

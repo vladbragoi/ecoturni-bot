@@ -33,6 +33,7 @@ import type {
   ExtractedExistingCalendar,
   GroupMember,
   Household,
+  ImportCalendarMemberLink,
   PendingAction,
   Shift,
 } from "../types/domain.js";
@@ -183,6 +184,214 @@ interface DmWasteContext {
   multiMunicipality: boolean;
 }
 
+const PHONE_CANDIDATE_RE = /(?:\+|00)?\d[\d\s\-().]{7,18}\d/g;
+const HANDLE_CANDIDATE_RE = /(?:^|\s)@([a-zA-Z0-9_]{3,32})\b/g;
+const DATE_LIKE_RE = /^\d{1,2}[\/.-]\d{1,2}(?:[\/.-]\d{2,4})?$/;
+const MEMBER_LINE_HEADER_RE =
+  /\b(?:condomino|condomini|nome|nominativo|telefono|cellulare|tel|cel|numero|contatto|whatsapp|telegram)\b/gi;
+
+function normalizePhoneDigits(raw: string): string {
+  const digits = raw.replace(/\D/g, "");
+  return digits.startsWith("00") && digits.length >= 12 ? digits.slice(2) : digits;
+}
+
+export function extractHouseholdMemberLinksFromText(params: {
+  text: string;
+  households: string[];
+  members: GroupMember[];
+}): { links: ImportCalendarMemberLink[]; unmatchedPhones: number } {
+  const links: ImportCalendarMemberLink[] = [];
+  if (params.households.length === 0 || params.members.length === 0) {
+    return { links, unmatchedPhones: 0 };
+  }
+
+  const memberByPhone = new Map<string, GroupMember>();
+  const ambiguousKeys = new Set<string>();
+  const indexPhoneKey = (key: string, member: GroupMember, strict = false) => {
+    if (key.length < 8) return;
+    if (strict) {
+      memberByPhone.set(key, member);
+      return;
+    }
+    if (ambiguousKeys.has(key)) return;
+    const existing = memberByPhone.get(key);
+    if (existing && existing.id !== member.id) {
+      memberByPhone.delete(key);
+      ambiguousKeys.add(key);
+      return;
+    }
+    memberByPhone.set(key, member);
+  };
+
+  const memberByHandle = new Map<string, GroupMember>();
+  for (const m of params.members) {
+    const rawCandidates = [m.phoneOrHandle ?? "", (m.externalUserId.split("@")[0] ?? "")];
+    for (const raw of rawCandidates) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      const digits = normalizePhoneDigits(trimmed);
+      if (digits.length >= 8 && /^\+?[\d\s\-().]+$/.test(trimmed)) {
+        indexPhoneKey(digits, m, true);
+        if (digits.startsWith("39") && digits.length >= 11) {
+          indexPhoneKey(digits.slice(2), m, false);
+        }
+        if (digits.length > 10) {
+          indexPhoneKey(digits.slice(-10), m, false);
+        }
+      }
+    }
+    if (m.phoneOrHandle) {
+      const handle = m.phoneOrHandle.trim().replace(/^@+/, "").toLowerCase();
+      if (handle && !/^\+?[\d\s\-().]+$/.test(handle)) {
+        memberByHandle.set(handle, m);
+      }
+    }
+  }
+
+  const lookupMemberByPhone = (rawDigits: string): GroupMember | undefined => {
+    const direct = memberByPhone.get(rawDigits);
+    if (direct) return direct;
+    if (rawDigits.length >= 9 && rawDigits.length <= 10) {
+      const withIt = memberByPhone.get(`39${rawDigits}`);
+      if (withIt) return withIt;
+    }
+    if (rawDigits.length > 10) {
+      return memberByPhone.get(rawDigits.slice(-10));
+    }
+    return undefined;
+  };
+
+  const householdEntries = params.households.map((label) => {
+    const norm = normalizeHouseholdName(label);
+    const tokens = new Set(norm.split(" ").filter((t) => t.length >= 2));
+    return { label, norm, tokens };
+  });
+
+  const matchLineToHousehold = (rawLabel: string): string | null => {
+    const cleaned = rawLabel
+      .replace(MEMBER_LINE_HEADER_RE, " ")
+      .replace(/[:\-|,;()[\]{}•*]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const norm = normalizeHouseholdName(cleaned);
+    if (norm.length < 2) return null;
+
+    // 1. Exact normalized match
+    const exact = householdEntries.find((h) => h.norm === norm);
+    if (exact) return exact.label;
+
+    // 2. Unique substring containment (either direction)
+    const contained = householdEntries.filter(
+      (h) => h.norm.includes(norm) || norm.includes(h.norm)
+    );
+    if (contained.length === 1) return contained[0]!.label;
+
+    // 3. Unique best token-overlap match (distinctive tokens len >= 3)
+    const lineTokens = Array.from(new Set(norm.split(" ").filter((t) => t.length >= 3)));
+    if (lineTokens.length === 0) return null;
+    const lineTokenSet = new Set(lineTokens);
+
+    let bestLabel: string | null = null;
+    let bestScore = 0;
+    let tied = false;
+    for (const h of householdEntries) {
+      const hhDistinctive = Array.from(h.tokens).filter((t) => t.length >= 3);
+      if (hhDistinctive.length === 0) continue;
+      const overlap = hhDistinctive.filter((t) => lineTokenSet.has(t)).length;
+      if (overlap === 0) continue;
+      const denom = Math.max(hhDistinctive.length, lineTokens.length);
+      const ratio = overlap / denom;
+      if (ratio > bestScore + 1e-6) {
+        bestScore = ratio;
+        bestLabel = h.label;
+        tied = false;
+      } else if (Math.abs(ratio - bestScore) <= 1e-6) {
+        tied = true;
+      }
+    }
+    return bestLabel && !tied ? bestLabel : null;
+  };
+
+  const assignedMemberIds = new Set<string>();
+  const countByHouseholdNorm = new Map<string, number>();
+  let unmatchedPhones = 0;
+
+  const addLink = (householdLabel: string, member: GroupMember) => {
+    if (assignedMemberIds.has(member.id)) return;
+    assignedMemberIds.add(member.id);
+    const norm = normalizeHouseholdName(householdLabel);
+    const prevCount = countByHouseholdNorm.get(norm) ?? 0;
+    countByHouseholdNorm.set(norm, prevCount + 1);
+    links.push({
+      householdLabel,
+      memberId: member.id,
+      displayName: member.displayName,
+      isPrimaryContact: prevCount === 0,
+    });
+  };
+
+  for (const rawLine of params.text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    const phones: string[] = [];
+    const phoneMatches = line.match(PHONE_CANDIDATE_RE) ?? [];
+    let strippedLine = line;
+    for (const pm of phoneMatches) {
+      const trimmedPm = pm.trim();
+      if (DATE_LIKE_RE.test(trimmedPm)) continue;
+      const digits = normalizePhoneDigits(trimmedPm);
+      if (digits.length < 8 || digits.length > 15) continue;
+      phones.push(digits);
+      strippedLine = strippedLine.replace(pm, " ");
+    }
+
+    const handles: string[] = [];
+    let hm: RegExpExecArray | null;
+    HANDLE_CANDIDATE_RE.lastIndex = 0;
+    while ((hm = HANDLE_CANDIDATE_RE.exec(strippedLine)) !== null) {
+      const handle = (hm[1] ?? "").toLowerCase();
+      if (handle) handles.push(handle);
+    }
+    strippedLine = strippedLine.replace(HANDLE_CANDIDATE_RE, " ");
+
+    if (phones.length === 0 && handles.length === 0) continue;
+
+    const matchedHousehold = matchLineToHousehold(strippedLine);
+    if (!matchedHousehold) continue;
+
+    for (const digits of phones) {
+      const member = lookupMemberByPhone(digits);
+      if (member) {
+        addLink(matchedHousehold, member);
+      } else {
+        unmatchedPhones++;
+      }
+    }
+    for (const handle of handles) {
+      const member = memberByHandle.get(handle);
+      if (member) {
+        addLink(matchedHousehold, member);
+      }
+    }
+  }
+
+  // Fallback pass: exact non-numeric display name match for households still unlinked
+  for (const h of householdEntries) {
+    if ((countByHouseholdNorm.get(h.norm) ?? 0) > 0) continue;
+    const candidates = params.members.filter((m) => {
+      if (assignedMemberIds.has(m.id)) return false;
+      const d = m.displayName.trim();
+      if (!d || /^\+?[\d\s\-().]+$/.test(d)) return false;
+      return normalizeHouseholdName(d) === h.norm;
+    });
+    if (candidates.length === 1) {
+      addLink(h.label, candidates[0]!);
+    }
+  }
+
+  return { links, unmatchedPhones };
+}
 
 export class BotOrchestrator {
   readonly census: CensusService;
@@ -3087,6 +3296,19 @@ export class BotOrchestrator {
           }
         }
 
+        // Auto-link matched group members to their imported households (preserves history & zero duplicate shifts)
+        for (const link of pendingAction.memberLinks ?? []) {
+          const hh = resolvedByNorm.get(normalizeHouseholdName(link.householdLabel));
+          if (!hh) continue;
+          await this.repo.assignMemberToHousehold({
+            memberId: link.memberId,
+            householdId: hh.id,
+            participates: true,
+            isPrimaryContact: link.isPrimaryContact,
+            censusStatus: "confirmed",
+          });
+        }
+
         if (calendar.rules.length > 0) {
           await this.repo.replaceMunicipalSchedule(
             group.id,
@@ -3179,6 +3401,15 @@ export class BotOrchestrator {
             : {}),
         });
 
+        const contactsByHh = await this.repo.getHouseholdContactsForGroup(group.id);
+        let linkedHouseholdsCount = 0;
+        for (const hh of importedHouseholds) {
+          if ((contactsByHh.get(hh.id)?.length ?? 0) > 0) {
+            linkedHouseholdsCount++;
+          }
+        }
+        const externalHouseholdsCount = importedHouseholds.length - linkedHouseholdsCount;
+
         const { webUrl, icsUrl } = await this.getCalendarUrls(group, now);
         const rangeInfo =
           finalShifts.length > 0
@@ -3189,6 +3420,7 @@ export class BotOrchestrator {
           `🎉 *Calendario esistente importato per ${group.name}!*\n\n` +
           (nextMunicipality ? `🏛️ Comune: *${nextMunicipality}*\n` : "") +
           `🏠 Nuclei attivi in ordine (*${importedHouseholds.length}*): ${importedHouseholds.map((h) => h.label).join(", ")}\n` +
+          `🔗 Nuclei collegati nel gruppo: *${linkedHouseholdsCount}* · Esterni: *${externalHouseholdsCount}*\n` +
           `📅 Turni salvati: *${finalShifts.length}* (${rangeInfo})\n\n` +
           `🌐 *Calendario Web / Stampa PDF:* ${webUrl}\n` +
           `📲 *Abbonamento Google/Apple Calendar (.ics):* ${icsUrl}\n\n` +
@@ -3673,19 +3905,56 @@ export class BotOrchestrator {
       );
     }
 
-    const existingHouseholds = await this.repo.listHouseholds(group.id);
+    const [existingHouseholds, groupMembers] = await Promise.all([
+      this.repo.listHouseholds(group.id),
+      this.repo.listMembers(group.id),
+    ]);
+    const { links: memberLinks, unmatchedPhones } = extractHouseholdMemberLinksFromText({
+      text: trimmed,
+      households: extracted.households,
+      members: groupMembers,
+    });
+    const linksCountByNorm = new Map<string, number>();
+    for (const link of memberLinks) {
+      const n = normalizeHouseholdName(link.householdLabel);
+      linksCountByNorm.set(n, (linksCountByNorm.get(n) ?? 0) + 1);
+    }
+    const existingLinkedByHouseholdId = new Map<string, number>();
+    for (const m of groupMembers) {
+      if (m.householdId && m.participates !== false && m.censusStatus !== "exempt") {
+        existingLinkedByHouseholdId.set(
+          m.householdId,
+          (existingLinkedByHouseholdId.get(m.householdId) ?? 0) + 1
+        );
+      }
+    }
+
     const existingByNorm = new Map(
       existingHouseholds.map((h) => [normalizeHouseholdName(h.label), h])
     );
     const importedNorms = new Set(extracted.households.map(normalizeHouseholdName));
 
     const householdLines = extracted.households.map((label, idx) => {
-      const match = existingByNorm.get(normalizeHouseholdName(label));
-      const badge = match
-        ? match.participates
-          ? ""
-          : " _(riattivato)_"
-        : " _(nuovo, esterno al gruppo)_";
+      const norm = normalizeHouseholdName(label);
+      const match = existingByNorm.get(norm);
+      const matchedCount = linksCountByNorm.get(norm) ?? 0;
+      const existingLinked = match ? (existingLinkedByHouseholdId.get(match.id) ?? 0) : 0;
+      let badge: string;
+      if (matchedCount > 1) {
+        badge = ` _(collegati ${matchedCount} membri del gruppo ✅)_`;
+      } else if (matchedCount === 1) {
+        badge = " _(collegato al gruppo ✅)_";
+      } else if (match && existingLinked > 0) {
+        badge = match.participates
+          ? " _(già collegato al gruppo ✅)_"
+          : " _(riattivato, collegato al gruppo ✅)_";
+      } else if (match) {
+        badge = match.participates
+          ? " _(esterno al gruppo)_"
+          : " _(riattivato, esterno al gruppo)_";
+      } else {
+        badge = " _(nuovo, esterno al gruppo)_";
+      }
       return `${idx + 1}. *${label}*${badge}`;
     });
 
@@ -3695,6 +3964,10 @@ export class BotOrchestrator {
     const removedNote =
       removedActive.length > 0
         ? `\n\nℹ️ Verranno disattivati dalla rotazione (storico intatto): ${removedActive.map((h) => `*${h.label}*`).join(", ")}`
+        : "";
+    const unmatchedNote =
+      unmatchedPhones > 0
+        ? `\n\n⚠️ *${unmatchedPhones}* numero/i indicato/i non corrisponde ai membri attuali del gruppo: i relativi nuclei resteranno esterni.`
         : "";
 
     const previewItems: string[] = [];
@@ -3730,6 +4003,7 @@ export class BotOrchestrator {
     const pending: PendingAction = {
       type: "import_calendar",
       calendar: extracted,
+      ...(memberLinks.length > 0 ? { memberLinks } : {}),
       requestedBy: senderName,
       requestedByUserId: senderId,
       createdAtIso: now.toISOString(),
@@ -3760,6 +4034,7 @@ export class BotOrchestrator {
       `🏠 *Nuclei nell'ordine di rotazione (${extracted.households.length}):*\n` +
       householdLines.join("\n") +
       removedNote +
+      unmatchedNote +
       `\n\n📅 *Assegnazioni:* ${shiftSummaryText} (${rangeLine})\n` +
       `🗂️ ${rulesNote}` +
       previewBlock +

@@ -13,6 +13,13 @@ export type CollectionFrequency = "weekly" | "biweekly_even" | "biweekly_odd";
 export type ShiftStatus = "scheduled" | "completed" | "skipped";
 export type SwapStatus = "pending" | "accepted" | "rejected" | "expired";
 
+export interface ImportCalendarMemberLink {
+  householdLabel: string;
+  memberId: string;
+  displayName: string;
+  isPrimaryContact: boolean;
+}
+
 export type PendingAction =
   | {
       type: "update_regulation";
@@ -66,6 +73,7 @@ export type PendingAction =
   | {
       type: "import_calendar";
       calendar: ExtractedExistingCalendar;
+      memberLinks?: ImportCalendarMemberLink[];
       requestedBy: string;
       requestedByUserId?: string;
       createdAtIso: string;

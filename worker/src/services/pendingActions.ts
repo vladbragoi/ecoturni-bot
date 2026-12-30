@@ -3,7 +3,11 @@
  * and requester authorization checks for sensitive actions.
  */
 
-import type { CondoGroup, PendingAction } from "../types/domain.js";
+import type {
+  CondoGroup,
+  ImportCalendarMemberLink,
+  PendingAction,
+} from "../types/domain.js";
 import { validateExistingCalendar } from "../types/validators.js";
 
 /** Default 30-minute expiration window so stale destructive actions never linger forever. */
@@ -139,9 +143,30 @@ export function parsePendingAction(raw: string | null): PendingAction | null {
       typeof parsed.requestedBy === "string" &&
       typeof parsed.createdAtIso === "string"
     ) {
+      const memberLinks: ImportCalendarMemberLink[] = [];
+      if (Array.isArray(parsed.memberLinks)) {
+        for (const item of parsed.memberLinks.slice(0, 200)) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+          const ml = item as Record<string, unknown>;
+          const householdLabel =
+            typeof ml.householdLabel === "string" ? ml.householdLabel.trim() : "";
+          const memberId = typeof ml.memberId === "string" ? ml.memberId.trim() : "";
+          const displayName =
+            typeof ml.displayName === "string" ? ml.displayName.trim() : "";
+          if (!householdLabel || !memberId || !displayName) continue;
+          memberLinks.push({
+            householdLabel,
+            memberId,
+            displayName,
+            isPrimaryContact:
+              typeof ml.isPrimaryContact === "boolean" ? ml.isPrimaryContact : true,
+          });
+        }
+      }
       return {
         type: "import_calendar",
         calendar: validateExistingCalendar(parsed.calendar),
+        ...(memberLinks.length > 0 ? { memberLinks } : {}),
         requestedBy: parsed.requestedBy,
         requestedByUserId:
           typeof parsed.requestedByUserId === "string"
