@@ -106,6 +106,15 @@ export interface CondoGroup {
   wasteRulesText: string | null;
   wasteRulesSummary: string | null;
   lastReminderDate: string | null;
+  remindersMuted?: boolean;
+}
+
+export interface AdminSilentStaging {
+  channel: string;
+  adminUserId: string;
+  targetGroupId: string | null;
+  armedSilentJoin: boolean;
+  expiresAt: string;
 }
 
 export interface Household {

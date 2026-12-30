@@ -3,6 +3,7 @@
  */
 
 import type {
+  AdminSilentStaging,
   CensusStatus,
   CollectionFrequency,
   CollectionRule,
@@ -320,6 +321,7 @@ function mapGroup(row: Record<string, unknown>): CondoGroup {
     wasteRulesText: row.waste_rules_text ? String(row.waste_rules_text) : null,
     wasteRulesSummary: row.waste_rules_summary ? String(row.waste_rules_summary) : null,
     lastReminderDate: row.last_reminder_date ? String(row.last_reminder_date) : null,
+    remindersMuted: Number(row.reminders_muted ?? 0) === 1,
   };
 }
 
@@ -364,6 +366,8 @@ export class CondoRepository {
     name: string;
     timezone: string;
     reminderTime: string;
+    initialOnboardingState?: OnboardingState;
+    remindersMuted?: boolean;
   }): Promise<{ group: CondoGroup; created: boolean }> {
     const existing = await this.getGroupByExternalChat(
       params.channel,
@@ -385,8 +389,8 @@ export class CondoRepository {
     const publicToken = randomToken(16);
     const res = await this.db
       .prepare(
-        `INSERT OR IGNORE INTO groups (id, channel, external_chat_id, name, public_token, timezone, reminder_time)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
+        `INSERT OR IGNORE INTO groups (id, channel, external_chat_id, name, public_token, timezone, reminder_time, onboarding_state, reminders_muted)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .bind(
         id,
@@ -395,7 +399,9 @@ export class CondoRepository {
         params.name || "Condominio",
         publicToken,
         params.timezone,
-        params.reminderTime
+        params.reminderTime,
+        params.initialOnboardingState ?? "census_in_progress",
+        params.remindersMuted ? 1 : 0
       )
       .run();
 
@@ -491,6 +497,7 @@ export class CondoRepository {
       wasteRulesText?: string | null;
       wasteRulesSummary?: string | null;
       lastReminderDate?: string | null;
+      remindersMuted?: boolean;
     }
   ): Promise<void> {
     const fields: string[] = [];
@@ -526,6 +533,10 @@ export class CondoRepository {
     if (patch.lastReminderDate !== undefined) {
       fields.push("last_reminder_date = ?");
       values.push(patch.lastReminderDate);
+    }
+    if (patch.remindersMuted !== undefined) {
+      fields.push("reminders_muted = ?");
+      values.push(patch.remindersMuted ? 1 : 0);
     }
     if (fields.length === 0) return;
 
@@ -1995,5 +2006,93 @@ export class CondoRepository {
       .bind(`-${days} days`)
       .run();
     return res.meta?.changes ?? 0;
+  }
+
+  // --- ADMIN SILENT STAGING ---
+
+  async upsertAdminSilentStaging(params: {
+    channel: string;
+    adminUserId: string;
+    targetGroupId: string | null;
+    armedSilentJoin: boolean;
+    expiresAtIso: string;
+  }): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO admin_silent_staging (channel, admin_user_id, target_group_id, armed_silent_join, expires_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, datetime('now'))
+         ON CONFLICT(channel, admin_user_id) DO UPDATE SET
+           target_group_id = excluded.target_group_id,
+           armed_silent_join = excluded.armed_silent_join,
+           expires_at = excluded.expires_at,
+           updated_at = datetime('now')`
+      )
+      .bind(
+        params.channel,
+        params.adminUserId,
+        params.targetGroupId,
+        params.armedSilentJoin ? 1 : 0,
+        params.expiresAtIso
+      )
+      .run();
+  }
+
+  async getActiveAdminSilentStaging(
+    channel: string,
+    adminUserId: string,
+    nowIso: string
+  ): Promise<AdminSilentStaging | null> {
+    const row = await this.db
+      .prepare(
+        `SELECT channel, admin_user_id, target_group_id, armed_silent_join, expires_at
+         FROM admin_silent_staging
+         WHERE channel = ? AND admin_user_id = ? AND expires_at > ?`
+      )
+      .bind(channel, adminUserId, nowIso)
+      .first<Record<string, unknown>>();
+    if (!row) return null;
+    return {
+      channel: String(row.channel),
+      adminUserId: String(row.admin_user_id),
+      targetGroupId: row.target_group_id ? String(row.target_group_id) : null,
+      armedSilentJoin: Number(row.armed_silent_join) === 1,
+      expiresAt: String(row.expires_at),
+    };
+  }
+
+  async findArmedSilentJoinStaging(
+    channel: string,
+    candidateUserIds: string[],
+    nowIso: string
+  ): Promise<AdminSilentStaging | null> {
+    const { results } = await this.db
+      .prepare(
+        `SELECT channel, admin_user_id, target_group_id, armed_silent_join, expires_at
+         FROM admin_silent_staging
+         WHERE channel = ? AND armed_silent_join = 1 AND expires_at > ?
+         ORDER BY updated_at DESC`
+      )
+      .bind(channel, nowIso)
+      .all<Record<string, unknown>>();
+    const rows = results ?? [];
+    if (rows.length === 0) return null;
+
+    const candidateSet = new Set(candidateUserIds);
+    const matched =
+      rows.find((r) => candidateSet.has(String(r.admin_user_id))) ?? rows[0]!;
+    return {
+      channel: String(matched.channel),
+      adminUserId: String(matched.admin_user_id),
+      targetGroupId: matched.target_group_id ? String(matched.target_group_id) : null,
+      armedSilentJoin: Number(matched.armed_silent_join) === 1,
+      expiresAt: String(matched.expires_at),
+    };
+  }
+
+  async clearAdminSilentStaging(channel: string, adminUserId: string): Promise<void> {
+    await this.db
+      .prepare("DELETE FROM admin_silent_staging WHERE channel = ? AND admin_user_id = ?")
+      .bind(channel, adminUserId)
+      .run();
   }
 }

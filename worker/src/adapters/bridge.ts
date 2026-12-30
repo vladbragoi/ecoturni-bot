@@ -25,6 +25,14 @@ export interface BridgePairingSnapshot {
   lastError?: string;
 }
 
+export interface BridgeGroupJoinResult {
+  ok: boolean;
+  chatId: string;
+  chatName: string;
+  alreadyJoined: boolean;
+  participants: GroupParticipant[];
+}
+
 export type BridgeCallResult<T> =
   | { ok: true; data: T }
   | { ok: false; status: number; error: string };
@@ -177,6 +185,16 @@ export class HttpBridgeAdapter implements ChannelAdapter {
       { chatId }
     );
     return res?.participants ?? [];
+  }
+
+  async joinGroupWithInviteLink(
+    inviteLink: string
+  ): Promise<BridgeCallResult<BridgeGroupJoinResult>> {
+    return this.postJsonDetailed<BridgeGroupJoinResult>(
+      "/api/group-join-link",
+      { inviteLink },
+      25_000
+    );
   }
 
   async getPairingStatus(): Promise<BridgeCallResult<BridgePairingSnapshot>> {

@@ -262,3 +262,90 @@ func TestHTTPTypingAndEditEndpoints(t *testing.T) {
 		t.Fatalf("expected 503 when client nil on /api/edit, got %d", rec.Code)
 	}
 }
+
+func TestExtractWhatsAppInviteCode(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+		ok   bool
+	}{
+		{"https://chat.whatsapp.com/AbCdEfGhIjKlMnOpQrStUv", "AbCdEfGhIjKlMnOpQrStUv", true},
+		{"http://chat.whatsapp.com/AbCdEfGhIjKlMnOpQrStUv?mode=ac_t", "AbCdEfGhIjKlMnOpQrStUv", true},
+		{"chat.whatsapp.com/AbCdEfGhIjKlMnOpQrStUv/", "AbCdEfGhIjKlMnOpQrStUv", true},
+		{"AbCdEfGhIjKlMnOpQrStUv", "AbCdEfGhIjKlMnOpQrStUv", true},
+		{"https://example.com/AbCdEfGhIjKlMnOpQrStUv", "", false},
+		{"https://chat.whatsapp.com/short", "", false},
+		{"", "", false},
+		{"https://chat.whatsapp.com/AbCdEfGhIjKlMnOpQrStUv/extra", "", false},
+	}
+	for _, tc := range cases {
+		got, err := extractWhatsAppInviteCode(tc.raw)
+		if tc.ok && err != nil {
+			t.Fatalf("expected %q to succeed, got err=%v", tc.raw, err)
+		}
+		if !tc.ok && err == nil {
+			t.Fatalf("expected %q to fail, got %q", tc.raw, got)
+		}
+		if tc.ok && got != tc.want {
+			t.Fatalf("for %q expected %q, got %q", tc.raw, tc.want, got)
+		}
+	}
+}
+
+func TestSilentJoinSuppression(t *testing.T) {
+	b := &Bridge{}
+	target, _ := types.ParseJID("120363000000000001@g.us")
+	other, _ := types.ParseJID("120363000000000002@g.us")
+
+	b.markSilentJoin(target)
+	if !b.isSilentJoinSuppressed(target) {
+		t.Fatalf("expected target group JID to be suppressed")
+	}
+	if b.isSilentJoinSuppressed(other) {
+		t.Fatalf("expected other group JID NOT to be suppressed")
+	}
+}
+
+func TestHTTPGroupJoinLinkEndpoint(t *testing.T) {
+	b := &Bridge{cfg: Config{SharedSecret: "test-secret"}}
+	srv := b.buildHTTPServer()
+
+	signPost := func(path string, body []byte) *http.Request {
+		ts := time.Now().Unix()
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-EcoTurni-Timestamp", strconv.FormatInt(ts, 10))
+		req.Header.Set("X-EcoTurni-Signature-V2", SignPayloadV2("test-secret", ts, http.MethodPost, path, body))
+		return req
+	}
+
+	// GET -> 405
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/group-join-link", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for GET /api/group-join-link, got %d", rec.Code)
+	}
+
+	// Bad HMAC -> 401
+	bad := httptest.NewRequest(http.MethodPost, "/api/group-join-link", bytes.NewReader([]byte(`{"inviteLink":"https://chat.whatsapp.com/AbCdEfGhIjKlMnOpQrStUv"}`)))
+	bad.Header.Set("X-EcoTurni-Signature", "sha256=deadbeef")
+	rec = httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, bad)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for bad HMAC /api/group-join-link, got %d", rec.Code)
+	}
+
+	// Invalid invite link -> 400
+	rec = httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, signPost("/api/group-join-link", []byte(`{"inviteLink":"https://evil.example/abc"}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid invite link, got %d", rec.Code)
+	}
+
+	// Valid invite link with nil client -> 503
+	rec = httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, signPost("/api/group-join-link", []byte(`{"inviteLink":"https://chat.whatsapp.com/AbCdEfGhIjKlMnOpQrStUv"}`)))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when client nil on /api/group-join-link, got %d", rec.Code)
+	}
+}

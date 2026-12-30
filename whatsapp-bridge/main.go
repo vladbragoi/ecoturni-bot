@@ -44,8 +44,10 @@ const (
 )
 
 var (
-	confirmCancelRE = regexp.MustCompile(`(?i)^(confermo|si confermo|sì confermo|ok confermo|procedi|annulla|no annulla|annullo)$`)
-	pdfCaptionRE    = regexp.MustCompile(`(?i)(calendario|raccolta|comune|volantino|bidon|regolamento|dizionario|importa|turnazione)`)
+	confirmCancelRE    = regexp.MustCompile(`(?i)^(confermo|si confermo|sì confermo|ok confermo|procedi|annulla|no annulla|annullo)$`)
+	pdfCaptionRE       = regexp.MustCompile(`(?i)(calendario|raccolta|comune|volantino|bidon|regolamento|dizionario|importa|turnazione)`)
+	waInviteCodeRE     = regexp.MustCompile(`^[A-Za-z0-9_-]{16,40}$`)
+	waInviteNotFoundRE = regexp.MustCompile(`(?i)(404|410|gone|not-authorized|expired|revoked|item-not-found)`)
 )
 
 type Config struct {
@@ -116,8 +118,10 @@ type Bridge struct {
 	webhookSem chan struct{}
 	wg         sync.WaitGroup
 	pairMu     sync.Mutex
-	pairOpMu   sync.Mutex
-	pairing    pairingState
+	pairOpMu           sync.Mutex
+	pairing            pairingState
+	silentJoinMu       sync.Mutex
+	silentJoinSuppress map[string]time.Time
 }
 
 func loadConfig() Config {
@@ -340,6 +344,10 @@ func (b *Bridge) handleWhatsAppEvent(rawEvt any) {
 		})
 
 	case *events.JoinedGroup:
+		if b.isSilentJoinSuppressed(evt.JID) {
+			log.Printf("[bridge] suppressed group_joined webhook for silent invite join")
+			return
+		}
 		groupInfo, err := b.client.GetGroupInfo(context.Background(), evt.JID)
 		if err != nil {
 			log.Printf("[bridge] failed reading joined group info: %v", err)
@@ -784,6 +792,81 @@ func (b *Bridge) buildHTTPServer() *http.Server {
 		})
 	})
 
+	mux.HandleFunc("/api/group-join-link", func(w http.ResponseWriter, r *http.Request) {
+		body, ok := b.verifyRequest(w, r)
+		if !ok {
+			return
+		}
+		var req struct {
+			InviteLink string `json:"inviteLink"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil {
+			http.Error(w, "bad_request", http.StatusBadRequest)
+			return
+		}
+		code, err := extractWhatsAppInviteCode(req.InviteLink)
+		if err != nil {
+			http.Error(w, "invalid_invite_link", http.StatusBadRequest)
+			return
+		}
+		if b.client == nil || !b.client.IsConnected() {
+			http.Error(w, "bridge_not_ready", http.StatusServiceUnavailable)
+			return
+		}
+
+		ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+		defer cancel()
+
+		previewInfo, previewErr := b.client.GetGroupInfoFromLink(ctx, code)
+		if previewErr == nil && previewInfo != nil {
+			b.markSilentJoin(previewInfo.JID)
+		}
+
+		joinedJID, joinErr := b.client.JoinGroupWithLink(ctx, code)
+		alreadyJoined := false
+		if joinErr != nil {
+			if previewErr == nil && previewInfo != nil {
+				if info, infoErr := b.client.GetGroupInfo(ctx, previewInfo.JID); infoErr == nil && info != nil {
+					joinedJID = previewInfo.JID
+					alreadyJoined = true
+					joinErr = nil
+					previewInfo = info
+				}
+			}
+			if joinErr != nil {
+				if waInviteNotFoundRE.MatchString(joinErr.Error()) {
+					http.Error(w, "invite_invalid_or_expired", http.StatusNotFound)
+					return
+				}
+				log.Printf("[bridge] group-join-link failed")
+				http.Error(w, "group_join_failed", http.StatusBadGateway)
+				return
+			}
+		}
+
+		b.markSilentJoin(joinedJID)
+		info, infoErr := b.client.GetGroupInfo(ctx, joinedJID)
+		if infoErr != nil || info == nil {
+			info = previewInfo
+		}
+
+		chatName := ""
+		participants := []GroupParticipant{}
+		if info != nil {
+			chatName = info.Name
+			participants = b.extractParticipants(info)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":            true,
+			"chatId":        joinedJID.ToNonAD().String(),
+			"chatName":      chatName,
+			"alreadyJoined": alreadyJoined,
+			"participants":  participants,
+		})
+	})
+
 	mux.HandleFunc("/api/pairing/status", func(w http.ResponseWriter, r *http.Request) {
 		if _, ok := b.verifyRequest(w, r); !ok {
 			return
@@ -971,4 +1054,65 @@ func main() {
 	case <-time.After(5 * time.Second):
 		log.Println("[bridge] timed out waiting for outbound webhooks")
 	}
+}
+
+func (b *Bridge) markSilentJoin(jid types.JID) {
+	key := jid.ToNonAD().String()
+	now := time.Now()
+	b.silentJoinMu.Lock()
+	defer b.silentJoinMu.Unlock()
+	if b.silentJoinSuppress == nil {
+		b.silentJoinSuppress = make(map[string]time.Time)
+	}
+	for k, exp := range b.silentJoinSuppress {
+		if !now.Before(exp) {
+			delete(b.silentJoinSuppress, k)
+		}
+	}
+	b.silentJoinSuppress[key] = now.Add(2 * time.Minute)
+}
+
+func (b *Bridge) isSilentJoinSuppressed(jid types.JID) bool {
+	key := jid.ToNonAD().String()
+	now := time.Now()
+	b.silentJoinMu.Lock()
+	defer b.silentJoinMu.Unlock()
+	if b.silentJoinSuppress == nil {
+		return false
+	}
+	exp, ok := b.silentJoinSuppress[key]
+	if !ok {
+		return false
+	}
+	if !now.Before(exp) {
+		delete(b.silentJoinSuppress, key)
+		return false
+	}
+	return true
+}
+
+func extractWhatsAppInviteCode(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", errors.New("empty invite link")
+	}
+	lower := strings.ToLower(s)
+	switch {
+	case strings.HasPrefix(lower, "https://chat.whatsapp.com/"):
+		s = s[len("https://chat.whatsapp.com/"):]
+	case strings.HasPrefix(lower, "http://chat.whatsapp.com/"):
+		s = s[len("http://chat.whatsapp.com/"):]
+	case strings.HasPrefix(lower, "chat.whatsapp.com/"):
+		s = s[len("chat.whatsapp.com/"):]
+	case strings.Contains(lower, "://"):
+		return "", errors.New("unsupported invite host")
+	}
+	if idx := strings.IndexAny(s, "?#"); idx >= 0 {
+		s = s[:idx]
+	}
+	s = strings.TrimRight(s, "/")
+	if !waInviteCodeRE.MatchString(s) {
+		return "", errors.New("invalid invite code")
+	}
+	return s, nil
 }

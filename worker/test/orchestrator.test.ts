@@ -6,6 +6,8 @@ import {
   extractStreetSearchTerms,
 } from "../src/db/repository.js";
 import type { LLMClient } from "../src/llm/router.js";
+import type { HttpBridgeAdapter } from "../src/adapters/bridge.js";
+import { AdminAuthService } from "../src/services/adminAuth.js";
 import { AnalyticsService } from "../src/services/analytics.js";
 import { BotOrchestrator } from "../src/services/orchestrator.js";
 import type { ChannelAdapter, GroupParticipant, OutgoingMessage } from "../src/types/channel.js";
@@ -5130,5 +5132,333 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     });
     expect(directReplies.at(-1)).toContain("Polistirolo");
     expect(directReplies.at(-1)).not.toContain("Dimmi pure");
+  });
+
+  it("supports admin-only silent group onboarding for WhatsApp invite links, Telegram armed join, mute gating, and unmute", async () => {
+    const localDb = createInMemoryD1();
+    const localRepo = new CondoRepository(localDb);
+    const analytics = new AnalyticsService(localDb, "silent-test-salt");
+    const adminAuth = new AdminAuthService(localDb, {
+      publicBaseUrl: "https://ecoturni.example.com",
+      sessionSecret: "silent-session-secret",
+      analyticsSalt: "silent-test-salt",
+      allowlist: {
+        telegramUserIds: ["999000111"],
+        telegramUsernames: [],
+        whatsappNumbers: ["390001112222"],
+      },
+    });
+
+    const joinCalls: string[] = [];
+    const mockBridge = {
+      async joinGroupWithInviteLink(inviteLink: string) {
+        joinCalls.push(inviteLink);
+        return {
+          ok: true as const,
+          data: {
+            ok: true,
+            chatId: "120363000000000099@g.us",
+            chatName: "Condominio Silenzioso",
+            alreadyJoined: false,
+            participants: [
+              { externalUserId: "390001112222@s.whatsapp.net", displayName: "Admin" },
+              { externalUserId: "390001113333@s.whatsapp.net", displayName: "Vicino" },
+            ],
+          },
+        };
+      },
+    } as unknown as HttpBridgeAdapter;
+
+    const mockLlm: LLMClient = {
+      isConfigured: true,
+      async parseCensusReply() { throw new Error("unused"); },
+      async extractMunicipalSchedule() { throw new Error("unused"); },
+      async extractExistingCalendar() {
+        return {
+          municipality: "Verona",
+          households: ["Famiglia Alpha", "Famiglia Beta"],
+          rules: [{ weekday: 0, binName: "Umido", frequency: "weekly", notes: null }],
+          holidays: [],
+          explicitShifts: [
+            { shiftDate: "2026-12-30", binName: "Umido", householdLabel: "Famiglia Alpha", note: null },
+          ],
+          weeklyAssignments: [],
+        };
+      },
+      async extractWasteRegulation() { throw new Error("unused"); },
+      async summarizeWasteRegulation() { return "summary"; },
+      async classifyWasteItem() { return "♻️ *Risposta test*"; },
+      async parseUserIntent() {
+        return {
+          intent: "unknown",
+          targetHouseholdHint: null,
+          wasteItemQuery: null,
+          binFilter: null,
+          targetDateIso: null,
+          municipalityName: null,
+          regulationText: null,
+          conversationalReply: null,
+        };
+      },
+    };
+
+    const waAdapter = new MockAdapter();
+    const tgGroupMsgs: OutgoingMessage[] = [];
+    const tgDms: Array<{ userId: string; text: string }> = [];
+    const tgAdapter: ChannelAdapter = {
+      channel: "telegram",
+      async sendMessage(msg) {
+        tgGroupMsgs.push(msg);
+        return true;
+      },
+      async sendDirectMessage(userId, text) {
+        tgDms.push({ userId, text });
+        return true;
+      },
+      async fetchGroupParticipants() { return []; },
+    };
+
+    const orch = new BotOrchestrator(
+      localRepo,
+      mockLlm,
+      {
+        defaultTimezone: "Europe/Rome",
+        defaultReminderTime: "09:00",
+        publicBaseUrl: "https://ecoturni.example.com",
+        censusDmsPerTick: 2,
+      },
+      analytics,
+      adminAuth,
+      mockBridge
+    );
+    const now = new Date("2026-12-30T10:00:00.000Z");
+
+    // 1. Non-admin cannot run /silenzioso or /attiva
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "s-na-1",
+        chatId: "390009998888@s.whatsapp.net",
+        isGroup: false,
+        senderId: "390009998888@s.whatsapp.net",
+        senderName: "Estraneo",
+        text: "/silenzioso https://chat.whatsapp.com/AbCdEfGhIjKlMnOpQrStUv",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      waAdapter,
+      now
+    );
+    expect(waAdapter.directMessages.at(-1)?.text).toContain("Accesso non autorizzato");
+    expect(joinCalls).toHaveLength(0);
+
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "s-na-2",
+        chatId: "390009998888@s.whatsapp.net",
+        isGroup: false,
+        senderId: "390009998888@s.whatsapp.net",
+        senderName: "Estraneo",
+        text: "/attiva",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      waAdapter,
+      now
+    );
+    expect(waAdapter.directMessages.at(-1)?.text).toContain("Accesso non autorizzato");
+
+    // 2. Admin pastes WhatsApp invite link in DM -> silent join, muted group, 0 messages to group
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "s-wa-join",
+        chatId: "390001112222@s.whatsapp.net",
+        isGroup: false,
+        senderId: "390001112222@s.whatsapp.net",
+        senderName: "Admin",
+        text: "https://chat.whatsapp.com/AbCdEfGhIjKlMnOpQrStUv",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      waAdapter,
+      now
+    );
+    expect(joinCalls).toEqual(["https://chat.whatsapp.com/AbCdEfGhIjKlMnOpQrStUv"]);
+    expect(waAdapter.groupMessages).toHaveLength(0);
+    expect(waAdapter.directMessages.at(-1)?.text).toContain("Condominio Silenzioso");
+
+    const waGroup = await localRepo.getGroupByExternalChat(
+      "whatsapp",
+      "120363000000000099@g.us"
+    );
+    expect(waGroup).not.toBeNull();
+    expect(waGroup?.remindersMuted).toBe(true);
+    expect(waGroup?.onboardingState).toBe("active");
+    const waMembers = await localRepo.listMembers(waGroup!.id);
+    expect(waMembers).toHaveLength(2);
+
+    // 3. Admin sends calendar text in DM & confirms -> imports silently with ZERO messages to group
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "s-wa-import",
+        chatId: "390001112222@s.whatsapp.net",
+        isGroup: false,
+        senderId: "390001112222@s.whatsapp.net",
+        senderName: "Admin",
+        text: "/importa\n30/12 Umido - Famiglia Alpha",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      waAdapter,
+      now
+    );
+    expect(waAdapter.directMessages.at(-1)?.text).toContain("Conferma importazione calendario");
+    expect(waAdapter.groupMessages).toHaveLength(0);
+
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "s-wa-confirm",
+        chatId: "390001112222@s.whatsapp.net",
+        isGroup: false,
+        senderId: "390001112222@s.whatsapp.net",
+        senderName: "Admin",
+        text: "confermo",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      waAdapter,
+      now
+    );
+    expect(waAdapter.directMessages.at(-1)?.text).toContain("Calendario esistente importato");
+    expect(waAdapter.directMessages.at(-1)?.text).toContain("modalità silenziosa");
+    expect(waAdapter.directMessages.at(-1)?.text).toContain("https://ecoturni.example.com/c/");
+    expect(waAdapter.groupMessages).toHaveLength(0);
+
+    // 4. While muted: cron sends 0 reminders, normal member mentions produce 0 replies
+    const cronMuted = await orch.runScheduledTick(
+      (ch) => (ch === "whatsapp" ? waAdapter : tgAdapter),
+      now
+    );
+    expect(cronMuted.remindersSent).toBe(0);
+    expect(waAdapter.groupMessages).toHaveLength(0);
+
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "s-wa-member-mention",
+        chatId: "120363000000000099@g.us",
+        isGroup: true,
+        senderId: "390001113333@s.whatsapp.net",
+        senderName: "Vicino",
+        text: "/oggi",
+        isMentioningBot: true,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      waAdapter,
+      now
+    );
+    expect(waAdapter.groupMessages).toHaveLength(0);
+
+    // 5. Telegram armed silent join via t.me/+ link
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "s-tg-arm",
+        chatId: "999000111",
+        isGroup: false,
+        senderId: "999000111",
+        senderName: "Admin TG",
+        text: "https://t.me/+AbCdEfGh123456",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      tgAdapter,
+      now
+    );
+    expect(tgDms.at(-1)?.text).toContain("armato la modalità silenziosa");
+
+    await orch.handleEvent(
+      {
+        type: "group_joined",
+        channel: "telegram",
+        eventId: "s-tg-join",
+        chatId: "-100999888777",
+        chatName: "Scala B Silenziosa",
+        participants: [{ externalUserId: "999000111", displayName: "Admin TG" }],
+        timestampIso: now.toISOString(),
+      },
+      tgAdapter,
+      now
+    );
+    expect(tgGroupMsgs).toHaveLength(0);
+    expect(tgDms.at(-1)?.text).toContain("Scala B Silenziosa");
+    const tgGroup = await localRepo.getGroupByExternalChat("telegram", "-100999888777");
+    expect(tgGroup?.remindersMuted).toBe(true);
+    expect(tgGroup?.onboardingState).toBe("active");
+
+    // 6. Admin runs /attiva 1 in WA DM -> unmutes WhatsApp group; cron & mentions now work
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "s-wa-unmute",
+        chatId: "390001112222@s.whatsapp.net",
+        isGroup: false,
+        senderId: "390001112222@s.whatsapp.net",
+        senderName: "Admin",
+        text: "/attiva 1",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      waAdapter,
+      now
+    );
+    expect((await localRepo.getGroupById(waGroup!.id))?.remindersMuted).toBe(false);
+
+    const cronAfter = await orch.runScheduledTick(
+      (ch) => (ch === "whatsapp" ? waAdapter : tgAdapter),
+      now
+    );
+    expect(cronAfter.remindersSent).toBe(1);
+    expect(waAdapter.groupMessages).toHaveLength(1);
+
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "s-wa-oggi",
+        chatId: "120363000000000099@g.us",
+        isGroup: true,
+        senderId: "390001113333@s.whatsapp.net",
+        senderName: "Vicino",
+        text: "/oggi",
+        isMentioningBot: true,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      waAdapter,
+      now
+    );
+    expect(waAdapter.groupMessages).toHaveLength(2);
+    expect(waAdapter.groupMessages.at(-1)?.text).toContain("Umido");
   });
 });

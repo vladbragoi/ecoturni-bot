@@ -10,6 +10,7 @@ describe("D1 Migrations Clean Apply & Schema Hardening", () => {
       .sort();
     expect(migrations[0]).toBe("0001_initial.sql");
     expect(migrations).toContain("0011_hardening_and_indexes.sql");
+    expect(migrations).toContain("0012_silent_group_staging.sql");
 
     const { sqlite } = createTestD1();
 
@@ -22,6 +23,7 @@ describe("D1 Migrations Clean Apply & Schema Hardening", () => {
     expect(tableNames.has("admin_sessions")).toBe(true);
     expect(tableNames.has("municipal_regulations")).toBe(true);
     expect(tableNames.has("municipal_street_schedules")).toBe(true);
+    expect(tableNames.has("admin_silent_staging")).toBe(true);
 
     const indexes = sqlite
       .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
@@ -33,6 +35,14 @@ describe("D1 Migrations Clean Apply & Schema Hardening", () => {
     expect(indexNames.has("idx_members_household")).toBe(true);
     expect(indexNames.has("idx_shifts_date")).toBe(true);
     expect(indexNames.has("idx_shifts_household_date")).toBe(true);
+    expect(indexNames.has("idx_admin_silent_staging_armed")).toBe(true);
+
+    const groupCols = sqlite
+      .prepare("PRAGMA table_info(groups)")
+      .all() as Array<{ name: string; dflt_value: string | null }>;
+    const mutedCol = groupCols.find((c) => c.name === "reminders_muted");
+    expect(mutedCol).toBeDefined();
+    expect(mutedCol?.dflt_value).toBe("0");
 
     const regCols = sqlite
       .prepare("PRAGMA table_info(municipal_regulations)")
