@@ -548,3 +548,112 @@ export function validateBridgeEvent(raw: unknown): ChannelWebhookEvent {
 
   throw new Error("Unsupported BridgeEvent type");
 }
+
+// --- ADMIN STAGING COMMAND ROUTER VALIDATION ---
+
+export type AdminStagingCommandName =
+  | "list_members"
+  | "show_shifts"
+  | "show_status"
+  | "show_links"
+  | "link_member"
+  | "exempt_member"
+  | "unlink_member"
+  | "set_municipality"
+  | "mute_group"
+  | "unmute_group"
+  | "unknown";
+
+export interface ParsedAdminStagingCommand {
+  command: AdminStagingCommandName;
+  memberSelector?: string | null;
+  householdSelector?: string | null;
+  displayNameHint?: string | null;
+  municipality?: string | null;
+  shiftScope?: "today" | "upcoming" | null;
+}
+
+export interface ParsedAdminStagingPlan {
+  understood: boolean;
+  commands: ParsedAdminStagingCommand[];
+  clarificationQuestion: string | null;
+}
+
+const VALID_ADMIN_STAGING_COMMANDS = new Set<AdminStagingCommandName>([
+  "list_members",
+  "show_shifts",
+  "show_status",
+  "show_links",
+  "link_member",
+  "exempt_member",
+  "unlink_member",
+  "set_municipality",
+  "mute_group",
+  "unmute_group",
+  "unknown",
+]);
+
+function asCappedNullableString(value: unknown, maxLen: number): string | null {
+  const s = asNullableTrimmedString(value);
+  if (!s) return null;
+  return s.slice(0, maxLen);
+}
+
+export function validateAdminStagingPlan(raw: unknown): ParsedAdminStagingPlan {
+  const obj = asRecord(raw, "AdminStagingPlan");
+  const clarificationQuestion = asCappedNullableString(obj.clarificationQuestion, 280);
+  const rawCommands = Array.isArray(obj.commands) ? obj.commands.slice(0, 15) : [];
+
+  const commands: ParsedAdminStagingCommand[] = [];
+  for (const item of rawCommands) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const rawCmd =
+      typeof rec.command === "string" ? rec.command.trim().toLowerCase() : "";
+    if (!VALID_ADMIN_STAGING_COMMANDS.has(rawCmd as AdminStagingCommandName)) {
+      continue;
+    }
+    const command = rawCmd as AdminStagingCommandName;
+    if (command === "unknown") continue;
+
+    const shiftScopeRaw =
+      typeof rec.shiftScope === "string" ? rec.shiftScope.trim().toLowerCase() : "";
+    const shiftScope: "today" | "upcoming" | null =
+      shiftScopeRaw === "today" || shiftScopeRaw === "upcoming"
+        ? shiftScopeRaw
+        : null;
+
+    commands.push({
+      command,
+      memberSelector: asCappedNullableString(rec.memberSelector, 120),
+      householdSelector: asCappedNullableString(rec.householdSelector, 120),
+      displayNameHint: asCappedNullableString(rec.displayNameHint, 120),
+      municipality: asCappedNullableString(rec.municipality, 120),
+      shiftScope,
+    });
+  }
+
+  if (commands.length === 0) {
+    return {
+      understood: false,
+      commands: [{ command: "unknown" }],
+      clarificationQuestion,
+    };
+  }
+
+  const understood =
+    typeof obj.understood === "boolean" ? obj.understood : commands.length > 0;
+  if (!understood) {
+    return {
+      understood: false,
+      commands: [{ command: "unknown" }],
+      clarificationQuestion,
+    };
+  }
+
+  return {
+    understood: true,
+    commands,
+    clarificationQuestion,
+  };
+}

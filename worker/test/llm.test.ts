@@ -1728,4 +1728,74 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     expect(extracted.weeklyAssignments).toHaveLength(1);
     expect(extracted.explicitShifts).toHaveLength(0);
   });
+
+  it("maps admin staging commands to closed library with XML framing, last4-only privacy, and strict validation", async () => {
+    let capturedPrompt = "";
+    const runMock = vi.fn(async (_model: string, input: Record<string, unknown>) => {
+      const messages = input.messages as Array<{ role: string; content: string }>;
+      capturedPrompt = messages.find((m) => m.role === "user")?.content ?? "";
+      return {
+        response: JSON.stringify({
+          understood: true,
+          commands: [
+            {
+              command: "link_member",
+              memberSelector: "M2",
+              householdSelector: "__SELF__",
+              displayNameHint: "Elena Test",
+            },
+            {
+              command: "drop_database",
+              memberSelector: "M1",
+            },
+            {
+              command: "exempt_member",
+              memberSelector: "M3",
+            },
+          ],
+          clarificationQuestion: null,
+        }),
+      };
+    });
+
+    const router = new FreeLLMRouter({
+      workersAi: { run: runMock },
+      workersAiTextModel: "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+      providerOrder: ["workers_ai"],
+    });
+
+    const plan = await router.parseAdminStagingCommands({
+      messageText: "tieni Elena (9999) con me e salta Luca",
+      context: {
+        groupName: "Scala Esempio",
+        channel: "whatsapp",
+        isMuted: true,
+        municipality: "Verona (AMIA)",
+        adminHouseholdLabel: "Famiglia Alpha",
+        households: [
+          { index: "N1", label: "Famiglia Alpha", linkedCount: 1 },
+          { index: "N2", label: "Mario Beta", linkedCount: 0 },
+        ],
+        members: [
+          { index: "M1", label: "Admin Example", last4: "2222", status: "nucleo:Famiglia Alpha" },
+          { index: "M2", label: "utenza", last4: "9999", status: "non_associato" },
+          { index: "M3", label: "Luca Gamma", last4: "0033", status: "non_associato" },
+        ],
+      },
+    });
+
+    expect(capturedPrompt).toContain("<group_context>");
+    expect(capturedPrompt).toContain("</group_context>");
+    expect(capturedPrompt).toContain("<user_query>");
+    expect(capturedPrompt).toContain("[ultime4: 9999]");
+    expect(capturedPrompt).not.toContain("39000111");
+    expect(plan.understood).toBe(true);
+    expect(plan.commands).toHaveLength(2);
+    expect(plan.commands[0]?.command).toBe("link_member");
+    expect(plan.commands[0]?.memberSelector).toBe("M2");
+    expect(plan.commands[0]?.householdSelector).toBe("__SELF__");
+    expect(plan.commands[0]?.displayNameHint).toBe("Elena Test");
+    expect(plan.commands[1]?.command).toBe("exempt_member");
+    expect(plan.commands[1]?.memberSelector).toBe("M3");
+  });
 });

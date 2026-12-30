@@ -6496,4 +6496,255 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(deniedReply).toContain("Informazioni condominiali non disponibili in chat privata");
     expect(waAdapter.groupMessages).toHaveLength(0);
   });
+
+  it("routes free-form admin staging requests through LLM Command Router with preview + confirmation and zero group echo", async () => {
+    const localDb = createInMemoryD1();
+    const localRepo = new CondoRepository(localDb);
+    const analytics = new AnalyticsService(localDb, "llm-router-salt");
+    const adminAuth = new AdminAuthService(localDb, {
+      publicBaseUrl: "https://ecoturni.example.com",
+      sessionSecret: "llm-router-session-secret",
+      analyticsSalt: "llm-router-salt",
+      allowlist: {
+        telegramUserIds: [],
+        telegramUsernames: [],
+        whatsappNumbers: ["390001112222"],
+      },
+    });
+
+    const { group } = await localRepo.findOrCreateGroup({
+      channel: "whatsapp",
+      externalChatId: "120363000000000103@g.us",
+      name: "Condominio Esempio - Scala R",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+      initialOnboardingState: "active",
+      remindersMuted: true,
+    });
+
+    const hAlpha = await localRepo.createHousehold({
+      groupId: group.id,
+      label: "Famiglia Alpha",
+      participates: true,
+      rotationOrder: 0,
+    });
+    await localRepo.createHousehold({
+      groupId: group.id,
+      label: "Mario Beta",
+      participates: true,
+      rotationOrder: 1,
+    });
+
+    await localRepo.upsertParticipants(group.id, [
+      { externalUserId: "700001@lid", displayName: "Admin Example", phoneOrHandle: "390001112222" },
+      { externalUserId: "700002@lid", displayName: "700002000002", phoneOrHandle: "390001119999" },
+      { externalUserId: "700003@lid", displayName: "Luca Gamma", phoneOrHandle: "390001110033" },
+    ]);
+
+    const adminMember = (await localRepo.getMemberByExternalUser(group.id, "700001@lid"))!;
+    await localRepo.assignMemberToHousehold({
+      memberId: adminMember.id,
+      groupId: group.id,
+      householdId: hAlpha.id,
+      participates: true,
+      isPrimaryContact: true,
+      censusStatus: "confirmed",
+    });
+
+    const now = new Date("2026-12-30T18:00:00.000Z");
+    await localRepo.upsertAdminSilentStaging({
+      channel: "whatsapp",
+      adminUserId: "390001112222@s.whatsapp.net",
+      targetGroupId: group.id,
+      armedSilentJoin: false,
+      expiresAtIso: new Date(now.getTime() + 60 * 60_000).toISOString(),
+    });
+
+    const routerCalls: Array<{ text: string; serializedContext: string }> = [];
+    const wasteCalls: string[] = [];
+
+    const mockLlm: LLMClient = {
+      isConfigured: true,
+      async parseCensusReply() { throw new Error("unused"); },
+      async extractMunicipalSchedule() { throw new Error("unused"); },
+      async extractExistingCalendar() { throw new Error("unused"); },
+      async extractWasteRegulation() { throw new Error("unused"); },
+      async summarizeWasteRegulation() { return "summary"; },
+      async classifyWasteItem(params) {
+        wasteCalls.push(params.queryText);
+        return "La plastica va nel bidone giallo.";
+      },
+      async parseUserIntent() {
+        return {
+          intent: "census_status",
+          targetHouseholdHint: null,
+          wasteItemQuery: null,
+          binFilter: null,
+          targetDateIso: null,
+          municipalityName: null,
+          regulationText: null,
+          conversationalReply: null,
+        };
+      },
+      async parseAdminStagingCommands(params) {
+        routerCalls.push({
+          text: params.messageText,
+          serializedContext: JSON.stringify(params.context),
+        });
+        if (/9999/.test(params.messageText)) {
+          return {
+            understood: true,
+            commands: [
+              {
+                command: "link_member",
+                memberSelector: "9999",
+                householdSelector: "__SELF__",
+                displayNameHint: "Elena Test",
+              },
+              {
+                command: "exempt_member",
+                memberSelector: "Luca Gamma",
+              },
+            ],
+            clarificationQuestion: null,
+          };
+        }
+        if (/città|citta|zitto/i.test(params.messageText)) {
+          return {
+            understood: true,
+            commands: [
+              { command: "set_municipality", municipality: "Verona (AMIA)" },
+              { command: "mute_group" },
+            ],
+            clarificationQuestion: null,
+          };
+        }
+        if (/indirizzo web/i.test(params.messageText)) {
+          return {
+            understood: true,
+            commands: [{ command: "show_links" }],
+            clarificationQuestion: null,
+          };
+        }
+        return {
+          understood: false,
+          commands: [{ command: "unknown" }],
+          clarificationQuestion: null,
+        };
+      },
+    };
+
+    const waAdapter = new MockAdapter();
+    const orch = new BotOrchestrator(
+      localRepo,
+      mockLlm,
+      {
+        defaultTimezone: "Europe/Rome",
+        defaultReminderTime: "09:00",
+        publicBaseUrl: "https://ecoturni.example.com",
+        censusDmsPerTick: 3,
+      },
+      analytics,
+      adminAuth
+    );
+
+    const sendDm = async (eventId: string, senderId: string, text: string) => {
+      await orch.handleEvent(
+        {
+          type: "message",
+          channel: "whatsapp",
+          eventId,
+          chatId: senderId,
+          isGroup: false,
+          senderId,
+          senderName: "Admin",
+          text,
+          isMentioningBot: false,
+          isReplyToBot: false,
+          timestampIso: now.toISOString(),
+        },
+        waAdapter,
+        now
+      );
+      return waAdapter.directMessages.at(-1)?.text ?? "";
+    };
+
+    const adminId = "390001112222@s.whatsapp.net";
+    const nonAdminId = "390009998888@s.whatsapp.net";
+
+    // 1. Free-form multi-command request -> triggers LLM router, NO immediate D1 write, sends preview
+    const previewReply = await sendDm(
+      "llm-cmd-1",
+      adminId,
+      "tieni presente che il 9999 è Elena Test e vive da me, mentre Luca non lo fa"
+    );
+    expect(routerCalls).toHaveLength(1);
+    expect(routerCalls[0]!.serializedContext).toContain("\"last4\":\"9999\"");
+    expect(routerCalls[0]!.serializedContext).not.toContain("390001119999");
+    expect(routerCalls[0]!.serializedContext).not.toContain("700002@lid");
+    expect(previewReply).toContain("Conferma modifiche in staging");
+    expect(previewReply).toContain("Elena Test (+390001119999)");
+    expect(previewReply).toContain("salverò il nome \"Elena Test\"");
+    expect(previewReply).toContain("(secondo contatto)");
+    expect(previewReply).toContain("Esenta *Luca Gamma (+390001110033)*");
+    expect((await localRepo.getMemberByExternalUser(group.id, "700002@lid"))?.householdId).toBeNull();
+    expect((await localRepo.getMemberByExternalUser(group.id, "700003@lid"))?.censusStatus).toBe("pending");
+
+    // 2. Intermediate read question answers list AND reminds about pending confirmation
+    const midReply = await sendDm("llm-cmd-mid", adminId, "mostrami i membri");
+    expect(midReply).toContain("Membri e nuclei");
+    expect(midReply).toContain("Modifica in attesa di conferma: esecuzione di 2 modifiche in staging");
+
+    // 3. Confirm applies all ops in D1 silently (0 group messages)
+    const confirmReply = await sendDm("llm-cmd-ok", adminId, "confermo");
+    expect(confirmReply).toContain("Elena Test (+390001119999)");
+    expect(confirmReply).toContain("(secondo contatto)");
+    expect(confirmReply).toContain("segnato come esentato");
+    expect(confirmReply).toContain("Nessun messaggio inviato al gruppo");
+    const mElena = await localRepo.getMemberByExternalUser(group.id, "700002@lid");
+    expect(mElena?.householdId).toBe(hAlpha.id);
+    expect(mElena?.isPrimaryContact).toBe(false);
+    expect(mElena?.displayName).toBe("Elena Test");
+    const mLuca = await localRepo.getMemberByExternalUser(group.id, "700003@lid");
+    expect(mLuca?.censusStatus).toBe("exempt");
+    expect((await localRepo.getGroupById(group.id))?.pendingActionJson).toBeNull();
+    expect(waAdapter.groupMessages).toHaveLength(0);
+
+    // 4. Second mutation preview + "annulla" leaves D1 unchanged
+    const preview2 = await sendDm(
+      "llm-cmd-2",
+      adminId,
+      "imposta città Verona (AMIA) e lascialo zitto"
+    );
+    expect(preview2).toContain("Conferma modifiche in staging");
+    expect(preview2).toContain("Verona (AMIA)");
+    const cancelReply = await sendDm("llm-cmd-cancel", adminId, "annulla");
+    expect(cancelReply).toContain("annullat");
+    const groupAfterCancel = await localRepo.getGroupById(group.id);
+    expect(groupAfterCancel?.municipality).toBeNull();
+    expect(groupAfterCancel?.pendingActionJson).toBeNull();
+
+    // 5. Read-only LLM-mapped command runs immediately without confirmation
+    const linkReply = await sendDm("llm-cmd-read", adminId, "passami l'indirizzo web");
+    expect(linkReply).toContain("Link calendario per");
+    expect((await localRepo.getGroupById(group.id))?.pendingActionJson).toBeNull();
+
+    // 6. Waste question does NOT call parseAdminStagingCommands
+    const callsBeforeWaste = routerCalls.length;
+    const wasteReply = await sendDm("llm-cmd-waste", adminId, "dove butto la plastica?");
+    expect(wasteReply).toContain("plastica");
+    expect(routerCalls.length).toBe(callsBeforeWaste);
+    expect(wasteCalls.length).toBeGreaterThan(0);
+
+    // 7. Non-admin NEVER calls parseAdminStagingCommands and gets DM privacy block
+    const callsBeforeNonAdmin = routerCalls.length;
+    const nonAdminReply = await sendDm(
+      "llm-cmd-unauth",
+      nonAdminId,
+      "tieni presente che il 9999 è Elena Test e vive da me"
+    );
+    expect(routerCalls.length).toBe(callsBeforeNonAdmin);
+    expect(nonAdminReply).toContain("Informazioni condominiali non disponibili in chat privata");
+    expect(waAdapter.groupMessages).toHaveLength(0);
+  });
 });

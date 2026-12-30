@@ -21,7 +21,12 @@ import {
   municipalitiesMatch,
   type CondoRepository,
 } from "../db/repository.js";
-import type { LLMClient, UserIntentContext } from "../llm/router.js";
+import type {
+  AdminStagingCommandContext,
+  LLMClient,
+  ParsedAdminStagingCommand,
+  UserIntentContext,
+} from "../llm/router.js";
 import type {
   ChannelAdapter,
   ChannelWebhookEvent,
@@ -35,6 +40,7 @@ import type {
   Household,
   ImportCalendarMemberLink,
   PendingAction,
+  ResolvedAdminStagingOp,
   Shift,
 } from "../types/domain.js";
 import {
@@ -3059,6 +3065,114 @@ export class BotOrchestrator {
         return reply;
       }
 
+      if (pendingAction.type === "admin_staging_commands") {
+        await this.repo.updateGroupOnboarding(group.id, {
+          pendingActionJson: null,
+        });
+        const liveMembers = await this.listOrderedAdminMembers(group.id);
+        const results: string[] = [];
+
+        for (const op of pendingAction.operations) {
+          if (op.kind === "link_member") {
+            const hasOtherPrimary = liveMembers.some(
+              (m) =>
+                m.id !== op.memberId &&
+                m.householdId === op.householdId &&
+                m.isPrimaryContact
+            );
+            const isPrimaryContact = !hasOtherPrimary;
+            await this.repo.assignMemberToHousehold({
+              memberId: op.memberId,
+              groupId: group.id,
+              householdId: op.householdId,
+              participates: true,
+              isPrimaryContact,
+              censusStatus: "confirmed",
+              ...(op.upgradeDisplayName ? { displayName: op.upgradeDisplayName } : {}),
+            });
+            const localIdx = liveMembers.findIndex((m) => m.id === op.memberId);
+            if (localIdx >= 0) {
+              liveMembers[localIdx] = {
+                ...liveMembers[localIdx]!,
+                householdId: op.householdId,
+                participates: true,
+                isPrimaryContact,
+                censusStatus: "confirmed",
+                ...(op.upgradeDisplayName ? { displayName: op.upgradeDisplayName } : {}),
+              };
+            }
+            results.push(
+              `✅ *${op.memberDisplay}* associato al nucleo *${op.householdLabel}*${isPrimaryContact ? "" : " (secondo contatto)"}.`
+            );
+          } else if (op.kind === "exempt_member") {
+            await this.repo.assignMemberToHousehold({
+              memberId: op.memberId,
+              groupId: group.id,
+              householdId: null,
+              participates: false,
+              isPrimaryContact: false,
+              censusStatus: "exempt",
+            });
+            const localIdx = liveMembers.findIndex((m) => m.id === op.memberId);
+            if (localIdx >= 0) {
+              liveMembers[localIdx] = {
+                ...liveMembers[localIdx]!,
+                householdId: null,
+                participates: false,
+                isPrimaryContact: false,
+                censusStatus: "exempt",
+              };
+            }
+            results.push(`🚫 *${op.memberDisplay}* segnato come esentato.`);
+          } else if (op.kind === "unlink_member") {
+            await this.repo.unlinkMember(op.memberId, group.id);
+            const localIdx = liveMembers.findIndex((m) => m.id === op.memberId);
+            if (localIdx >= 0) {
+              liveMembers[localIdx] = {
+                ...liveMembers[localIdx]!,
+                householdId: null,
+                participates: null,
+                isPrimaryContact: false,
+                censusStatus: "pending",
+              };
+            }
+            results.push(
+              `↩️ *${op.memberDisplay}* scollegato dal nucleo (stato *pending*).`
+            );
+          } else if (op.kind === "set_municipality") {
+            await this.repo.updateGroupOnboarding(group.id, {
+              municipality: op.municipality,
+            });
+            results.push(`🏛️ Comune aggiornato a *${op.municipality}*.`);
+          } else if (op.kind === "mute_group") {
+            await this.repo.updateGroupOnboarding(group.id, {
+              remindersMuted: true,
+            });
+            results.push(`🔇 Gruppo *${group.name}* messo in modalità silenziosa.`);
+          } else if (op.kind === "unmute_group") {
+            await this.repo.updateGroupOnboarding(group.id, {
+              remindersMuted: false,
+            });
+            results.push(
+              `✅ Gruppo *${group.name}* attivato (risposte su citazione e promemoria attivi).`
+            );
+          }
+        }
+
+        await this.recordAnalytics({
+          eventType: "admin_auth",
+          channel: group.channel,
+          chatScope: "dm",
+          rawUserId: senderId,
+          rawGroupId: group.id,
+          action: "silent_llm_commands_confirmed",
+          status: "ok",
+        });
+
+        // Never echo admin silent staging actions to the group chat.
+        return `${results.join("\n")}\n_(Nessun messaggio inviato al gruppo.)_`;
+      }
+
       if (pendingAction.type === "restart_census") {
         await this.repo.updateGroupOnboarding(group.id, {
           pendingActionJson: null,
@@ -5384,6 +5498,290 @@ export class BotOrchestrator {
     return `↩️ *${this.formatAdminMemberDisplay(member)}* scollegato dal nucleo in *${params.target.name}* (stato riportato a *pending*).`;
   }
 
+  private buildAdminStagingLlmContext(
+    target: CondoGroup,
+    members: GroupMember[],
+    households: Household[],
+    event: IncomingMessageEvent
+  ): AdminStagingCommandContext {
+    const linkedCountByHousehold = new Map<string, number>();
+    const householdLabelById = new Map<string, string>();
+    for (const h of households) {
+      householdLabelById.set(h.id, h.label);
+      linkedCountByHousehold.set(h.id, 0);
+    }
+    for (const m of members) {
+      if (m.householdId) {
+        linkedCountByHousehold.set(
+          m.householdId,
+          (linkedCountByHousehold.get(m.householdId) ?? 0) + 1
+        );
+      }
+    }
+
+    const adminOwnMember = this.findAdminOwnMember(event, members);
+    const adminHouseholdLabel = adminOwnMember?.householdId
+      ? (householdLabelById.get(adminOwnMember.householdId) ?? null)
+      : null;
+
+    return {
+      groupName: target.name,
+      channel: target.channel,
+      isMuted: Boolean(target.remindersMuted),
+      municipality: target.municipality,
+      adminHouseholdLabel,
+      households: households.map((h, i) => ({
+        index: `N${i + 1}`,
+        label: h.label,
+        linkedCount: linkedCountByHousehold.get(h.id) ?? 0,
+      })),
+      members: members.map((m, i) => {
+        const phoneDigits = (m.phoneOrHandle ?? "").replace(/\D/g, "");
+        const last4 = phoneDigits.length >= 4 ? phoneDigits.slice(-4) : null;
+        const label = this.isFallbackNumericDisplayName(m)
+          ? "utenza"
+          : m.displayName.trim();
+        const status = m.householdId
+          ? `nucleo:${householdLabelById.get(m.householdId) ?? "sconosciuto"}`
+          : m.censusStatus === "exempt"
+            ? "esentato"
+            : "non_associato";
+        return {
+          index: `M${i + 1}`,
+          label,
+          last4,
+          status,
+        };
+      }),
+    };
+  }
+
+  private resolveAdminStagingLlmMutations(params: {
+    target: CondoGroup;
+    commands: ParsedAdminStagingCommand[];
+    members: GroupMember[];
+    households: Household[];
+    event: IncomingMessageEvent;
+  }): { operations: ResolvedAdminStagingOp[]; errors: string[] } {
+    const operations: ResolvedAdminStagingOp[] = [];
+    const errors: string[] = [];
+    const simulatedMembers: GroupMember[] = params.members.map((m) => ({ ...m }));
+
+    for (const cmd of params.commands) {
+      if (cmd.command === "link_member") {
+        const rawMemberSel = cmd.memberSelector?.trim() ?? "";
+        const extractedRef = this.extractAdminMemberRef(rawMemberSel);
+        const memberQuery = extractedRef?.memberQuery ?? rawMemberSel;
+        const memberRes = this.resolveAdminMemberSelector(memberQuery, simulatedMembers);
+        if (!memberRes.member) {
+          errors.push(
+            memberRes.error ??
+              `⚠️ Membro non trovato per *${rawMemberSel || "(non specificato)"}*.`
+          );
+          continue;
+        }
+        const member = memberRes.member;
+
+        const rawHouseholdSel = cmd.householdSelector?.trim() ?? "";
+        let household: Household | undefined;
+        if (
+          rawHouseholdSel === "__SELF__" ||
+          this.isAdminSelfHouseholdRef(rawHouseholdSel)
+        ) {
+          const adminMember = this.findAdminOwnMember(params.event, simulatedMembers);
+          if (!adminMember || !adminMember.householdId) {
+            errors.push(
+              `⚠️ Non risulti ancora associato a nessun nucleo in *${params.target.name}*. Specifica il nome o l'indice *N#* del nucleo.`
+            );
+            continue;
+          }
+          household = params.households.find((h) => h.id === adminMember.householdId);
+          if (!household) {
+            errors.push(
+              `⚠️ Nucleo associato al tuo account non trovato in *${params.target.name}*.`
+            );
+            continue;
+          }
+        } else {
+          const householdRes = this.resolveAdminHouseholdSelector(
+            this.cleanAdminHouseholdQuery(rawHouseholdSel),
+            params.households
+          );
+          if (!householdRes.household) {
+            errors.push(
+              householdRes.error ??
+                `⚠️ Nucleo non trovato per *${rawHouseholdSel || "(non specificato)"}*.`
+            );
+            continue;
+          }
+          household = householdRes.household;
+        }
+
+        const hasOtherPrimary = simulatedMembers.some(
+          (m) =>
+            m.id !== member.id &&
+            m.householdId === household!.id &&
+            m.isPrimaryContact
+        );
+        const isPrimaryContact = !hasOtherPrimary;
+        const hintCandidate =
+          cmd.displayNameHint?.trim() || extractedRef?.displayNameHint?.trim() || "";
+        const upgradeDisplayName =
+          hintCandidate &&
+          hintCandidate.length >= 2 &&
+          hintCandidate.length <= 60 &&
+          this.isFallbackNumericDisplayName(member)
+            ? hintCandidate
+            : undefined;
+
+        const displayMember = upgradeDisplayName
+          ? { ...member, displayName: upgradeDisplayName }
+          : member;
+
+        const simIdx = simulatedMembers.findIndex((m) => m.id === member.id);
+        if (simIdx >= 0) {
+          simulatedMembers[simIdx] = {
+            ...simulatedMembers[simIdx]!,
+            householdId: household.id,
+            participates: true,
+            isPrimaryContact,
+            censusStatus: "confirmed",
+          };
+        }
+
+        operations.push({
+          kind: "link_member",
+          memberId: member.id,
+          memberDisplay: this.formatAdminMemberDisplay(displayMember),
+          householdId: household.id,
+          householdLabel: household.label,
+          isPrimaryContact,
+          ...(upgradeDisplayName ? { upgradeDisplayName } : {}),
+        });
+      } else if (cmd.command === "exempt_member") {
+        const rawMemberSel = cmd.memberSelector?.trim() ?? "";
+        const extractedRef = this.extractAdminMemberRef(rawMemberSel);
+        const memberQuery = extractedRef?.memberQuery ?? rawMemberSel;
+        const memberRes = this.resolveAdminMemberSelector(memberQuery, simulatedMembers);
+        if (!memberRes.member) {
+          errors.push(
+            memberRes.error ??
+              `⚠️ Membro non trovato per *${rawMemberSel || "(non specificato)"}*.`
+          );
+          continue;
+        }
+        const member = memberRes.member;
+        const simIdx = simulatedMembers.findIndex((m) => m.id === member.id);
+        if (simIdx >= 0) {
+          simulatedMembers[simIdx] = {
+            ...simulatedMembers[simIdx]!,
+            householdId: null,
+            participates: false,
+            isPrimaryContact: false,
+            censusStatus: "exempt",
+          };
+        }
+        operations.push({
+          kind: "exempt_member",
+          memberId: member.id,
+          memberDisplay: this.formatAdminMemberDisplay(member),
+        });
+      } else if (cmd.command === "unlink_member") {
+        const rawMemberSel = cmd.memberSelector?.trim() ?? "";
+        const extractedRef = this.extractAdminMemberRef(rawMemberSel);
+        const memberQuery = extractedRef?.memberQuery ?? rawMemberSel;
+        const memberRes = this.resolveAdminMemberSelector(memberQuery, simulatedMembers);
+        if (!memberRes.member) {
+          errors.push(
+            memberRes.error ??
+              `⚠️ Membro non trovato per *${rawMemberSel || "(non specificato)"}*.`
+          );
+          continue;
+        }
+        const member = memberRes.member;
+        const simIdx = simulatedMembers.findIndex((m) => m.id === member.id);
+        if (simIdx >= 0) {
+          simulatedMembers[simIdx] = {
+            ...simulatedMembers[simIdx]!,
+            householdId: null,
+            participates: null,
+            isPrimaryContact: false,
+            censusStatus: "pending",
+          };
+        }
+        operations.push({
+          kind: "unlink_member",
+          memberId: member.id,
+          memberDisplay: this.formatAdminMemberDisplay(member),
+        });
+      } else if (cmd.command === "set_municipality") {
+        const municipality = cmd.municipality?.trim().slice(0, 120) ?? "";
+        if (!municipality) {
+          errors.push("⚠️ Specifica il nome del comune da impostare.");
+          continue;
+        }
+        operations.push({
+          kind: "set_municipality",
+          municipality,
+          previousMunicipality: params.target.municipality,
+        });
+      } else if (cmd.command === "mute_group") {
+        operations.push({ kind: "mute_group" });
+      } else if (cmd.command === "unmute_group") {
+        operations.push({ kind: "unmute_group" });
+      }
+    }
+
+    return { operations, errors };
+  }
+
+  private formatAdminStagingPendingPreview(
+    target: CondoGroup,
+    operations: ResolvedAdminStagingOp[]
+  ): string {
+    const lines = operations.map((op) => {
+      if (op.kind === "link_member") {
+        const renameNote = op.upgradeDisplayName
+          ? ` _(salverò il nome "${op.upgradeDisplayName}")_`
+          : "";
+        return `• Associa *${op.memberDisplay}* al nucleo *${op.householdLabel}*${op.isPrimaryContact ? "" : " (secondo contatto)"}${renameNote}`;
+      }
+      if (op.kind === "exempt_member") {
+        return `• Esenta *${op.memberDisplay}* dai turni`;
+      }
+      if (op.kind === "unlink_member") {
+        return `• Scollega *${op.memberDisplay}* dal nucleo (torna *pending*)`;
+      }
+      if (op.kind === "set_municipality") {
+        return `• Imposta comune da *${op.previousMunicipality ?? "Non specificato"}* a *${op.municipality}*`;
+      }
+      if (op.kind === "mute_group") {
+        return `• Metti *${target.name}* in modalità silenziosa`;
+      }
+      return `• Attiva risposte e promemoria in *${target.name}*`;
+    });
+
+    return (
+      `⚠️ *Conferma modifiche in staging — "${target.name}"*\n\n` +
+      `${lines.join("\n")}\n\n` +
+      `✅ Rispondi *"confermo"* (o */confermo*) per applicare in silenzio, oppure *"annulla"* (o */annulla*) per annullare.`
+    );
+  }
+
+  private appendStagingPendingReminder(
+    text: string,
+    targetGroup: CondoGroup,
+    now: Date
+  ): string {
+    const pendingAction = parsePendingAction(targetGroup.pendingActionJson);
+    if (pendingAction && isPendingActionExpired(pendingAction, now)) {
+      return text;
+    }
+    const desc = describePendingAction(targetGroup);
+    if (!desc) return text;
+    return `${text}\n\n⏳ _Modifica in attesa di conferma: ${desc}. Rispondi *"confermo"* o *"annulla"*._`;
+  }
+
   private async formatAdminStagingMembersReport(group: CondoGroup): Promise<string> {
     const muteLabel = group.remindersMuted ? "🔇 Muto" : "✅ Attivo";
     const [households, members] = await Promise.all([
@@ -6346,7 +6744,10 @@ export class BotOrchestrator {
           expiresAtIso,
         });
         const report = await this.formatAdminStagingMembersReport(targetGroup);
-        await adapter.sendDirectMessage(event.senderId, report);
+        await adapter.sendDirectMessage(
+          event.senderId,
+          this.appendStagingPendingReminder(report, targetGroup, now)
+        );
         return true;
       }
 
@@ -6364,11 +6765,13 @@ export class BotOrchestrator {
           expiresAtIso,
         });
         const { webUrl, icsUrl } = await this.getCalendarUrls(targetGroup, now);
+        const linkReply =
+          `🔗 *Link calendario per "${targetGroup.name}"* (${targetGroup.remindersMuted ? "🔇 Muto" : "✅ Attivo"}):\n\n` +
+          `🌐 *Web / PDF:* ${webUrl}\n` +
+          `📲 *Abbonamento .ics:* ${icsUrl}`;
         await adapter.sendDirectMessage(
           event.senderId,
-          `🔗 *Link calendario per "${targetGroup.name}"* (${targetGroup.remindersMuted ? "🔇 Muto" : "✅ Attivo"}):\n\n` +
-            `🌐 *Web / PDF:* ${webUrl}\n` +
-            `📲 *Abbonamento .ics:* ${icsUrl}`
+          this.appendStagingPendingReminder(linkReply, targetGroup, now)
         );
         return true;
       }
@@ -6397,8 +6800,197 @@ export class BotOrchestrator {
           now,
           mode
         );
-        await adapter.sendDirectMessage(event.senderId, report);
+        await adapter.sendDirectMessage(
+          event.senderId,
+          this.appendStagingPendingReminder(report, targetGroup, now)
+        );
         return true;
+      }
+
+      // E4. Hybrid LLM Command Router fallback (closed library, preview + confirm on mutations)
+      const isEllipticalWaste =
+        DM_ELLIPTICAL_WASTE_RE.test(trimmedDm) &&
+        !DM_ELLIPTICAL_EXCLUDE_RE.test(trimmedDm);
+      if (
+        !event.media &&
+        !trimmedDm.startsWith("/") &&
+        !WASTE_QUESTION_RE.test(trimmedDm) &&
+        !REGULATION_KEYWORD_RE.test(trimmedDm) &&
+        !DM_GREETING_ONLY_RE.test(trimmedDm) &&
+        !DM_META_OR_ACK_RE.test(trimmedDm) &&
+        !isEllipticalWaste &&
+        this.llm.isConfigured &&
+        this.llm.parseAdminStagingCommands
+      ) {
+        try {
+          const [members, households] = await Promise.all([
+            this.listOrderedAdminMembers(targetGroup.id),
+            this.repo.listHouseholds(targetGroup.id),
+          ]);
+          const llmContext = this.buildAdminStagingLlmContext(
+            targetGroup,
+            members,
+            households,
+            event
+          );
+          const plan = await this.llm.parseAdminStagingCommands({
+            messageText: trimmedDm,
+            context: llmContext,
+          });
+          const readOnlyCmds = plan.commands.filter(
+            (c) =>
+              c.command === "list_members" ||
+              c.command === "show_shifts" ||
+              c.command === "show_status" ||
+              c.command === "show_links"
+          );
+          const mutatingCmds = plan.commands.filter(
+            (c) =>
+              c.command === "link_member" ||
+              c.command === "exempt_member" ||
+              c.command === "unlink_member" ||
+              c.command === "set_municipality" ||
+              c.command === "mute_group" ||
+              c.command === "unmute_group"
+          );
+
+          if (plan.understood && (readOnlyCmds.length > 0 || mutatingCmds.length > 0)) {
+            await this.repo.upsertAdminSilentStaging({
+              channel: event.channel,
+              adminUserId: event.senderId,
+              targetGroupId: targetGroup.id,
+              armedSilentJoin: false,
+              expiresAtIso,
+            });
+
+            const readChunks: string[] = [];
+            for (const cmd of readOnlyCmds) {
+              if (cmd.command === "list_members") {
+                readChunks.push(await this.formatAdminStagingMembersReport(targetGroup));
+              } else if (cmd.command === "show_shifts") {
+                const mode = cmd.shiftScope === "today" ? "today" : "upcoming";
+                readChunks.push(
+                  await this.formatAdminStagingGroupReport(targetGroup, now, mode)
+                );
+              } else if (cmd.command === "show_status") {
+                readChunks.push(
+                  await this.formatAdminStagingGroupReport(targetGroup, now, "status")
+                );
+              } else if (cmd.command === "show_links") {
+                const { webUrl, icsUrl } = await this.getCalendarUrls(targetGroup, now);
+                readChunks.push(
+                  `🔗 *Link calendario per "${targetGroup.name}"* (${targetGroup.remindersMuted ? "🔇 Muto" : "✅ Attivo"}):\n\n` +
+                    `🌐 *Web / PDF:* ${webUrl}\n` +
+                    `📲 *Abbonamento .ics:* ${icsUrl}`
+                );
+              }
+            }
+
+            if (mutatingCmds.length === 0) {
+              await this.recordAnalytics({
+                eventType: "admin_auth",
+                channel: event.channel,
+                chatScope: "dm",
+                rawUserId: event.senderId,
+                rawGroupId: targetGroup.id,
+                action: "silent_llm_command_read",
+                status: "ok",
+              });
+              await adapter.sendDirectMessage(
+                event.senderId,
+                this.appendStagingPendingReminder(
+                  readChunks.join("\n\n"),
+                  targetGroup,
+                  now
+                )
+              );
+              return true;
+            }
+
+            const { operations, errors } = this.resolveAdminStagingLlmMutations({
+              target: targetGroup,
+              commands: mutatingCmds,
+              members,
+              households,
+              event,
+            });
+            if (errors.length > 0 || operations.length === 0) {
+              const parts = [...readChunks];
+              if (errors.length > 0) {
+                parts.push(errors.join("\n"));
+              } else {
+                parts.push(
+                  "⚠️ Non sono riuscito a risolvere gli elementi indicati. Usa */silenzioso membri* per vedere gli indici."
+                );
+              }
+              await adapter.sendDirectMessage(event.senderId, parts.join("\n\n"));
+              return true;
+            }
+
+            const pending: PendingAction = {
+              type: "admin_staging_commands",
+              operations,
+              requestedBy: event.senderName,
+              requestedByUserId: event.senderId,
+              createdAtIso: now.toISOString(),
+            };
+            await this.repo.updateGroupOnboarding(targetGroup.id, {
+              pendingActionJson: JSON.stringify(pending),
+            });
+            await this.recordAnalytics({
+              eventType: "admin_auth",
+              channel: event.channel,
+              chatScope: "dm",
+              rawUserId: event.senderId,
+              rawGroupId: targetGroup.id,
+              action: "silent_llm_command_preview",
+              status: "ok",
+            });
+            const preview = this.formatAdminStagingPendingPreview(
+              targetGroup,
+              operations
+            );
+            const parts = [...readChunks, preview];
+            await adapter.sendDirectMessage(event.senderId, parts.join("\n\n"));
+            return true;
+          }
+
+          if (
+            !plan.understood &&
+            plan.clarificationQuestion &&
+            /\b(?:nucle[oi]|membr\w*|associ\w*|colleg\w*|scolleg\w*|dissoci\w*|esent\w*|grupp\w*|comun\w*|turn[oi]|calendari\w*)\b/i.test(
+              trimmedDm
+            )
+          ) {
+            await this.repo.upsertAdminSilentStaging({
+              channel: event.channel,
+              adminUserId: event.senderId,
+              targetGroupId: targetGroup.id,
+              armedSilentJoin: false,
+              expiresAtIso,
+            });
+            await adapter.sendDirectMessage(
+              event.senderId,
+              this.appendStagingPendingReminder(
+                plan.clarificationQuestion,
+                targetGroup,
+                now
+              )
+            );
+            return true;
+          }
+        } catch (err) {
+          await this.recordAnalytics({
+            eventType: "admin_auth",
+            channel: event.channel,
+            chatScope: "dm",
+            rawUserId: event.senderId,
+            rawGroupId: targetGroup.id,
+            action: "silent_llm_command_error",
+            status: "error",
+            errorCode: sanitizeErrorCode(err),
+          });
+        }
       }
 
       // E3d. Helpful admin staging syntax fallback instead of non-admin privacy block

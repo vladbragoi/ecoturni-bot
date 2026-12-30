@@ -97,7 +97,42 @@ export type PendingAction =
       requestedBy: string;
       requestedByUserId?: string;
       createdAtIso: string;
+    }
+  | {
+      type: "admin_staging_commands";
+      operations: ResolvedAdminStagingOp[];
+      requestedBy: string;
+      requestedByUserId?: string;
+      createdAtIso: string;
     };
+
+export type ResolvedAdminStagingOp =
+  | {
+      kind: "link_member";
+      memberId: string;
+      memberDisplay: string;
+      householdId: string;
+      householdLabel: string;
+      isPrimaryContact: boolean;
+      upgradeDisplayName?: string;
+    }
+  | {
+      kind: "exempt_member";
+      memberId: string;
+      memberDisplay: string;
+    }
+  | {
+      kind: "unlink_member";
+      memberId: string;
+      memberDisplay: string;
+    }
+  | {
+      kind: "set_municipality";
+      municipality: string;
+      previousMunicipality: string | null;
+    }
+  | { kind: "mute_group" }
+  | { kind: "unmute_group" };
 
 export interface CondoGroup {
   id: string;

@@ -7,6 +7,7 @@ import type {
   CondoGroup,
   ImportCalendarMemberLink,
   PendingAction,
+  ResolvedAdminStagingOp,
 } from "../types/domain.js";
 import { validateExistingCalendar } from "../types/validators.js";
 
@@ -224,6 +225,95 @@ export function parsePendingAction(raw: string | null): PendingAction | null {
         createdAtIso: parsed.createdAtIso,
       };
     }
+    if (
+      parsed.type === "admin_staging_commands" &&
+      Array.isArray(parsed.operations) &&
+      typeof parsed.requestedBy === "string" &&
+      typeof parsed.createdAtIso === "string"
+    ) {
+      const operations: ResolvedAdminStagingOp[] = [];
+      for (const rawOp of parsed.operations.slice(0, 15)) {
+        if (!rawOp || typeof rawOp !== "object" || Array.isArray(rawOp)) continue;
+        const op = rawOp as Record<string, unknown>;
+        if (
+          op.kind === "link_member" &&
+          typeof op.memberId === "string" &&
+          op.memberId &&
+          typeof op.memberDisplay === "string" &&
+          op.memberDisplay &&
+          typeof op.householdId === "string" &&
+          op.householdId &&
+          typeof op.householdLabel === "string" &&
+          op.householdLabel &&
+          typeof op.isPrimaryContact === "boolean"
+        ) {
+          operations.push({
+            kind: "link_member",
+            memberId: op.memberId,
+            memberDisplay: op.memberDisplay,
+            householdId: op.householdId,
+            householdLabel: op.householdLabel,
+            isPrimaryContact: op.isPrimaryContact,
+            ...(typeof op.upgradeDisplayName === "string" && op.upgradeDisplayName.trim()
+              ? { upgradeDisplayName: op.upgradeDisplayName.trim() }
+              : {}),
+          });
+        } else if (
+          op.kind === "exempt_member" &&
+          typeof op.memberId === "string" &&
+          op.memberId &&
+          typeof op.memberDisplay === "string" &&
+          op.memberDisplay
+        ) {
+          operations.push({
+            kind: "exempt_member",
+            memberId: op.memberId,
+            memberDisplay: op.memberDisplay,
+          });
+        } else if (
+          op.kind === "unlink_member" &&
+          typeof op.memberId === "string" &&
+          op.memberId &&
+          typeof op.memberDisplay === "string" &&
+          op.memberDisplay
+        ) {
+          operations.push({
+            kind: "unlink_member",
+            memberId: op.memberId,
+            memberDisplay: op.memberDisplay,
+          });
+        } else if (
+          op.kind === "set_municipality" &&
+          typeof op.municipality === "string" &&
+          op.municipality.trim()
+        ) {
+          operations.push({
+            kind: "set_municipality",
+            municipality: op.municipality.trim(),
+            previousMunicipality:
+              typeof op.previousMunicipality === "string"
+                ? op.previousMunicipality
+                : null,
+          });
+        } else if (op.kind === "mute_group") {
+          operations.push({ kind: "mute_group" });
+        } else if (op.kind === "unmute_group") {
+          operations.push({ kind: "unmute_group" });
+        }
+      }
+      if (operations.length > 0) {
+        return {
+          type: "admin_staging_commands",
+          operations,
+          requestedBy: parsed.requestedBy,
+          requestedByUserId:
+            typeof parsed.requestedByUserId === "string"
+              ? parsed.requestedByUserId
+              : undefined,
+          createdAtIso: parsed.createdAtIso,
+        };
+      }
+    }
     return null;
   } catch {
     return null;
@@ -241,14 +331,18 @@ export function isPendingActionExpired(
 }
 
 /**
- * Sensitive personal actions (`census_update`, `modify_shift`) can only be confirmed/cancelled
- * by their original requester when `requestedByUserId` is recorded.
+ * Sensitive personal actions (`census_update`, `modify_shift`, `admin_staging_commands`)
+ * can only be confirmed/cancelled by their original requester when `requestedByUserId` is recorded.
  */
 export function isAuthorizedToResolvePendingAction(
   action: PendingAction,
   senderId?: string
 ): boolean {
-  if (action.type !== "census_update" && action.type !== "modify_shift") {
+  if (
+    action.type !== "census_update" &&
+    action.type !== "modify_shift" &&
+    action.type !== "admin_staging_commands"
+  ) {
     return true;
   }
   if (!action.requestedByUserId || !senderId) {
@@ -286,6 +380,10 @@ export function describePendingAction(group: CondoGroup): string | null {
       return action.mode === "swap"
         ? `scambio turno tra ${action.requesterHouseholdLabel} e ${action.targetHouseholdLabel} (${action.shiftSummary})`
         : `sostituzione turno: ${action.requesterHouseholdLabel} al posto di ${action.targetHouseholdLabel} (${action.shiftSummary})`;
+    }
+    if (action.type === "admin_staging_commands") {
+      const n = action.operations.length;
+      return `esecuzione di ${n} ${n === 1 ? "modifica" : "modifiche"} in staging`;
     }
   }
   if (group.pendingScheduleJson) {
