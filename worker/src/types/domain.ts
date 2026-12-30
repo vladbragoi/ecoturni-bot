@@ -20,6 +20,12 @@ export interface ImportCalendarMemberLink {
   isPrimaryContact: boolean;
 }
 
+export interface StagingPendingMeta {
+  channel: string;
+  adminUserId: string;
+  warningSentAt?: string;
+}
+
 export type PendingAction =
   | {
       type: "update_regulation";
@@ -74,6 +80,7 @@ export type PendingAction =
       type: "import_calendar";
       calendar: ExtractedExistingCalendar;
       memberLinks?: ImportCalendarMemberLink[];
+      stagingMeta?: StagingPendingMeta;
       requestedBy: string;
       requestedByUserId?: string;
       createdAtIso: string;
@@ -101,6 +108,7 @@ export type PendingAction =
   | {
       type: "admin_staging_commands";
       operations: ResolvedAdminStagingOp[];
+      stagingMeta?: StagingPendingMeta;
       requestedBy: string;
       requestedByUserId?: string;
       createdAtIso: string;
@@ -163,6 +171,8 @@ export interface AdminSilentStaging {
   targetGroupId: string | null;
   armedSilentJoin: boolean;
   expiresAt: string;
+  expiryWarningSentAt?: string | null;
+  expiredNotifiedAt?: string | null;
 }
 
 export interface Household {

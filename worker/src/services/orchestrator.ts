@@ -42,6 +42,7 @@ import type {
   PendingAction,
   ResolvedAdminStagingOp,
   Shift,
+  StagingPendingMeta,
 } from "../types/domain.js";
 import {
   DM_CONDO_SHIFT_BLOCK_RE,
@@ -62,6 +63,7 @@ import {
 } from "./intentPatterns.js";
 import {
   describePendingAction,
+  getPendingActionRemainingMs,
   isAuthorizedToResolvePendingAction,
   isPendingActionExpired,
   parsePendingAction,
@@ -93,6 +95,20 @@ const ADMIN_UNMUTE_CMD_RE = /^\/(?:attiva|unmute)(?:@\w+)?(?:\s|$)/i;
 const ADMIN_MUTE_CMD_RE = /^\/(?:muta|silenzia)(?:@\w+)?(?:\s|$)/i;
 const ADMIN_SILENT_TTL_MS = 60 * 60_000;
 const ADMIN_SILENT_SESSION_TTL_MS = 24 * 60 * 60_000;
+const STAGING_PENDING_WARNING_WINDOW_MS = 16 * 60_000;
+const STAGING_ARMED_WARNING_WINDOW_MS = 16 * 60_000;
+const STAGING_SESSION_WARNING_WINDOW_MS = 60 * 60_000;
+const STAGING_EXPIRY_NOTIFY_GRACE_MS = 60 * 60_000;
+
+function resolveAdminDmChannel(stagingChannel: string, adminUserId: string): string {
+  if (stagingChannel === "telegram" && adminUserId.includes("@")) {
+    return "whatsapp";
+  }
+  if (stagingChannel === "whatsapp" && /^\d+$/.test(adminUserId)) {
+    return "telegram";
+  }
+  return stagingChannel;
+}
 const ADMIN_SILENT_HOWTO_RE =
   /(?:(?:aggiung\w*|inseri\w*|metter\w*|configur\w*)[\s\S]{0,30}\bgrupp\w*[\s\S]{0,30}\b(?:silenzios\w*|mut[oa]|senza\s+disturb\w*)|\b(?:modalit[àa]\s+silenzios\w*|grupp\w*\s+silenzios\w*|aggiung\w*\s+silenzios\w*))/i;
 const DM_STAGING_QUERY_RE =
@@ -3978,7 +3994,8 @@ export class BotOrchestrator {
     senderName: string,
     now: Date,
     media?: MediaAttachment,
-    senderId?: string
+    senderId?: string,
+    stagingMeta?: StagingPendingMeta
   ): Promise<string> {
     const trimmed = text.trim();
     if (!trimmed && !media) {
@@ -4132,6 +4149,7 @@ export class BotOrchestrator {
       type: "import_calendar",
       calendar: extracted,
       ...(memberLinks.length > 0 ? { memberLinks } : {}),
+      ...(stagingMeta ? { stagingMeta } : {}),
       requestedBy: senderName,
       requestedByUserId: senderId,
       createdAtIso: now.toISOString(),
@@ -4535,6 +4553,275 @@ export class BotOrchestrator {
 
   // --- CLOUDFLARE CRON SCHEDULER TICK (runs every 15 minutes) ---
 
+  private async processStagingExpiryReminders(
+    groups: CondoGroup[],
+    adapterResolver: (channel: string) => ChannelAdapter | null,
+    now: Date
+  ): Promise<number> {
+    let sent = 0;
+    const nowIso = now.toISOString();
+    const nowMs = now.getTime();
+    const groupById = new Map(groups.map((g) => [g.id, g]));
+
+    // A. Pending staging operations awaiting confirmation (30-min TTL)
+    for (const group of groups) {
+      const action = parsePendingAction(group.pendingActionJson);
+      if (!action) continue;
+
+      let meta: StagingPendingMeta | null = null;
+      if (
+        (action.type === "import_calendar" || action.type === "admin_staging_commands") &&
+        action.stagingMeta
+      ) {
+        meta = action.stagingMeta;
+      } else if (action.type === "admin_staging_commands" && action.requestedByUserId) {
+        meta = { channel: group.channel, adminUserId: action.requestedByUserId };
+      }
+      if (!meta) continue;
+
+      const remainingMs = getPendingActionRemainingMs(action, now);
+      if (remainingMs === null) continue;
+
+      const dmChannel = resolveAdminDmChannel(meta.channel, meta.adminUserId);
+      const adapter = adapterResolver(dmChannel);
+      const desc = describePendingAction(group) ?? "operazione in staging";
+
+      try {
+        if (remainingMs <= 0) {
+          await this.repo.updateGroupOnboarding(group.id, { pendingActionJson: null });
+          if (adapter && -remainingMs <= STAGING_EXPIRY_NOTIFY_GRACE_MS) {
+            const ok = await adapter.sendDirectMessage(
+              meta.adminUserId,
+              `⌛ *Operazione in staging scaduta — "${group.name}"*\n\n` +
+                `• Modifica annullata: *${desc}*\n` +
+                `• Limite di 30 minuti superato: nessuna modifica è stata applicata al gruppo.\n\n` +
+                `Ripeti pure la richiesta qui in chat privata se vuoi procedere.`
+            );
+            if (ok) {
+              sent++;
+              await this.recordAnalytics({
+                eventType: "admin_auth",
+                channel: dmChannel,
+                chatScope: "dm",
+                rawUserId: meta.adminUserId,
+                rawGroupId: group.id,
+                action: "staging_pending_expired_notified",
+                status: "ok",
+              });
+            }
+          }
+        } else if (
+          remainingMs <= STAGING_PENDING_WARNING_WINDOW_MS &&
+          !meta.warningSentAt &&
+          adapter
+        ) {
+          const minsLeft = Math.max(1, Math.ceil(remainingMs / 60_000));
+          const ok = await adapter.sendDirectMessage(
+            meta.adminUserId,
+            `⏳ *Promemoria staging — "${group.name}"*\n\n` +
+              `Hai una modifica in attesa di conferma (*${desc}*) che scadrà tra circa *${minsLeft} min*.\n` +
+              `• Rispondi *"confermo"* per applicare in silenzio\n` +
+              `• Rispondi *"annulla"* per scartarla`
+          );
+          if (ok) {
+            const updatedAction: PendingAction = {
+              ...(action as Extract<
+                PendingAction,
+                { type: "import_calendar" | "admin_staging_commands" }
+              >),
+              stagingMeta: {
+                ...meta,
+                warningSentAt: nowIso,
+              },
+            };
+            await this.repo.updateGroupOnboarding(group.id, {
+              pendingActionJson: JSON.stringify(updatedAction),
+            });
+            sent++;
+            await this.recordAnalytics({
+              eventType: "admin_auth",
+              channel: dmChannel,
+              chatScope: "dm",
+              rawUserId: meta.adminUserId,
+              rawGroupId: group.id,
+              action: "staging_pending_warning_sent",
+              status: "ok",
+            });
+          }
+        }
+      } catch (err) {
+        await this.recordAnalytics({
+          eventType: "cron_error",
+          channel: dmChannel,
+          chatScope: "dm",
+          rawUserId: meta.adminUserId,
+          rawGroupId: group.id,
+          action: "staging_pending_expiry_reminder",
+          status: "error",
+          errorCode: sanitizeErrorCode(err),
+        });
+      }
+    }
+
+    // B. Armed silent joins (60-min TTL) & active staging sessions (24h TTL)
+    const stagings = await this.repo.listAdminSilentStagingsPendingExpiryCheck();
+    for (const row of stagings) {
+      const expiresMs = Date.parse(row.expiresAt);
+      if (!Number.isFinite(expiresMs)) continue;
+      const remainingMs = expiresMs - nowMs;
+      const dmChannel = resolveAdminDmChannel(row.channel, row.adminUserId);
+      const adapter = adapterResolver(dmChannel);
+
+      try {
+        if (row.armedSilentJoin) {
+          const channelLabel = row.channel === "telegram" ? "Telegram" : "WhatsApp";
+          if (remainingMs <= 0) {
+            await this.repo.markAdminSilentStagingExpiredNotified(
+              row.channel,
+              row.adminUserId,
+              nowIso,
+              true
+            );
+            if (adapter && -remainingMs <= STAGING_EXPIRY_NOTIFY_GRACE_MS) {
+              const ok = await adapter.sendDirectMessage(
+                row.adminUserId,
+                `⌛ *Ingresso silenzioso scaduto (${channelLabel})*\n\n` +
+                  `La finestra di ingresso silenzioso di 60 minuti è terminata senza che il bot sia stato aggiunto a un gruppo.\n` +
+                  `• Usa */silenzioso ${row.channel === "telegram" ? "telegram" : "whatsapp"}* per riarmarla.`
+              );
+              if (ok) {
+                sent++;
+                await this.recordAnalytics({
+                  eventType: "admin_auth",
+                  channel: dmChannel,
+                  chatScope: "dm",
+                  rawUserId: row.adminUserId,
+                  action: "staging_armed_expired_notified",
+                  status: "ok",
+                });
+              }
+            }
+          } else if (
+            remainingMs <= STAGING_ARMED_WARNING_WINDOW_MS &&
+            !row.expiryWarningSentAt &&
+            adapter
+          ) {
+            const minsLeft = Math.max(1, Math.ceil(remainingMs / 60_000));
+            const ok = await adapter.sendDirectMessage(
+              row.adminUserId,
+              `⏳ *Promemoria ingresso silenzioso (${channelLabel})*\n\n` +
+                `La finestra di ingresso silenzioso scadrà tra circa *${minsLeft} min*.\n` +
+                `• Aggiungi il bot al gruppo ora oppure rinnova con */silenzioso ${row.channel === "telegram" ? "telegram" : "whatsapp"}*.`
+            );
+            if (ok) {
+              await this.repo.markAdminSilentStagingWarningSent(
+                row.channel,
+                row.adminUserId,
+                nowIso
+              );
+              sent++;
+              await this.recordAnalytics({
+                eventType: "admin_auth",
+                channel: dmChannel,
+                chatScope: "dm",
+                rawUserId: row.adminUserId,
+                action: "staging_armed_warning_sent",
+                status: "ok",
+              });
+            }
+          }
+          continue;
+        }
+
+        if (!row.targetGroupId) continue;
+        const group = groupById.get(row.targetGroupId);
+        if (!group) {
+          if (remainingMs <= 0) {
+            await this.repo.markAdminSilentStagingExpiredNotified(
+              row.channel,
+              row.adminUserId,
+              nowIso,
+              false
+            );
+          }
+          continue;
+        }
+
+        if (remainingMs <= 0) {
+          // Preserve target_group_id so safe auto-resume continues working for follow-up staging intents.
+          await this.repo.markAdminSilentStagingExpiredNotified(
+            row.channel,
+            row.adminUserId,
+            nowIso,
+            false
+          );
+          if (adapter && -remainingMs <= STAGING_EXPIRY_NOTIFY_GRACE_MS) {
+            const ok = await adapter.sendDirectMessage(
+              row.adminUserId,
+              `⌛ *Sessione staging scaduta — "${group.name}"*\n\n` +
+                `La sessione in chat privata è scaduta dopo 24 ore (lo stato del gruppo resta invariato).\n` +
+                `• Inviami un nuovo comando di staging oppure usa */silenzioso gruppi* per ripartire.`
+            );
+            if (ok) {
+              sent++;
+              await this.recordAnalytics({
+                eventType: "admin_auth",
+                channel: dmChannel,
+                chatScope: "dm",
+                rawUserId: row.adminUserId,
+                rawGroupId: group.id,
+                action: "staging_session_expired_notified",
+                status: "ok",
+              });
+            }
+          }
+        } else if (
+          remainingMs <= STAGING_SESSION_WARNING_WINDOW_MS &&
+          !row.expiryWarningSentAt &&
+          adapter
+        ) {
+          const minsLeft = Math.max(1, Math.ceil(remainingMs / 60_000));
+          const ok = await adapter.sendDirectMessage(
+            row.adminUserId,
+            `⏳ *Promemoria sessione staging — "${group.name}"*\n\n` +
+              `La sessione in chat privata scadrà tra circa *${minsLeft} min*.\n` +
+              `• Invia un messaggio di staging per mantenerla aperta oppure */silenzioso fine* per chiuderla.`
+          );
+          if (ok) {
+            await this.repo.markAdminSilentStagingWarningSent(
+              row.channel,
+              row.adminUserId,
+              nowIso
+            );
+            sent++;
+            await this.recordAnalytics({
+              eventType: "admin_auth",
+              channel: dmChannel,
+              chatScope: "dm",
+              rawUserId: row.adminUserId,
+              rawGroupId: group.id,
+              action: "staging_session_warning_sent",
+              status: "ok",
+            });
+          }
+        }
+      } catch (err) {
+        await this.recordAnalytics({
+          eventType: "cron_error",
+          channel: dmChannel,
+          chatScope: "dm",
+          rawUserId: row.adminUserId,
+          rawGroupId: row.targetGroupId ?? undefined,
+          action: "staging_session_expiry_reminder",
+          status: "error",
+          errorCode: sanitizeErrorCode(err),
+        });
+      }
+    }
+
+    return sent;
+  }
+
   async runScheduledTick(
     adapterResolver: (channel: string) => ChannelAdapter | null,
     now: Date = new Date()
@@ -4543,6 +4830,7 @@ export class BotOrchestrator {
     censusDmsSent: number;
     extendedGroups: number;
     yearEndRecapsSent: number;
+    stagingRemindersSent: number;
   }> {
     const startedAt = Date.now();
     const groups = await this.repo.listAllGroups();
@@ -4688,6 +4976,12 @@ export class BotOrchestrator {
       }
     }
 
+    const stagingRemindersSent = await this.processStagingExpiryReminders(
+      groups,
+      adapterResolver,
+      now
+    );
+
     let yearEndRecapsSent = 0;
     const defaultLocal = getLocalDateTime(now, this.cfg.defaultTimezone);
     const recapTime = this.cfg.yearEndRecapTime ?? "18:00";
@@ -4717,7 +5011,13 @@ export class BotOrchestrator {
       latencyMs: Date.now() - startedAt,
     });
 
-    return { remindersSent, censusDmsSent, extendedGroups, yearEndRecapsSent };
+    return {
+      remindersSent,
+      censusDmsSent,
+      extendedGroups,
+      yearEndRecapsSent,
+      stagingRemindersSent,
+    };
   }
 
   // --- ADMIN-ONLY SILENT GROUP ONBOARDING & STAGING ---
@@ -6221,7 +6521,8 @@ export class BotOrchestrator {
           event.senderName,
           now,
           event.media,
-          event.senderId
+          event.senderId,
+          { channel: event.channel, adminUserId: event.senderId }
         );
         const statusPrefix = joinRes.data.alreadyJoined
           ? `✅ *Già presente nel gruppo "${mutedGroup.name}"* — modalità muta attivata.\n\n`
@@ -6659,6 +6960,7 @@ export class BotOrchestrator {
         const pending: PendingAction = {
           type: "admin_staging_commands",
           operations,
+          stagingMeta: { channel: event.channel, adminUserId: event.senderId },
           requestedBy: event.senderName,
           requestedByUserId: event.senderId,
           createdAtIso: now.toISOString(),
@@ -6863,7 +7165,8 @@ export class BotOrchestrator {
           event.senderName,
           now,
           event.media,
-          event.senderId
+          event.senderId,
+          { channel: event.channel, adminUserId: event.senderId }
         );
         await this.deliverReply({
           adapter,
@@ -6969,6 +7272,7 @@ export class BotOrchestrator {
                 const pending: PendingAction = {
                   type: "admin_staging_commands",
                   operations,
+                  stagingMeta: { channel: event.channel, adminUserId: event.senderId },
                   requestedBy: event.senderName,
                   requestedByUserId: event.senderId,
                   createdAtIso: now.toISOString(),
@@ -7248,6 +7552,7 @@ export class BotOrchestrator {
             const pending: PendingAction = {
               type: "admin_staging_commands",
               operations,
+              stagingMeta: { channel: event.channel, adminUserId: event.senderId },
               requestedBy: event.senderName,
               requestedByUserId: event.senderId,
               createdAtIso: now.toISOString(),

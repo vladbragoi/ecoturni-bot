@@ -8,11 +8,29 @@ import type {
   ImportCalendarMemberLink,
   PendingAction,
   ResolvedAdminStagingOp,
+  StagingPendingMeta,
 } from "../types/domain.js";
 import { validateExistingCalendar } from "../types/validators.js";
 
 /** Default 30-minute expiration window so stale destructive actions never linger forever. */
 export const PENDING_ACTION_TTL_MS = 30 * 60 * 1000;
+
+function parseStagingPendingMeta(raw: unknown): StagingPendingMeta | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const channel = typeof rec.channel === "string" ? rec.channel.trim() : "";
+  const adminUserId = typeof rec.adminUserId === "string" ? rec.adminUserId.trim() : "";
+  if (!channel || !adminUserId) return undefined;
+  const warningSentAt =
+    typeof rec.warningSentAt === "string" && rec.warningSentAt.trim()
+      ? rec.warningSentAt.trim()
+      : undefined;
+  return {
+    channel,
+    adminUserId,
+    ...(warningSentAt ? { warningSentAt } : {}),
+  };
+}
 
 export function parsePendingAction(raw: string | null): PendingAction | null {
   if (!raw) return null;
@@ -164,10 +182,12 @@ export function parsePendingAction(raw: string | null): PendingAction | null {
           });
         }
       }
+      const stagingMeta = parseStagingPendingMeta(parsed.stagingMeta);
       return {
         type: "import_calendar",
         calendar: validateExistingCalendar(parsed.calendar),
         ...(memberLinks.length > 0 ? { memberLinks } : {}),
+        ...(stagingMeta ? { stagingMeta } : {}),
         requestedBy: parsed.requestedBy,
         requestedByUserId:
           typeof parsed.requestedByUserId === "string"
@@ -314,9 +334,11 @@ export function parsePendingAction(raw: string | null): PendingAction | null {
         }
       }
       if (operations.length > 0) {
+        const stagingMeta = parseStagingPendingMeta(parsed.stagingMeta);
         return {
           type: "admin_staging_commands",
           operations,
+          ...(stagingMeta ? { stagingMeta } : {}),
           requestedBy: parsed.requestedBy,
           requestedByUserId:
             typeof parsed.requestedByUserId === "string"
@@ -330,6 +352,16 @@ export function parsePendingAction(raw: string | null): PendingAction | null {
   } catch {
     return null;
   }
+}
+
+export function getPendingActionRemainingMs(
+  action: PendingAction,
+  now: Date,
+  ttlMs: number = PENDING_ACTION_TTL_MS
+): number | null {
+  const createdMs = Date.parse(action.createdAtIso);
+  if (!Number.isFinite(createdMs)) return null;
+  return createdMs + ttlMs - now.getTime();
 }
 
 export function isPendingActionExpired(

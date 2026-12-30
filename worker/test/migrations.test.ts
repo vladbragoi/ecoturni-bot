@@ -11,6 +11,7 @@ describe("D1 Migrations Clean Apply & Schema Hardening", () => {
     expect(migrations[0]).toBe("0001_initial.sql");
     expect(migrations).toContain("0011_hardening_and_indexes.sql");
     expect(migrations).toContain("0012_silent_group_staging.sql");
+    expect(migrations).toContain("0013_staging_expiry_reminders.sql");
 
     const { sqlite } = createTestD1();
 
@@ -43,6 +44,13 @@ describe("D1 Migrations Clean Apply & Schema Hardening", () => {
     const mutedCol = groupCols.find((c) => c.name === "reminders_muted");
     expect(mutedCol).toBeDefined();
     expect(mutedCol?.dflt_value).toBe("0");
+
+    const stagingCols = sqlite
+      .prepare("PRAGMA table_info(admin_silent_staging)")
+      .all() as Array<{ name: string }>;
+    const stagingColNames = new Set(stagingCols.map((c) => c.name));
+    expect(stagingColNames.has("expiry_warning_sent_at")).toBe(true);
+    expect(stagingColNames.has("expired_notified_at")).toBe(true);
 
     const regCols = sqlite
       .prepare("PRAGMA table_info(municipal_regulations)")

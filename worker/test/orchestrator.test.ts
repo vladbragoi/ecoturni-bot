@@ -7079,4 +7079,262 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(await localRepo.getMemberByExternalUser(group.id, "900001@lid")).toBeNull();
     expect(waAdapter.groupMessages).toHaveLength(0);
   });
+
+  it("sends deduplicated DM-only reminders before and at expiry for staging operations, armed joins, and staging sessions", async () => {
+    const localDb = createInMemoryD1();
+    const localRepo = new CondoRepository(localDb);
+    const analytics = new AnalyticsService(localDb, "staging-expiry-salt");
+    const adminAuth = new AdminAuthService(localDb, {
+      publicBaseUrl: "https://ecoturni.example.com",
+      sessionSecret: "staging-expiry-secret",
+      analyticsSalt: "staging-expiry-salt",
+      allowlist: {
+        telegramUserIds: ["77001122"],
+        telegramUsernames: [],
+        whatsappNumbers: ["390001112222"],
+      },
+    });
+    const baseNow = new Date("2026-12-30T10:00:00Z");
+    const min = (m: number) => new Date(baseNow.getTime() + m * 60_000);
+    const adminWaId = "390001112222@s.whatsapp.net";
+    const adminTgId = "77001122";
+
+    const { group } = await localRepo.findOrCreateGroup({
+      channel: "whatsapp",
+      externalChatId: "120363000000000120@g.us",
+      name: "Condominio Test Scadenze",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+      initialOnboardingState: "active",
+      remindersMuted: true,
+    });
+    await localRepo.upsertParticipants(group.id, [
+      { externalUserId: "900101@lid", displayName: "Demo Uno", phoneOrHandle: "390001110033" },
+    ]);
+    await localRepo.upsertAdminSilentStaging({
+      channel: "whatsapp",
+      adminUserId: adminWaId,
+      targetGroupId: group.id,
+      armedSilentJoin: false,
+      expiresAtIso: min(24 * 60).toISOString(),
+    });
+
+    const mockLlm: LLMClient = {
+      isConfigured: true,
+      async parseCensusReply() { throw new Error("unused"); },
+      async extractMunicipalSchedule() { throw new Error("unused"); },
+      async extractExistingCalendar() {
+        return {
+          municipality: "Verona",
+          households: ["Famiglia Alpha", "Famiglia Beta"],
+          rules: [],
+          holidays: [],
+          explicitShifts: [
+            { shiftDate: "2027-01-04", binName: "Umido", householdLabel: "Famiglia Alpha" },
+          ],
+          weeklyAssignments: [],
+        };
+      },
+      async extractWasteRegulation() { throw new Error("unused"); },
+      async summarizeWasteRegulation() { return "summary"; },
+      async classifyWasteItem() { return "ok"; },
+      async parseUserIntent() { throw new Error("unused"); },
+    };
+
+    const waAdapter = new MockAdapter();
+    const tgAdapter = new MockAdapter();
+    const orch = new BotOrchestrator(
+      localRepo,
+      mockLlm,
+      {
+        defaultTimezone: "Europe/Rome",
+        defaultReminderTime: "09:00",
+        publicBaseUrl: "https://ecoturni.example.com",
+        censusDmsPerTick: 3,
+      },
+      analytics,
+      adminAuth
+    );
+    const resolve = (ch: string) => (ch === "whatsapp" ? waAdapter : tgAdapter);
+
+    // 1. Pending admin_staging_commands (/silenzioso rimuovi M1)
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "exp-rm-1",
+        chatId: adminWaId,
+        isGroup: false,
+        senderId: adminWaId,
+        senderName: "Admin",
+        text: "/silenzioso rimuovi M1",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: baseNow.toISOString(),
+      },
+      waAdapter,
+      baseNow
+    );
+    waAdapter.directMessages.length = 0;
+
+    // +10m: no warning yet
+    expect((await orch.runScheduledTick(resolve, min(10))).stagingRemindersSent).toBe(0);
+    expect(waAdapter.directMessages).toHaveLength(0);
+
+    // +18m (12m left): 1 pre-expiry warning DM
+    expect((await orch.runScheduledTick(resolve, min(18))).stagingRemindersSent).toBe(1);
+    expect(waAdapter.directMessages).toHaveLength(1);
+    expect(waAdapter.directMessages[0]!.text).toContain("Promemoria staging");
+    expect(waAdapter.directMessages[0]!.text).toContain("confermo");
+    expect(waAdapter.groupMessages).toHaveLength(0);
+
+    // +25m (5m left): deduplicated
+    expect((await orch.runScheduledTick(resolve, min(25))).stagingRemindersSent).toBe(0);
+    expect(waAdapter.directMessages).toHaveLength(1);
+
+    // +31m (expired): cleared in D1 + 1 expiry DM
+    expect((await orch.runScheduledTick(resolve, min(31))).stagingRemindersSent).toBe(1);
+    expect(waAdapter.directMessages).toHaveLength(2);
+    expect(waAdapter.directMessages[1]!.text).toContain("Operazione in staging scaduta");
+    expect((await localRepo.getGroupById(group.id))?.pendingActionJson).toBeNull();
+    expect(waAdapter.groupMessages).toHaveLength(0);
+
+    // +45m: deduplicated
+    expect((await orch.runScheduledTick(resolve, min(45))).stagingRemindersSent).toBe(0);
+    expect(waAdapter.directMessages).toHaveLength(2);
+
+    // 2. Staging DM import_calendar triggers pre-expiry & expiry DMs
+    waAdapter.directMessages.length = 0;
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "whatsapp",
+        eventId: "exp-imp-dm",
+        chatId: adminWaId,
+        isGroup: false,
+        senderId: adminWaId,
+        senderName: "Admin",
+        text: "/importa\n04/01 Umido - Famiglia Alpha",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: min(50).toISOString(),
+      },
+      waAdapter,
+      min(50)
+    );
+    waAdapter.directMessages.length = 0;
+
+    expect((await orch.runScheduledTick(resolve, min(68))).stagingRemindersSent).toBe(1);
+    expect(waAdapter.directMessages[0]!.text).toContain("importazione calendario esistente");
+    expect((await orch.runScheduledTick(resolve, min(81))).stagingRemindersSent).toBe(1);
+    expect(waAdapter.directMessages[1]!.text).toContain("Operazione in staging scaduta");
+    expect((await localRepo.getGroupById(group.id))?.pendingActionJson).toBeNull();
+    expect(waAdapter.groupMessages).toHaveLength(0);
+
+    // 3. Non-staging in-group import_calendar does NOT send admin staging expiry DMs
+    const { group: normalGroup } = await localRepo.findOrCreateGroup({
+      channel: "whatsapp",
+      externalChatId: "120363000000000121@g.us",
+      name: "Condominio Normale",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+      initialOnboardingState: "active",
+      remindersMuted: false,
+    });
+    await localRepo.updateGroupOnboarding(normalGroup.id, {
+      pendingActionJson: JSON.stringify({
+        type: "import_calendar",
+        calendar: {
+          municipality: "Verona",
+          households: ["Famiglia Gamma"],
+          rules: [],
+          explicitShifts: [
+            { shiftDate: "2027-01-04", binName: "Umido", householdLabel: "Famiglia Gamma" },
+          ],
+          weeklyAssignments: [],
+        },
+        requestedBy: "Condomino",
+        requestedByUserId: "900999@lid",
+        createdAtIso: min(100).toISOString(),
+      }),
+    });
+    waAdapter.directMessages.length = 0;
+    waAdapter.groupMessages.length = 0;
+    expect((await orch.runScheduledTick(resolve, min(118))).stagingRemindersSent).toBe(0);
+    expect((await orch.runScheduledTick(resolve, min(131))).stagingRemindersSent).toBe(0);
+    expect(waAdapter.directMessages).toHaveLength(0);
+    expect(waAdapter.groupMessages).toHaveLength(0);
+
+    // 4. Armed silent join (60m TTL) on Telegram + active staging session (24h TTL) on WhatsApp
+    await localRepo.upsertAdminSilentStaging({
+      channel: "telegram",
+      adminUserId: adminTgId,
+      targetGroupId: null,
+      armedSilentJoin: true,
+      expiresAtIso: min(200 + 60).toISOString(),
+    });
+    await localRepo.upsertAdminSilentStaging({
+      channel: "whatsapp",
+      adminUserId: adminWaId,
+      targetGroupId: group.id,
+      armedSilentJoin: false,
+      expiresAtIso: min(200 + 24 * 60).toISOString(),
+    });
+    waAdapter.directMessages.length = 0;
+    tgAdapter.directMessages.length = 0;
+
+    // +30m into armed join: 0 reminders
+    expect((await orch.runScheduledTick(resolve, min(230))).stagingRemindersSent).toBe(0);
+    // +48m (12m left on armed join): 1 TG pre-expiry DM
+    expect((await orch.runScheduledTick(resolve, min(248))).stagingRemindersSent).toBe(1);
+    expect(tgAdapter.directMessages).toHaveLength(1);
+    expect(tgAdapter.directMessages[0]!.text).toContain("Promemoria ingresso silenzioso");
+    // +55m: deduplicated
+    expect((await orch.runScheduledTick(resolve, min(255))).stagingRemindersSent).toBe(0);
+    // +62m: 1 TG expiry DM and armedSilentJoin disarmed
+    expect((await orch.runScheduledTick(resolve, min(262))).stagingRemindersSent).toBe(1);
+    expect(tgAdapter.directMessages).toHaveLength(2);
+    expect(tgAdapter.directMessages[1]!.text).toContain("Ingresso silenzioso scaduto");
+    expect((await localRepo.getLastAdminSilentStaging("telegram", adminTgId))?.armedSilentJoin).toBe(false);
+    // +75m: deduplicated
+    expect((await orch.runScheduledTick(resolve, min(275))).stagingRemindersSent).toBe(0);
+    expect(tgAdapter.groupMessages).toHaveLength(0);
+
+    // Active 24h WA staging session: +22h no reminder
+    expect((await orch.runScheduledTick(resolve, min(200 + 22 * 60))).stagingRemindersSent).toBe(0);
+    // +23h15m (45m left): 1 WA pre-expiry DM
+    expect((await orch.runScheduledTick(resolve, min(200 + 23 * 60 + 15))).stagingRemindersSent).toBe(1);
+    expect(waAdapter.directMessages).toHaveLength(1);
+    expect(waAdapter.directMessages[0]!.text).toContain("Promemoria sessione staging");
+    // +23h40m: deduplicated
+    expect((await orch.runScheduledTick(resolve, min(200 + 23 * 60 + 40))).stagingRemindersSent).toBe(0);
+    // +24h05m: 1 WA expiry DM, targetGroupId preserved for auto-resume
+    expect((await orch.runScheduledTick(resolve, min(200 + 24 * 60 + 5))).stagingRemindersSent).toBe(1);
+    expect(waAdapter.directMessages).toHaveLength(2);
+    expect(waAdapter.directMessages[1]!.text).toContain("Sessione staging scaduta");
+    expect((await localRepo.getLastAdminSilentStaging("whatsapp", adminWaId))?.targetGroupId).toBe(group.id);
+    // +24h20m: deduplicated
+    expect((await orch.runScheduledTick(resolve, min(200 + 24 * 60 + 20))).stagingRemindersSent).toBe(0);
+    expect(waAdapter.groupMessages).toHaveLength(0);
+
+    // 5. Refreshing staging resets reminder flags; ancient expired row (>60m late) stays silent
+    await localRepo.upsertAdminSilentStaging({
+      channel: "telegram",
+      adminUserId: adminTgId,
+      targetGroupId: null,
+      armedSilentJoin: true,
+      expiresAtIso: min(300).toISOString(),
+    });
+    const refreshed = await localRepo.getLastAdminSilentStaging("telegram", adminTgId);
+    expect(refreshed?.expiryWarningSentAt).toBeNull();
+    expect(refreshed?.expiredNotifiedAt).toBeNull();
+
+    tgAdapter.directMessages.length = 0;
+    // Run tick 2 hours past expiry (outside 60m grace cutoff)
+    expect((await orch.runScheduledTick(resolve, min(420))).stagingRemindersSent).toBe(0);
+    expect(tgAdapter.directMessages).toHaveLength(0);
+    const stale = await localRepo.getLastAdminSilentStaging("telegram", adminTgId);
+    expect(stale?.armedSilentJoin).toBe(false);
+    expect(stale?.expiredNotifiedAt).not.toBeNull();
+  });
 });

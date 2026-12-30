@@ -2090,6 +2090,20 @@ export class CondoRepository {
 
   // --- ADMIN SILENT STAGING ---
 
+  private mapAdminSilentStagingRow(row: Record<string, unknown>): AdminSilentStaging {
+    return {
+      channel: String(row.channel),
+      adminUserId: String(row.admin_user_id),
+      targetGroupId: row.target_group_id ? String(row.target_group_id) : null,
+      armedSilentJoin: Number(row.armed_silent_join) === 1,
+      expiresAt: String(row.expires_at),
+      expiryWarningSentAt: row.expiry_warning_sent_at
+        ? String(row.expiry_warning_sent_at)
+        : null,
+      expiredNotifiedAt: row.expired_notified_at ? String(row.expired_notified_at) : null,
+    };
+  }
+
   async upsertAdminSilentStaging(params: {
     channel: string;
     adminUserId: string;
@@ -2099,12 +2113,14 @@ export class CondoRepository {
   }): Promise<void> {
     await this.db
       .prepare(
-        `INSERT INTO admin_silent_staging (channel, admin_user_id, target_group_id, armed_silent_join, expires_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, datetime('now'))
+        `INSERT INTO admin_silent_staging (channel, admin_user_id, target_group_id, armed_silent_join, expires_at, expiry_warning_sent_at, expired_notified_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, NULL, NULL, datetime('now'))
          ON CONFLICT(channel, admin_user_id) DO UPDATE SET
            target_group_id = excluded.target_group_id,
            armed_silent_join = excluded.armed_silent_join,
            expires_at = excluded.expires_at,
+           expiry_warning_sent_at = NULL,
+           expired_notified_at = NULL,
            updated_at = datetime('now')`
       )
       .bind(
@@ -2124,20 +2140,14 @@ export class CondoRepository {
   ): Promise<AdminSilentStaging | null> {
     const row = await this.db
       .prepare(
-        `SELECT channel, admin_user_id, target_group_id, armed_silent_join, expires_at
+        `SELECT channel, admin_user_id, target_group_id, armed_silent_join, expires_at, expiry_warning_sent_at, expired_notified_at
          FROM admin_silent_staging
          WHERE channel = ? AND admin_user_id = ? AND expires_at > ?`
       )
       .bind(channel, adminUserId, nowIso)
       .first<Record<string, unknown>>();
     if (!row) return null;
-    return {
-      channel: String(row.channel),
-      adminUserId: String(row.admin_user_id),
-      targetGroupId: row.target_group_id ? String(row.target_group_id) : null,
-      armedSilentJoin: Number(row.armed_silent_join) === 1,
-      expiresAt: String(row.expires_at),
-    };
+    return this.mapAdminSilentStagingRow(row);
   }
 
   async getLastAdminSilentStaging(
@@ -2146,20 +2156,14 @@ export class CondoRepository {
   ): Promise<AdminSilentStaging | null> {
     const row = await this.db
       .prepare(
-        `SELECT channel, admin_user_id, target_group_id, armed_silent_join, expires_at
+        `SELECT channel, admin_user_id, target_group_id, armed_silent_join, expires_at, expiry_warning_sent_at, expired_notified_at
          FROM admin_silent_staging
          WHERE channel = ? AND admin_user_id = ?`
       )
       .bind(channel, adminUserId)
       .first<Record<string, unknown>>();
     if (!row) return null;
-    return {
-      channel: String(row.channel),
-      adminUserId: String(row.admin_user_id),
-      targetGroupId: row.target_group_id ? String(row.target_group_id) : null,
-      armedSilentJoin: Number(row.armed_silent_join) === 1,
-      expiresAt: String(row.expires_at),
-    };
+    return this.mapAdminSilentStagingRow(row);
   }
 
   async findArmedSilentJoinStaging(
@@ -2169,7 +2173,7 @@ export class CondoRepository {
   ): Promise<AdminSilentStaging | null> {
     const { results } = await this.db
       .prepare(
-        `SELECT channel, admin_user_id, target_group_id, armed_silent_join, expires_at
+        `SELECT channel, admin_user_id, target_group_id, armed_silent_join, expires_at, expiry_warning_sent_at, expired_notified_at
          FROM admin_silent_staging
          WHERE channel = ? AND armed_silent_join = 1 AND expires_at > ?
          ORDER BY updated_at DESC`
@@ -2182,13 +2186,51 @@ export class CondoRepository {
     const candidateSet = new Set(candidateUserIds);
     const matched =
       rows.find((r) => candidateSet.has(String(r.admin_user_id))) ?? rows[0]!;
-    return {
-      channel: String(matched.channel),
-      adminUserId: String(matched.admin_user_id),
-      targetGroupId: matched.target_group_id ? String(matched.target_group_id) : null,
-      armedSilentJoin: Number(matched.armed_silent_join) === 1,
-      expiresAt: String(matched.expires_at),
-    };
+    return this.mapAdminSilentStagingRow(matched);
+  }
+
+  async listAdminSilentStagingsPendingExpiryCheck(): Promise<AdminSilentStaging[]> {
+    const { results } = await this.db
+      .prepare(
+        `SELECT channel, admin_user_id, target_group_id, armed_silent_join, expires_at, expiry_warning_sent_at, expired_notified_at
+         FROM admin_silent_staging
+         WHERE expired_notified_at IS NULL`
+      )
+      .all<Record<string, unknown>>();
+    return (results ?? []).map((row) => this.mapAdminSilentStagingRow(row));
+  }
+
+  async markAdminSilentStagingWarningSent(
+    channel: string,
+    adminUserId: string,
+    sentAtIso: string
+  ): Promise<void> {
+    await this.db
+      .prepare(
+        `UPDATE admin_silent_staging
+         SET expiry_warning_sent_at = ?, updated_at = datetime('now')
+         WHERE channel = ? AND admin_user_id = ?`
+      )
+      .bind(sentAtIso, channel, adminUserId)
+      .run();
+  }
+
+  async markAdminSilentStagingExpiredNotified(
+    channel: string,
+    adminUserId: string,
+    notifiedAtIso: string,
+    disarmSilentJoin: boolean
+  ): Promise<void> {
+    await this.db
+      .prepare(
+        `UPDATE admin_silent_staging
+         SET expired_notified_at = ?,
+             armed_silent_join = CASE WHEN ? = 1 THEN 0 ELSE armed_silent_join END,
+             updated_at = datetime('now')
+         WHERE channel = ? AND admin_user_id = ?`
+      )
+      .bind(notifiedAtIso, disarmSilentJoin ? 1 : 0, channel, adminUserId)
+      .run();
   }
 
   async clearAdminSilentStaging(channel: string, adminUserId: string): Promise<void> {
