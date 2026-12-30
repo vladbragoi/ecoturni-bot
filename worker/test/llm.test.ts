@@ -1673,4 +1673,59 @@ describe("FreeLLMRouter OpenRouter PDF and fallback behavior", () => {
     expect(out).not.toContain("<think>");
     expect(out).toBe("♻️ *Plastica e Metalli*\n\n• Conferisci pulita.");
   });
+
+  it("uses fast non-thinking workersAiModel fallback and compact weeklyAssignments prompt for extractExistingCalendar", async () => {
+    const calledModels: string[] = [];
+    let capturedSystem = "";
+    const runMock = vi.fn(async (model: string, input: Record<string, unknown>) => {
+      calledModels.push(model);
+      capturedSystem = String(
+        (input.messages as Array<{ content: string }>)[0]?.content ?? ""
+      );
+      if (calledModels.length === 1) {
+        throw new Error("timeout");
+      }
+      return {
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                municipality: "Verona",
+                households: ["Fam. Alpha"],
+                rules: [],
+                holidays: [],
+                explicitShifts: [],
+                weeklyAssignments: [
+                  { weekStartDate: "2027-01-04", householdLabel: "Fam. Alpha" },
+                ],
+              }),
+            },
+          },
+        ],
+      };
+    });
+
+    const router = new FreeLLMRouter({
+      workersAi: { run: runMock },
+      workersAiTextModel: "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+      workersAiModel: "@cf/mistralai/mistral-small-3.1-24b-instruct",
+      workersAiFallbackModel: "@cf/qwen/qwen3.8-27b",
+      providerOrder: ["workers_ai"],
+    });
+
+    const extracted = await router.extractExistingCalendar({
+      messageText: "Dal 04/01 al 10/01: Fam. Alpha",
+      currentYear: 2026,
+      todayIso: "2026-12-30",
+    });
+
+    expect(calledModels).toEqual([
+      "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+      "@cf/mistralai/mistral-small-3.1-24b-instruct",
+    ]);
+    expect(capturedSystem).toContain("JSON minificato su una sola riga");
+    expect(capturedSystem).toContain("usa SEMPRE weeklyAssignments");
+    expect(extracted.weeklyAssignments).toHaveLength(1);
+    expect(extracted.explicitShifts).toHaveLength(0);
+  });
 });

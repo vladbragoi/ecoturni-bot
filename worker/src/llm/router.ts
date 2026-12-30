@@ -807,13 +807,16 @@ export class FreeLLMRouter implements LLMClient {
       : params.systemInstruction;
 
     const isImage = params.media?.kind === "image";
+    const isLargeStructured = !isImage && (params.maxTokens ?? 2048) >= 3000;
     const models = isImage
       ? [...new Set([this.workersAiModel, this.workersAiFallbackModel])]
-      : [...new Set([this.workersAiTextModel, this.workersAiFallbackModel])];
+      : isLargeStructured
+        ? [...new Set([this.workersAiTextModel, this.workersAiModel])]
+        : [...new Set([this.workersAiTextModel, this.workersAiFallbackModel])];
     const timeoutsMs = isImage
       ? [11_000, 7_000]
-      : (params.maxTokens ?? 2048) >= 3000
-        ? [15_000, 8_000]
+      : isLargeStructured
+        ? [11_000, 8_000]
         : [10_000, 7_000];
     let lastError: unknown;
 
@@ -987,7 +990,7 @@ export class FreeLLMRouter implements LLMClient {
     const isImage = params.media?.kind === "image";
     // Stay strictly under Cloudflare Workers' hard 30s ctx.waitUntil() cutoff
     // so replies, error messages, and D1 analytics always complete.
-    const deadlineMs = Date.now() + (isDocument ? 25_000 : isImage ? 23_000 : 20_000);
+    const deadlineMs = Date.now() + (isDocument ? 27_000 : isImage ? 23_000 : 20_000);
     let effectivePrompt = params.prompt;
     let effectiveMedia = params.media;
 
@@ -1201,12 +1204,14 @@ export class FreeLLMRouter implements LLMClient {
       "Estrai: " +
       "1) municipality (se presente, altrimenti null); " +
       "2) households: elenco ORDINATO e senza duplicati dei nomi di condomini/nuclei cosi come compaiono nel calendario; " +
-      "3) explicitShifts: se il calendario indica date esatte + bidoni/frazioni + nucleo/condomino, copiali 1:1 con shiftDate in formato YYYY-MM-DD; " +
-      "4) weeklyAssignments: se il calendario assegna intere settimane a un nucleo (es. 'Dal 05/01 al 11/01: Fam. Rossi' o 'Settimana 1: Int. 2'), inserisci weekStartDate in YYYY-MM-DD (il lunedi o data iniziale della settimana) e householdLabel; " +
+      "3) explicitShifts: SOLO se nella stessa settimana condomini diversi espongono bidoni diversi, copia date esatte + bidoni/frazioni + nucleo con shiftDate in formato YYYY-MM-DD; " +
+      "4) weeklyAssignments: se il calendario assegna un'intera settimana (es. dal lunedi alla domenica, 'Dal 05/01 al 11/01: Fam. Rossi' o 'Settimana 1: Int. 2') a un singolo nucleo/condomino, inserisci weekStartDate in YYYY-MM-DD (il lunedi o data iniziale della settimana) e householdLabel; " +
       "5) rules e holidays: solo se sul foglio compaiono anche i giorni fissi di raccolta del Comune o eccezioni/festivita, altrimenti lascia array vuoti []. " +
+      "REGOLA FONDAMENTALE weeklyAssignments vs explicitShifts: se il calendario assegna un'intera settimana a un singolo nucleo/condomino, usa SEMPRE weeklyAssignments (1 sola voce per settimana) e lascia explicitShifts: []! Usa explicitShifts SOLO se nella stessa settimana condomini diversi espongono bidoni diversi. " +
+      "Per calendari molto lunghi, includi almeno tutte le settimane/turni dalla settimana corrente (todayIso) in avanti. " +
       "Risolvi le date senza anno in base a todayIso/currentYear (es. se todayIso e fine dicembre 2026 e vedi '05/01', usa '2027-01-05'). " +
       "L'input puo includere una tabella Markdown estratta da un PDF (colonne con date/settimane, bidoni e nomi dei condomini/nuclei): estrai TUTTE le righe con date/settimane e nomi esattamente come riportate. " +
-      "Rispondi ESCLUSIVAMENTE in JSON conforme allo schema.";
+      "OUTPUT COMPATTO OBBLIGATORIO: rispondi ESCLUSIVAMENTE con JSON minificato su una sola riga (senza spazi inutili, indentazione o a capo) conforme allo schema, omettendo il campo note quando e null o vuoto.";
 
     const prompt = [
       `Data di oggi (riferimento): ${params.todayIso} (anno corrente: ${params.currentYear})`,

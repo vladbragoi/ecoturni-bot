@@ -5461,4 +5461,185 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(waAdapter.groupMessages).toHaveLength(2);
     expect(waAdapter.groupMessages.at(-1)?.text).toContain("Umido");
   });
+
+  it("answers admin silent how-to bypassing pending census, shows admin /aiuto only to admins, and answers staging shift queries privately", async () => {
+    const localDb = createInMemoryD1();
+    const localRepo = new CondoRepository(localDb);
+    const analytics = new AnalyticsService(localDb, "silent-ux-salt");
+    const adminAuth = new AdminAuthService(localDb, {
+      publicBaseUrl: "https://ecoturni.example.com",
+      sessionSecret: "silent-ux-session-secret",
+      analyticsSalt: "silent-ux-salt",
+      allowlist: {
+        telegramUserIds: [],
+        telegramUsernames: [],
+        whatsappNumbers: ["390001112222"],
+      },
+    });
+
+    // Existing group with pending census for the admin user
+    const { group: censusGroup } = await localRepo.findOrCreateGroup({
+      channel: "whatsapp",
+      externalChatId: "120363000000000010@g.us",
+      name: "Gruppo Test",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    await localRepo.upsertParticipants(censusGroup.id, [
+      { externalUserId: "390001112222@s.whatsapp.net", displayName: "Admin" },
+    ]);
+
+    let parseCensusCalled = 0;
+    const mockLlm: LLMClient = {
+      isConfigured: true,
+      async parseCensusReply() {
+        parseCensusCalled++;
+        return {
+          understood: false,
+          participates: null,
+          householdLabel: null,
+          sharedWithNames: [],
+          isPrimaryContact: true,
+          notifyAllMembers: false,
+          clarificationQuestion: "Non chiaro",
+        };
+      },
+      async extractMunicipalSchedule() { throw new Error("unused"); },
+      async extractExistingCalendar() { throw new Error("unused"); },
+      async extractWasteRegulation() { throw new Error("unused"); },
+      async summarizeWasteRegulation() { return "summary"; },
+      async classifyWasteItem() { return "ok"; },
+      async parseUserIntent() {
+        return {
+          intent: "unknown",
+          targetHouseholdHint: null,
+          wasteItemQuery: null,
+          binFilter: null,
+          targetDateIso: null,
+          municipalityName: null,
+          regulationText: null,
+          conversationalReply: null,
+        };
+      },
+    };
+
+    const mockBridge = {
+      async joinGroupWithInviteLink() {
+        return {
+          ok: true as const,
+          data: {
+            ok: true,
+            chatId: "120363000000000055@g.us",
+            chatName: "Scala C Muta",
+            alreadyJoined: true,
+            participants: [
+              { externalUserId: "390001112222@s.whatsapp.net", displayName: "Admin" },
+            ],
+          },
+        };
+      },
+    } as unknown as HttpBridgeAdapter;
+
+    const waAdapter = new MockAdapter();
+    const orch = new BotOrchestrator(
+      localRepo,
+      mockLlm,
+      {
+        defaultTimezone: "Europe/Rome",
+        defaultReminderTime: "09:00",
+        publicBaseUrl: "https://ecoturni.example.com",
+        censusDmsPerTick: 2,
+      },
+      analytics,
+      adminAuth,
+      mockBridge
+    );
+    const now = new Date("2026-12-30T10:30:00.000Z");
+
+    const sendDm = (id: string, sender: string, text: string) =>
+      orch.handleEvent(
+        {
+          type: "message",
+          channel: "whatsapp",
+          eventId: id,
+          chatId: sender,
+          isGroup: false,
+          senderId: sender,
+          senderName: "User",
+          text,
+          isMentioningBot: false,
+          isReplyToBot: false,
+          timestampIso: now.toISOString(),
+        },
+        waAdapter,
+        now
+      );
+
+    // 1. Admin /aiuto shows /silenzioso; non-admin /aiuto hides it
+    await sendDm("u-help-admin", "390001112222@s.whatsapp.net", "/aiuto");
+    expect(waAdapter.directMessages.at(-1)?.text).toContain("/silenzioso");
+
+    await sendDm("u-help-user", "390009998888@s.whatsapp.net", "/aiuto");
+    expect(waAdapter.directMessages.at(-1)?.text).not.toContain("/silenzioso");
+    expect(waAdapter.directMessages.at(-1)?.text).not.toContain("Comandi Admin");
+
+    // 2. Natural how-to question bypasses pending censusTarget and returns /silenzioso guide
+    await sendDm(
+      "u-howto",
+      "390001112222@s.whatsapp.net",
+      "Come posso aggiungere un gruppo silenziosamente?"
+    );
+    expect(parseCensusCalled).toBe(0);
+    expect(waAdapter.directMessages.at(-1)?.text).toContain("Configurazione silenziosa gruppi");
+
+    // 3. Re-pasting WA invite link with a shift query returns clear empty-calendar notice (not repeated join banner)
+    await sendDm(
+      "u-link-query",
+      "390001112222@s.whatsapp.net",
+      "Quali sono i prossimi turni del gruppo https://chat.whatsapp.com/AbCdEfGhIjKlMnOpQrStUv"
+    );
+    const linkQueryReply = waAdapter.directMessages.at(-1)?.text ?? "";
+    expect(linkQueryReply).toContain("Scala C Muta");
+    expect(linkQueryReply).toContain("nessun turno ancora importato");
+    expect(linkQueryReply).not.toContain("Già presente nel gruppo");
+    expect(waAdapter.groupMessages).toHaveLength(0);
+
+    // 4. Populate a shift and verify both active staging query and /silenzioso turni/stato return shifts privately
+    const stagedGroup = await localRepo.getGroupByExternalChat(
+      "whatsapp",
+      "120363000000000055@g.us"
+    );
+    const hh = await localRepo.createHousehold({
+      groupId: stagedGroup!.id,
+      label: "Fam. Verde",
+      participates: true,
+    });
+    await localRepo.replaceFutureShifts(stagedGroup!.id, "2026-12-30", [
+      {
+        groupId: stagedGroup!.id,
+        shiftDate: "2026-12-31",
+        binName: "Plastica",
+        householdId: hh.id,
+        status: "scheduled",
+        note: null,
+      },
+    ]);
+
+    await sendDm("u-stg-q", "390001112222@s.whatsapp.net", "Quali sono i prossimi turni?");
+    expect(waAdapter.directMessages.at(-1)?.text).toContain("Plastica");
+    expect(waAdapter.directMessages.at(-1)?.text).toContain("Fam. Verde");
+
+    await sendDm("u-stg-turni", "390001112222@s.whatsapp.net", "/silenzioso turni");
+    expect(waAdapter.directMessages.at(-1)?.text).toContain("Plastica");
+
+    await sendDm("u-stg-stato", "390001112222@s.whatsapp.net", "/silenzioso stato");
+    expect(waAdapter.directMessages.at(-1)?.text).toContain("Nuclei attivi: *1*");
+    expect(waAdapter.groupMessages).toHaveLength(0);
+
+    // 5. Non-admin remains strictly blocked from querying staging shifts
+    await sendDm("u-nonadmin-q", "390009998888@s.whatsapp.net", "Quali sono i prossimi turni?");
+    expect(waAdapter.directMessages.at(-1)?.text).toContain(
+      "Informazioni condominiali non disponibili"
+    );
+  });
 });

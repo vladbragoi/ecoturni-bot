@@ -85,6 +85,10 @@ const ADMIN_SILENT_CMD_RE = /^\/(?:silenzioso|staging|setup_silenzioso)(?:@\w+)?
 const ADMIN_UNMUTE_CMD_RE = /^\/(?:attiva|unmute)(?:@\w+)?(?:\s|$)/i;
 const ADMIN_MUTE_CMD_RE = /^\/(?:muta|silenzia)(?:@\w+)?(?:\s|$)/i;
 const ADMIN_SILENT_TTL_MS = 60 * 60_000;
+const ADMIN_SILENT_HOWTO_RE =
+  /(?:(?:aggiung\w*|inseri\w*|metter\w*|configur\w*)[\s\S]{0,30}\bgrupp\w*[\s\S]{0,30}\b(?:silenzios\w*|mut[oa]|senza\s+disturb\w*)|\b(?:modalit[àa]\s+silenzios\w*|grupp\w*\s+silenzios\w*|aggiung\w*\s+silenzios\w*))/i;
+const DM_STAGING_QUERY_RE =
+  /\b(?:prossim[oi]\s+turn[oi]|turn[oi]\s+(?:del|di|attuale|attuali)|a\s+chi\s+tocca|chi\s+(?:è|e)\s+di\s+turno|oggi|calendario\s+attuale|mostrami\s+il\s+calendario|stato\s+del\s+gruppo)\b/i;
 
 export interface OrchestratorConfig {
   defaultTimezone: string;
@@ -953,6 +957,10 @@ export class BotOrchestrator {
     if (
       censusTarget &&
       !DM_GROUP_QUERY_RE.test(trimmedDm) &&
+      !DM_META_OR_ACK_RE.test(trimmedDm) &&
+      !/^(?:come\s+(?:posso|si|funzion)|cosa\s+(?:sai|puoi)|chi\s+sei|aiuto\b)/i.test(
+        trimmedDm
+      ) &&
       event.media?.kind !== "image" &&
       !WASTE_QUESTION_RE.test(trimmedDm) &&
       !REGULATION_KEYWORD_RE.test(trimmedDm)
@@ -1357,7 +1365,12 @@ export class BotOrchestrator {
 
     if (isDm) {
       if (cmd === "/start" || cmd === "/aiuto" || cmd === "/help" || cmd === "/info") {
-        return this.formatPrivateChatHelpText();
+        const isAdmin = Boolean(
+          this.adminAuth?.isConfigured() &&
+            this.adminAuth.authorize(event.channel, event.senderId, event.senderHandle)
+              .authorized
+        );
+        return this.formatPrivateChatHelpText(isAdmin);
       }
       if (cmd === "/riepilogo" || cmd === "/wrapped") {
         return this.handlePersonalYearRecap({
@@ -1868,7 +1881,12 @@ export class BotOrchestrator {
 
     if (!this.llm.isConfigured) {
       if (isDm) {
-        return this.formatPrivateChatHelpText();
+        const isAdmin = Boolean(
+          this.adminAuth?.isConfigured() &&
+            this.adminAuth.authorize(event.channel, event.senderId, event.senderHandle)
+              .authorized
+        );
+        return this.formatPrivateChatHelpText(isAdmin);
       }
       const member = await this.repo.getMemberByExternalUser(group.id, event.senderId);
       if (member?.householdId) {
@@ -2049,8 +2067,14 @@ export class BotOrchestrator {
             ? this.handleSummarizeWasteRegulation(regGroup, { includeGroupLinks: false })
             : this.formatFullWasteRegulation(regGroup, { includeGroupLinks: false });
         }
-        case "help":
-          return this.formatPrivateChatHelpText();
+        case "help": {
+          const isAdmin = Boolean(
+            this.adminAuth?.isConfigured() &&
+              this.adminAuth.authorize(event.channel, event.senderId, event.senderHandle)
+                .authorized
+          );
+          return this.formatPrivateChatHelpText(isAdmin);
+        }
         case "update_municipality":
           return this.handlePersonalDmMunicipality(event, dmIntent.municipalityName ?? "");
         case "year_recap":
@@ -4062,7 +4086,13 @@ export class BotOrchestrator {
     );
   }
 
-  private formatPrivateChatHelpText(): string {
+  private formatPrivateChatHelpText(isAdmin = false): string {
+    const adminSection = isAdmin
+      ? `\n\n🔒 *Comandi Admin (visibili solo a te):*\n` +
+        `• */silenzioso* — aggiungi/configura un gruppo in silenzio (link WhatsApp o finestra Telegram)\n` +
+        `• */attiva* / */muta* — attiva o metti in pausa un gruppo\n` +
+        `• */admin* / */wa* — dashboard analytics e pairing WhatsApp`
+      : "";
     return (
       `♻️ *EcoTurni AI — Chat privata*\n\n` +
       `Qui in chat privata posso aiutarti con la *raccolta differenziata* e il tuo riepilogo personale:\n` +
@@ -4073,7 +4103,8 @@ export class BotOrchestrator {
       `• */dove <oggetto>* — Chiedi dove conferire un rifiuto\n` +
       `• */regolamento* — Sintesi del regolamento rifiuti (*/regolamento completo* per il testo integrale)\n` +
       `• */riepilogo* — Il tuo bilancio personale dell'anno (es. _"Com'è andato il mio 2026?"_)\n\n` +
-      `🔒 Per privacy, in chat privata non fornisco né modifico dati di condomini o gruppi configurati: per turni, calendario e gestione condominiale scrivimi direttamente nel *gruppo del tuo condominio* citandomi.`
+      `🔒 Per privacy, in chat privata non fornisco né modifico dati di condomini o gruppi configurati: per turni, calendario e gestione condominiale scrivimi direttamente nel *gruppo del tuo condominio* citandomi.` +
+      adminSection
     );
   }
 
@@ -4382,6 +4413,80 @@ export class BotOrchestrator {
     }
   }
 
+  private formatAdminSilentGuide(statusLine: string): string {
+    return (
+      `🔇 *Configurazione silenziosa gruppi (solo Admin)*\n\n` +
+      `Stato: ${statusLine}\n\n` +
+      `• Incolla un link \`https://chat.whatsapp.com/...\` per entrare silenziosamente su WhatsApp\n` +
+      `• */silenzioso telegram* — arma l'ingresso silenzioso su Telegram (60 min)\n` +
+      `• */silenzioso gruppi* — elenca e seleziona un gruppo\n` +
+      `• */silenzioso turni* / */silenzioso stato* — consulta turni o stato del gruppo in staging\n` +
+      `• */silenzioso comune <Nome>* — imposta il comune in silenzio\n` +
+      `• */silenzioso link* — ottieni link web e .ics\n` +
+      `• */attiva* / */muta* — attiva o metti in pausa il gruppo\n` +
+      `• */silenzioso fine* — esci dallo staging`
+    );
+  }
+
+  private async formatAdminStagingGroupReport(
+    group: CondoGroup,
+    now: Date,
+    mode: "upcoming" | "today" | "status"
+  ): Promise<string> {
+    const muteLabel = group.remindersMuted ? "🔇 Muto" : "✅ Attivo";
+    const { isoDate: todayIso } = getLocalDateTime(now, group.timezone);
+    const [upcoming, households] = await Promise.all([
+      this.repo.listUpcomingShifts(group.id, todayIso, 10),
+      this.repo.listHouseholds(group.id),
+    ]);
+    const activeHouseholds = households.filter((h) => h.participates);
+
+    if (mode === "today") {
+      if (upcoming.length === 0) {
+        return (
+          `ℹ️ *${group.name}* (${muteLabel}): nessun turno ancora importato.\n\n` +
+          `📥 Inoltra qui la foto o il PDF del calendario (oppure incolla il testo dopo */importa*) per caricarlo senza scrivere nel gruppo.`
+        );
+      }
+      return this.formatTodayShifts(group, now);
+    }
+
+    if (mode === "upcoming") {
+      if (upcoming.length === 0) {
+        return (
+          `ℹ️ *${group.name}* (${muteLabel}): nessun turno ancora importato.\n\n` +
+          `📥 Inoltra qui la foto o il PDF del calendario (oppure incolla il testo dopo */importa*) per caricarlo senza scrivere nel gruppo.`
+        );
+      }
+      const [shiftsText, { webUrl }] = await Promise.all([
+        this.formatUpcomingShifts(group, now),
+        this.getCalendarUrls(group, now),
+      ]);
+      return (
+        `📌 *${group.name}* (${muteLabel})\n\n` +
+        `${shiftsText}\n\n` +
+        `🌐 *Calendario Web / PDF:* ${webUrl}`
+      );
+    }
+
+    const lines = [
+      `📊 *Stato gruppo in staging — "${group.name}"*`,
+      `• Canale: *${group.channel}* (${muteLabel})`,
+      `• Comune: *${group.municipality ?? "Non specificato"}*`,
+      `• Nuclei attivi: *${activeHouseholds.length}*`,
+      `• Prossimi turni futuri caricati: *${upcoming.length}${upcoming.length === 10 ? "+" : ""}*`,
+    ];
+    if (upcoming.length > 0) {
+      const { webUrl } = await this.getCalendarUrls(group, now);
+      lines.push(`\n🌐 *Calendario Web / PDF:* ${webUrl}`);
+    } else {
+      lines.push(
+        `\n📥 Inoltra qui la foto o il PDF del calendario (oppure usa */importa*) per caricarlo silenziosamente.`
+      );
+    }
+    return lines.join("\n");
+  }
+
   private async tryHandleAdminSilentStagingDm(
     event: IncomingMessageEvent,
     adapter: ChannelAdapter,
@@ -4468,6 +4573,24 @@ export class BotOrchestrator {
 
     // A. Direct WhatsApp invite-link silent join (via /silenzioso <link> or pasted directly by admin)
     const waMatch = trimmedDm.match(WA_INVITE_LINK_RE);
+    const isTgInviteLinkEarly = TG_INVITE_LINK_RE.test(trimmedDm);
+    if (!isSilentCmd && !waMatch && !isTgInviteLinkEarly && ADMIN_SILENT_HOWTO_RE.test(trimmedDm)) {
+      let statusLine = "Nessuna sessione attiva.";
+      if (staging?.targetGroupId) {
+        const target = await this.repo.getGroupById(staging.targetGroupId);
+        if (target) {
+          statusLine = `Gruppo selezionato: *${target.name}* [${target.channel}] (${target.remindersMuted ? "🔇 Muto" : "✅ Attivo"})`;
+        }
+      } else if (staging?.armedSilentJoin) {
+        statusLine = "Ingresso silenzioso *armato* (scade a breve).";
+      }
+      await adapter.sendDirectMessage(
+        event.senderId,
+        this.formatAdminSilentGuide(statusLine)
+      );
+      return true;
+    }
+
     if (waMatch) {
       if (!this.whatsappBridge) {
         await adapter.sendDirectMessage(
@@ -4586,6 +4709,20 @@ export class BotOrchestrator {
           text: statusPrefix + importReply,
           progressMessageId,
         });
+        return true;
+      }
+
+      if (
+        DM_STAGING_QUERY_RE.test(remainingText) &&
+        !/\b(?:importa|copia|ecco|carica|aggiorna)\b/i.test(remainingText)
+      ) {
+        const mode = /\b(?:oggi|a\s+chi\s+tocca|chi\s+(?:è|e)\s+di\s+turno)\b/i.test(
+          remainingText
+        )
+          ? "today"
+          : "upcoming";
+        const report = await this.formatAdminStagingGroupReport(mutedGroup, now, mode);
+        await adapter.sendDirectMessage(event.senderId, report);
         return true;
       }
 
@@ -4797,6 +4934,34 @@ export class BotOrchestrator {
         return true;
       }
 
+      if (sub === "turni") {
+        if (!staging?.targetGroupId) {
+          await adapter.sendDirectMessage(
+            event.senderId,
+            "ℹ️ Nessun gruppo in staging. Usa prima */silenzioso <link-whatsapp>* o */silenzioso seleziona <N>*."
+          );
+          return true;
+        }
+        const target = await this.repo.getGroupById(staging.targetGroupId);
+        if (!target) {
+          await this.repo.clearAdminSilentStaging(event.channel, event.senderId);
+          await adapter.sendDirectMessage(event.senderId, "⚠️ Gruppo in staging non più trovato.");
+          return true;
+        }
+        const report = await this.formatAdminStagingGroupReport(target, now, "upcoming");
+        await adapter.sendDirectMessage(event.senderId, report);
+        return true;
+      }
+
+      if (sub === "stato" && staging?.targetGroupId) {
+        const target = await this.repo.getGroupById(staging.targetGroupId);
+        if (target) {
+          const report = await this.formatAdminStagingGroupReport(target, now, "status");
+          await adapter.sendDirectMessage(event.senderId, report);
+          return true;
+        }
+      }
+
       // Bare /silenzioso or /silenzioso stato
       let statusLine = "Nessuna sessione attiva.";
       if (staging?.targetGroupId) {
@@ -4809,15 +4974,7 @@ export class BotOrchestrator {
       }
       await adapter.sendDirectMessage(
         event.senderId,
-        `🔇 *Configurazione silenziosa gruppi (solo Admin)*\n\n` +
-          `Stato: ${statusLine}\n\n` +
-          `• Incolla un link \`https://chat.whatsapp.com/...\` per entrare silenziosamente su WhatsApp\n` +
-          `• */silenzioso telegram* — arma l'ingresso silenzioso su Telegram (60 min)\n` +
-          `• */silenzioso gruppi* — elenca e seleziona un gruppo\n` +
-          `• */silenzioso comune <Nome>* — imposta il comune in silenzio\n` +
-          `• */silenzioso link* — ottieni link web e .ics\n` +
-          `• */attiva* / */muta* — attiva o metti in pausa il gruppo\n` +
-          `• */silenzioso fine* — esci dallo staging`
+        this.formatAdminSilentGuide(statusLine)
       );
       return true;
     }
@@ -4912,6 +5069,34 @@ export class BotOrchestrator {
           text: reply,
           progressMessageId,
         });
+        return true;
+      }
+
+      if (
+        !event.media &&
+        DM_STAGING_QUERY_RE.test(trimmedDm) &&
+        !IMPORT_CALENDAR_RE.test(trimmedDm)
+      ) {
+        const mode = /\b(?:oggi|a\s+chi\s+tocca|chi\s+(?:è|e)\s+di\s+turno)\b/i.test(
+          trimmedDm
+        )
+          ? "today"
+          : /\bstato\s+del\s+gruppo\b/i.test(trimmedDm)
+            ? "status"
+            : "upcoming";
+        await this.repo.upsertAdminSilentStaging({
+          channel: event.channel,
+          adminUserId: event.senderId,
+          targetGroupId: targetGroup.id,
+          armedSilentJoin: false,
+          expiresAtIso,
+        });
+        const report = await this.formatAdminStagingGroupReport(
+          targetGroup,
+          now,
+          mode
+        );
+        await adapter.sendDirectMessage(event.senderId, report);
         return true;
       }
     }
