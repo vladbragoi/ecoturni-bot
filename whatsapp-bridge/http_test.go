@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 )
 
@@ -347,5 +349,40 @@ func TestHTTPGroupJoinLinkEndpoint(t *testing.T) {
 	srv.Handler.ServeHTTP(rec, signPost("/api/group-join-link", []byte(`{"inviteLink":"https://chat.whatsapp.com/AbCdEfGhIjKlMnOpQrStUv"}`)))
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 when client nil on /api/group-join-link, got %d", rec.Code)
+	}
+}
+
+func TestResolveBotProfileName(t *testing.T) {
+	b := &Bridge{cfg: Config{SharedSecret: "s"}, mediaCache: newMediaCache()}
+	if got := b.resolveBotProfileName(); got != "" {
+		t.Fatalf("expected empty name when client is nil, got %q", got)
+	}
+
+	b.client = &whatsmeow.Client{
+		Store: &store.Device{
+			BusinessName: "  Assistente   Scala A \n ",
+			PushName:     "Fallback Name",
+		},
+	}
+	if got := b.resolveBotProfileName(); got != "Assistente Scala A" {
+		t.Fatalf("expected BusinessName priority & cleanup, got %q", got)
+	}
+
+	b.client.Store.BusinessName = ""
+	if got := b.resolveBotProfileName(); got != "Fallback Name" {
+		t.Fatalf("expected PushName fallback, got %q", got)
+	}
+
+	b.client.Store.PushName = strings.Repeat("a", 120)
+	if got := b.resolveBotProfileName(); len([]rune(got)) != 80 {
+		t.Fatalf("expected 80-rune cap, got %d runes", len([]rune(got)))
+	}
+
+	// Paired snapshot carries resolved BotName
+	b.client.Store.ID = &types.JID{User: "390001112222", Server: types.DefaultUserServer}
+	b.client.Store.BusinessName = "Scala A Bot"
+	snap := b.getPairingSnapshot()
+	if snap.BotName != "Scala A Bot" {
+		t.Fatalf("expected BotName in PairingSnapshot, got %q", snap.BotName)
 	}
 }

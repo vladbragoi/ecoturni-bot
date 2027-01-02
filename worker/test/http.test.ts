@@ -1758,4 +1758,39 @@ describe("Passwordless Admin Magic Link Auth (Telegram & WhatsApp)", () => {
   });
 });
 
+describe("Dynamic Bot Profile Branding on /c/:token", () => {
+  it("renders default EcoTurni branding when bot_profiles is empty and channel profile name when persisted", async () => {
+    const { env, waitPromises } = createTestEnv();
+    const db = (env as unknown as { DB: D1Database }).DB;
+    const repo = new CondoRepository(db);
+    const { group } = await repo.findOrCreateGroup({
+      channel: "whatsapp",
+      externalChatId: "120363000000000499@g.us",
+      name: "Condominio Test Brand",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    const signingSecret = await deriveDomainSecret("test-hmac-secret", "calendar-signing");
+    const { webUrl } = await buildSignedCalendarUrls({
+      baseUrl: "https://ecoturni.example.com",
+      group,
+      signingSecret,
+    });
+
+    const defaultRes = await worker.fetch(new Request(webUrl), env, makeCtx(waitPromises));
+    expect(defaultRes.status).toBe(200);
+    const defaultHtml = await defaultRes.text();
+    expect(defaultHtml).toContain("<title>EcoTurni — Condominio Test Brand</title>");
+    expect(defaultHtml).toContain("Generato automaticamente da EcoTurni AI");
+
+    await repo.upsertBotProfileName("whatsapp", "Assistente Scala A");
+    const customRes = await worker.fetch(new Request(webUrl), env, makeCtx(waitPromises));
+    expect(customRes.status).toBe(200);
+    const customHtml = await customRes.text();
+    expect(customHtml).toContain("<title>Assistente Scala A — Condominio Test Brand</title>");
+    expect(customHtml).toContain(">Assistente Scala A<");
+    expect(customHtml).toContain("Generato automaticamente da Assistente Scala A");
+  });
+});
+
 

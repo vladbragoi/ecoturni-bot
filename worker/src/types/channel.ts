@@ -20,12 +20,27 @@ export interface GroupParticipant {
   isBot?: boolean;
 }
 
+export const DEFAULT_BOT_NAME = "EcoTurni";
+
+/** Normalize a channel profile display name so it is safe inside chat markdown, HTML, and LLM prompts. */
+export function sanitizeBotDisplayName(raw?: string | null): string {
+  if (!raw) return DEFAULT_BOT_NAME;
+  const cleaned = raw
+    .replace(/[*_`[\]()]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 60)
+    .trim();
+  return cleaned || DEFAULT_BOT_NAME;
+}
+
 export interface IncomingMessageEvent {
   type: "message";
   channel: ChannelName;
   eventId: string;
   chatId: string;
   chatName?: string;
+  botName?: string;
   isGroup: boolean;
   senderId: string;
   senderName: string;
@@ -45,6 +60,7 @@ export interface GroupJoinedEvent {
   eventId: string;
   chatId: string;
   chatName: string;
+  botName?: string;
   participants: GroupParticipant[];
   timestampIso: string;
 }
@@ -84,6 +100,7 @@ export interface ChannelAdapter {
   sendMessage(msg: OutgoingMessage): Promise<boolean>;
   sendDirectMessage(externalUserId: string, text: string): Promise<boolean>;
   fetchGroupParticipants(chatId: string): Promise<GroupParticipant[]>;
+  getBotDisplayName?(): Promise<string | null>;
   sendTyping?(chatId: string): Promise<void>;
   sendMessageReturningId?(msg: OutgoingMessage): Promise<string | null>;
   editMessage?(chatId: string, messageId: string, text: string): Promise<boolean>;

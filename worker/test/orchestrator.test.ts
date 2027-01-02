@@ -8061,4 +8061,188 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(cancelReply).toContain("invio del messaggio di benvenuto nel gruppo");
     expect(waAdapter.groupMessages).toHaveLength(1);
   });
+
+  it("persists and propagates per-channel bot display names from WhatsApp webhook events and Telegram getBotDisplayName", async () => {
+    const localDb = createInMemoryD1();
+    const localRepo = new CondoRepository(localDb);
+    const analytics = new AnalyticsService(localDb, "bot-name-salt");
+    const adminAuth = new AdminAuthService(localDb, {
+      publicBaseUrl: "https://ecoturni.example.com",
+      sessionSecret: "bot-name-secret",
+      analyticsSalt: "bot-name-salt",
+      allowlist: {
+        telegramUserIds: [],
+        telegramUsernames: [],
+        whatsappNumbers: ["390001112222"],
+      },
+    });
+    const seenPromptBotNames: string[] = [];
+    const spyLlm: LLMClient = {
+      ...createMockLLM(),
+      async classifyWasteItem(params) {
+        if (params.botName) seenPromptBotNames.push(`waste:${params.botName}`);
+        return "♻️ *Batterie -> ecocentro*";
+      },
+      async parseUserIntent(params) {
+        if (params.botName) seenPromptBotNames.push(`intent:${params.botName}`);
+        return {
+          intent: "chat",
+          targetHouseholdHint: null,
+          wasteItemQuery: null,
+          binFilter: null,
+          targetDateIso: null,
+          municipalityName: null,
+          regulationText: null,
+          conversationalReply: "Ciao!",
+        };
+      },
+      async parseAdminStagingCommands(params) {
+        if (params.botName) seenPromptBotNames.push(`staging:${params.botName}`);
+        return {
+          understood: true,
+          commands: [{ command: "send_group_welcome" }],
+          clarificationQuestion: null,
+        };
+      },
+    };
+
+    const waAdapter = new MockAdapter();
+    const tgDms: Array<{ userId: string; text: string }> = [];
+    const tgAdapter: ChannelAdapter = {
+      channel: "telegram",
+      async sendMessage() { return true; },
+      async sendDirectMessage(userId, text) {
+        tgDms.push({ userId, text });
+        return true;
+      },
+      async fetchGroupParticipants() { return []; },
+      async getBotDisplayName() { return "Assistente TG Test"; },
+    };
+
+    const orch = new BotOrchestrator(
+      localRepo,
+      spyLlm,
+      {
+        defaultTimezone: "Europe/Rome",
+        defaultReminderTime: "09:00",
+        publicBaseUrl: "https://ecoturni.example.com",
+        censusDmsPerTick: 2,
+        yearEndRecapTime: "18:00",
+        yearEndRecapsPerTick: 10,
+      },
+      analytics,
+      adminAuth
+    );
+
+    const { group: waGroup } = await localRepo.findOrCreateGroup({
+      channel: "whatsapp",
+      externalChatId: "120363000000000399@g.us",
+      name: "Condominio Scala A Test",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    await localRepo.updateGroupOnboarding(waGroup.id, { onboardingState: "active" });
+    await localRepo.upsertParticipants(waGroup.id, [
+      { externalUserId: "90050001@lid", displayName: "Mario Rossi", phoneOrHandle: "390001110088" },
+    ]);
+    const hhWa = await localRepo.createHousehold({
+      groupId: waGroup.id,
+      label: "Mario Rossi",
+      participates: true,
+      rotationOrder: 0,
+    });
+    const mWa = (await localRepo.getMemberByExternalUser(waGroup.id, "90050001@lid"))!;
+    await localRepo.assignMemberToHousehold({
+      memberId: mWa.id,
+      householdId: hhWa.id,
+      participates: true,
+      isPrimaryContact: true,
+      censusStatus: "confirmed",
+    });
+    await localRepo.replaceFutureShifts(waGroup.id, "2026-01-01", [
+      { groupId: waGroup.id, shiftDate: "2026-12-14", binName: "carta", householdId: hhWa.id, status: "completed", note: null },
+    ]);
+
+    const now = new Date("2026-12-31T17:30:00.000Z");
+    const adminId = "390001112222@s.whatsapp.net";
+    await localRepo.upsertAdminSilentStaging({
+      channel: "whatsapp",
+      adminUserId: adminId,
+      targetGroupId: waGroup.id,
+      armedSilentJoin: false,
+      expiresAtIso: new Date(now.getTime() + 60 * 60_000).toISOString(),
+    });
+
+    const sendWaDm = async (eventId: string, text: string) => {
+      await orch.handleEvent(
+        {
+          type: "message",
+          channel: "whatsapp",
+          eventId,
+          chatId: adminId,
+          isGroup: false,
+          senderId: adminId,
+          senderName: "Mario Rossi",
+          botName: "Assistente Scala A",
+          text,
+          isMentioningBot: false,
+          isReplyToBot: false,
+          timestampIso: now.toISOString(),
+        },
+        waAdapter,
+        now
+      );
+      return waAdapter.directMessages.at(-1)?.text ?? "";
+    };
+
+    // 1. /aiuto DM syncs & uses WhatsApp botName
+    const helpText = await sendWaDm("bn-1", "/aiuto");
+    expect(helpText).toContain("*Assistente Scala A — Chat privata*");
+    expect(await localRepo.getBotProfileName("whatsapp")).toBe("Assistente Scala A");
+
+    // 2. Bot-info reply uses WhatsApp botName
+    const metaText = await sendWaDm("bn-2", "Messaggi simili invece?");
+    expect(metaText).toContain("Messaggi automatici di Assistente Scala A");
+
+    // 3. Welcome preview + staging router receive WhatsApp botName
+    const welcomeText = await sendWaDm("bn-3", "manda il benvenuto");
+    expect(welcomeText).toContain("Ciao a tutti! Sono Assistente Scala A");
+
+    // 4. Waste classification & intent router receive WhatsApp botName
+    await sendWaDm("bn-4", "dove butto le batterie?");
+    expect(seenPromptBotNames).toContain("staging:Assistente Scala A");
+    expect(seenPromptBotNames).toContain("waste:Assistente Scala A");
+
+    // 5. Telegram adapter fetches its own profile name independently
+    await orch.handleEvent(
+      {
+        type: "message",
+        channel: "telegram",
+        eventId: "bn-tg-1",
+        chatId: "555000111",
+        isGroup: false,
+        senderId: "555000111",
+        senderName: "Luca",
+        text: "come funzioni?",
+        isMentioningBot: false,
+        isReplyToBot: false,
+        timestampIso: now.toISOString(),
+      },
+      tgAdapter,
+      now
+    );
+    expect(await localRepo.getBotProfileName("telegram")).toBe("Assistente TG Test");
+    expect(seenPromptBotNames).toContain("intent:Assistente TG Test");
+
+    // 6. Automatic Dec 31 recap uses persisted WhatsApp botName
+    const tick = await orch.runScheduledTick(
+      (ch) => (ch === "whatsapp" ? waAdapter : tgAdapter),
+      now
+    );
+    expect(tick.yearEndRecapsSent).toBe(1);
+    const recapDm = waAdapter.directMessages.find((m) => m.userId === "90050001@lid");
+    expect(recapDm?.text).toContain("Com'è andato il tuo 2026 con Assistente Scala A");
+    expect(await localRepo.getBotProfileName("whatsapp")).toBe("Assistente Scala A");
+    expect(tgDms.length).toBeGreaterThanOrEqual(1);
+  });
 });

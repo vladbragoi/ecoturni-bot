@@ -9,7 +9,7 @@
  */
 
 import type { CondoRepository } from "../db/repository.js";
-import type { ChannelAdapter } from "../types/channel.js";
+import { sanitizeBotDisplayName, type ChannelAdapter } from "../types/channel.js";
 import type { AnalyticsService } from "./analytics.js";
 
 export const RECAP_SCHEMA_VERSION = 1;
@@ -71,11 +71,12 @@ function sanitizeInlineLabel(value: string): string {
 
 export function formatYearEndRecapMessage(
   stats: UserYearRecapStats,
-  options?: { isAutomaticYearEnd?: boolean }
+  options?: { isAutomaticYearEnd?: boolean; botName?: string }
 ): string {
+  const brand = sanitizeBotDisplayName(options?.botName);
   if (!stats.hasActivity) {
     return (
-      `📊 Non risultano ancora attività registrate per il tuo *${stats.year}* su EcoTurni.\n\n` +
+      `📊 Non risultano ancora attività registrate per il tuo *${stats.year}* su ${brand}.\n\n` +
       `Continua a usare il bot per i turni e la raccolta differenziata: troverai qui il tuo riepilogo appena avrai turni o interazioni!`
     );
   }
@@ -119,7 +120,7 @@ export function formatYearEndRecapMessage(
       stats.wasteQuestions > 0
         ? ` (*${stats.wasteQuestions}* dubbi differenziata risolti)`
         : "";
-    bullets.push(`• 💬 *Interazioni con EcoTurni:* *${stats.totalInteractions}*${wasteNote}`);
+    bullets.push(`• 💬 *Interazioni con ${brand}:* *${stats.totalInteractions}*${wasteNote}`);
   }
 
   const title = pickEcoTitle(stats);
@@ -128,7 +129,7 @@ export function formatYearEndRecapMessage(
     : `Grazie per il tuo contributo nel ${stats.year}! ♻️`;
 
   return (
-    `🎉 *Com'è andato il tuo ${stats.year} con EcoTurni*\n\n` +
+    `🎉 *Com'è andato il tuo ${stats.year} con ${brand}*\n\n` +
     `Ciao *${safeName}*, ecco il riepilogo personale del tuo ${stats.year}:\n\n` +
     `${bullets.join("\n")}\n\n` +
     `🎖️ *Il tuo titolo ${stats.year}:* *${title}*\n\n` +
@@ -165,7 +166,9 @@ export class YearRecapService {
     cutoffDateIso: string;
     groupId?: string;
     isAutomaticYearEnd?: boolean;
+    botName?: string;
   }): Promise<{ stats: UserYearRecapStats | null; message: string }> {
+    const brand = sanitizeBotDisplayName(params.botName);
     const [activity, interactions] = await Promise.all([
       this.repo.getUserYearActivityStats({
         channel: params.channel,
@@ -189,7 +192,7 @@ export class YearRecapService {
       return {
         stats: null,
         message:
-          `📊 Non risultano ancora attività registrate per il tuo *${params.year}* su EcoTurni.\n\n` +
+          `📊 Non risultano ancora attività registrate per il tuo *${params.year}* su ${brand}.\n\n` +
           `Continua a usare il bot per i turni e la raccolta differenziata: troverai qui il tuo riepilogo appena avrai turni o interazioni!`,
       };
     }
@@ -230,12 +233,14 @@ export class YearRecapService {
       stats,
       message: formatYearEndRecapMessage(stats, {
         isAutomaticYearEnd: params.isAutomaticYearEnd,
+        botName: brand,
       }),
     };
   }
 
   async dispatchYearEndRecaps(params: {
     adapterResolver: (channel: string) => ChannelAdapter | null;
+    botNameResolver?: (channel: string) => Promise<string>;
     year: number;
     cutoffDateIso: string;
     maxPerTick: number;
@@ -246,11 +251,19 @@ export class YearRecapService {
       Math.max(50, maxPerTick * 10)
     );
 
+    const botNameByChannel = new Map<string, string>();
     let sent = 0;
     for (const user of pending) {
       if (sent >= maxPerTick) break;
       const adapter = params.adapterResolver(user.channel);
       if (!adapter) continue;
+      let botName = botNameByChannel.get(user.channel);
+      if (botName === undefined) {
+        botName = params.botNameResolver
+          ? await params.botNameResolver(user.channel)
+          : "EcoTurni";
+        botNameByChannel.set(user.channel, botName);
+      }
 
       const { stats, message } = await this.buildUserRecap({
         channel: user.channel,
@@ -258,6 +271,7 @@ export class YearRecapService {
         year: params.year,
         cutoffDateIso: params.cutoffDateIso,
         isAutomaticYearEnd: true,
+        botName,
       });
 
       if (!stats || !stats.hasActivity) {

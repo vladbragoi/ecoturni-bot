@@ -482,6 +482,7 @@ export function validateBridgeEvent(raw: unknown): ChannelWebhookEvent {
       eventId: obj.eventId,
       chatId: obj.chatId,
       chatName: obj.chatName,
+      botName: asCappedNullableString(obj.botName, 80) ?? undefined,
       participants,
       timestampIso:
         typeof obj.timestampIso === "string" ? obj.timestampIso : new Date().toISOString(),
@@ -510,6 +511,7 @@ export function validateBridgeEvent(raw: unknown): ChannelWebhookEvent {
       eventId: obj.eventId,
       chatId: obj.chatId,
       chatName: typeof obj.chatName === "string" ? obj.chatName : undefined,
+      botName: asCappedNullableString(obj.botName, 80) ?? undefined,
       isGroup: obj.isGroup,
       senderId: obj.senderId,
       senderName: obj.senderName,

@@ -275,6 +275,17 @@ export class TelegramAdapter implements ChannelAdapter {
     };
   }
 
+  async getBotDisplayName(): Promise<string | null> {
+    const res = await this.callTelegram("getMe", {});
+    if (!res?.ok || !res.result || typeof res.result !== "object") {
+      return null;
+    }
+    const result = res.result as Record<string, unknown>;
+    const firstName =
+      typeof result.first_name === "string" ? result.first_name.trim() : "";
+    return firstName || null;
+  }
+
   async setWebhook(
     url: string,
     secretToken: string

@@ -27,11 +27,13 @@ import type {
   ParsedAdminStagingCommand,
   UserIntentContext,
 } from "../llm/router.js";
-import type {
-  ChannelAdapter,
-  ChannelWebhookEvent,
-  IncomingMessageEvent,
-  MediaAttachment,
+import {
+  DEFAULT_BOT_NAME,
+  sanitizeBotDisplayName,
+  type ChannelAdapter,
+  type ChannelWebhookEvent,
+  type IncomingMessageEvent,
+  type MediaAttachment,
 } from "../types/channel.js";
 import type {
   CondoGroup,
@@ -431,6 +433,8 @@ export class BotOrchestrator {
   readonly onboarding: OnboardingService;
   readonly swaps: SwapService;
   readonly yearRecap: YearRecapService;
+  private readonly botNameCache = new Map<string, { name: string; fetchedAtMs: number }>();
+  private static readonly BOT_NAME_CACHE_TTL_MS = 15 * 60 * 1000;
 
   constructor(
     private readonly repo: CondoRepository,
@@ -446,6 +450,45 @@ export class BotOrchestrator {
     this.yearRecap = new YearRecapService(repo, analytics);
   }
 
+  private async syncBotNameFromEvent(channel: string, rawBotName?: string): Promise<void> {
+    if (!rawBotName?.trim()) return;
+    const cleaned = sanitizeBotDisplayName(rawBotName);
+    const cached = this.botNameCache.get(channel);
+    if (cached && cached.name === cleaned && Date.now() - cached.fetchedAtMs < BotOrchestrator.BOT_NAME_CACHE_TTL_MS) {
+      return;
+    }
+    this.botNameCache.set(channel, { name: cleaned, fetchedAtMs: Date.now() });
+    await this.repo.upsertBotProfileName(channel, cleaned).catch(() => {});
+  }
+
+  private async resolveBotName(
+    channel: string,
+    adapter?: ChannelAdapter | null
+  ): Promise<string> {
+    const nowMs = Date.now();
+    const cached = this.botNameCache.get(channel);
+    if (cached && nowMs - cached.fetchedAtMs < BotOrchestrator.BOT_NAME_CACHE_TTL_MS) {
+      return cached.name;
+    }
+    const stored = await this.repo.getBotProfileName(channel).catch(() => null);
+    if (stored) {
+      const cleaned = sanitizeBotDisplayName(stored);
+      this.botNameCache.set(channel, { name: cleaned, fetchedAtMs: nowMs });
+      return cleaned;
+    }
+    if (adapter?.getBotDisplayName) {
+      const fetched = await adapter.getBotDisplayName().catch(() => null);
+      if (fetched?.trim()) {
+        const cleaned = sanitizeBotDisplayName(fetched);
+        await this.repo.upsertBotProfileName(channel, cleaned).catch(() => {});
+        this.botNameCache.set(channel, { name: cleaned, fetchedAtMs: nowMs });
+        return cleaned;
+      }
+    }
+    this.botNameCache.set(channel, { name: DEFAULT_BOT_NAME, fetchedAtMs: nowMs });
+    return DEFAULT_BOT_NAME;
+  }
+
   private async handlePersonalYearRecap(params: {
     channel: string;
     externalUserId: string;
@@ -453,6 +496,7 @@ export class BotOrchestrator {
     now: Date;
     timezone: string;
     groupId?: string;
+    adapter?: ChannelAdapter | null;
   }): Promise<string> {
     const { isoDate: localIso } = getLocalDateTime(params.now, params.timezone);
     const currentYear = Number(localIso.slice(0, 4));
@@ -462,6 +506,7 @@ export class BotOrchestrator {
       params.requestedYear <= currentYear + 1
         ? params.requestedYear
         : currentYear;
+    const botName = await this.resolveBotName(params.channel, params.adapter);
     const { message } = await this.yearRecap.buildUserRecap({
       channel: params.channel,
       externalUserId: params.externalUserId,
@@ -469,6 +514,7 @@ export class BotOrchestrator {
       cutoffDateIso: localIso,
       groupId: params.groupId,
       isAutomaticYearEnd: false,
+      botName,
     });
     return message;
   }
@@ -764,6 +810,7 @@ export class BotOrchestrator {
     }
 
     if (event.type === "group_joined") {
+      await this.syncBotNameFromEvent(event.channel, event.botName);
       const armed = await this.repo.findArmedSilentJoinStaging(
         event.channel,
         event.participants.map((p) => p.externalUserId),
@@ -837,10 +884,12 @@ export class BotOrchestrator {
         action: "start_census",
         status: "ok",
       });
+      const botName = await this.resolveBotName(event.channel, adapter);
       await this.census.startGroupCensus({
         group,
         adapter,
         initialParticipants: event.participants,
+        botName,
       });
       return;
     }
@@ -848,6 +897,8 @@ export class BotOrchestrator {
     if (event.type === "bridge_disconnected") {
       return;
     }
+
+    await this.syncBotNameFromEvent(event.channel, event.botName);
 
     if (!event.isGroup) {
       await this.handleDirectMessage(event, adapter, now);
@@ -1338,10 +1389,11 @@ export class BotOrchestrator {
           action: "group_unmuted",
           status: "ok",
         });
+        const botName = await this.resolveBotName(event.channel, adapter);
         await adapter.sendMessage({
           chatId: existing.externalChatId,
           text:
-            `✅ *EcoTurni attivato per questo gruppo!*\n\n` +
+            `✅ *${botName} attivato per questo gruppo!*\n\n` +
             `Da ora rispondo quando vengo citato e invierò i promemoria giornalieri alle *${existing.reminderTime}*.`,
           replyToEventId: event.eventId,
         });
@@ -1604,6 +1656,7 @@ export class BotOrchestrator {
     const cmdToken = firstWs === -1 ? trimmed : trimmed.slice(0, firstWs);
     const cmd = cmdToken.toLowerCase().split("@")[0] ?? "";
     const restText = firstWs === -1 ? "" : trimmed.slice(firstWs).trim();
+    const botName = await this.resolveBotName(event.channel, adapter);
 
     if (isDm) {
       if (cmd === "/start" || cmd === "/aiuto" || cmd === "/help" || cmd === "/info") {
@@ -1612,7 +1665,7 @@ export class BotOrchestrator {
             this.adminAuth.authorize(event.channel, event.senderId, event.senderHandle)
               .authorized
         );
-        return this.formatPrivateChatHelpText(isAdmin);
+        return this.formatPrivateChatHelpText(isAdmin, botName);
       }
       if (cmd === "/riepilogo" || cmd === "/wrapped") {
         return this.handlePersonalYearRecap({
@@ -1621,6 +1674,7 @@ export class BotOrchestrator {
           requestedYear: extractYearFromText(restText),
           now,
           timezone: this.cfg.defaultTimezone,
+          adapter,
         });
       }
       if (cmd === "/dove") {
@@ -1640,6 +1694,7 @@ export class BotOrchestrator {
           streetMatchesText,
           media: event.media,
           isPrivateChat: true,
+          botName,
         });
       }
       if (cmd === "/regolamento") {
@@ -1875,7 +1930,7 @@ export class BotOrchestrator {
         return "⛔ Solo l'amministratore del bot può mettere in pausa/attivare la modalità silenziosa.";
       }
       await this.repo.updateGroupOnboarding(group.id, { remindersMuted: false });
-      return `✅ *EcoTurni è già attivo per questo gruppo!* (promemoria alle *${group.reminderTime}*)`;
+      return `✅ *${botName} è già attivo per questo gruppo!* (promemoria alle *${group.reminderTime}*)`;
     }
 
     if (cmd === "/promemoria") {
@@ -1899,6 +1954,7 @@ export class BotOrchestrator {
         now,
         timezone: group.timezone,
         groupId: group.id,
+        adapter,
       });
     }
 
@@ -1919,6 +1975,7 @@ export class BotOrchestrator {
         streetMatchesText,
         media: event.media,
         channel: event.channel === "whatsapp" ? "whatsapp" : "telegram",
+        botName,
       });
     }
 
@@ -1960,7 +2017,7 @@ export class BotOrchestrator {
     }
 
     if (cmd === "/aiuto" || cmd === "/help" || cmd === "/info") {
-      return this.formatHelpText(group);
+      return this.formatHelpText(group, botName);
     }
 
     return "❓ Comando non riconosciuto. Scrivimi pure in linguaggio naturale oppure usa */aiuto* per i comandi rapidi.";
@@ -1981,6 +2038,7 @@ export class BotOrchestrator {
   ): Promise<string | null> {
     const trimmed = event.text.trim();
     const combinedText = combineWithReplyContext(trimmed, event.replyToText);
+    const botName = await this.resolveBotName(event.channel, adapter);
 
     // Bare mention with no text, no quoted text, and no attachment
     if (!trimmed && !event.replyToText && !event.media) {
@@ -2038,6 +2096,7 @@ export class BotOrchestrator {
           media: event.media,
           isPrivateChat: true,
           channel: event.channel === "whatsapp" ? "whatsapp" : "telegram",
+          botName,
         });
       }
       if (
@@ -2053,6 +2112,7 @@ export class BotOrchestrator {
           municipality: wasteCtx.municipality,
           wasteRulesText: wasteCtx.wasteRulesText,
           media: event.media,
+          botName,
         });
       }
       if (IMPORT_CALENDAR_RE.test(trimmed)) {
@@ -2128,7 +2188,7 @@ export class BotOrchestrator {
             this.adminAuth.authorize(event.channel, event.senderId, event.senderHandle)
               .authorized
         );
-        return this.formatPrivateChatHelpText(isAdmin);
+        return this.formatPrivateChatHelpText(isAdmin, botName);
       }
       const member = await this.repo.getMemberByExternalUser(group.id, event.senderId);
       if (member?.householdId) {
@@ -2168,7 +2228,7 @@ export class BotOrchestrator {
         });
         return replyText;
       }
-      return this.formatHelpText(group);
+      return this.formatHelpText(group, botName);
     }
 
     if (isDm) {
@@ -2177,7 +2237,7 @@ export class BotOrchestrator {
           this.adminAuth?.isConfigured() &&
             this.adminAuth.authorize(event.channel, event.senderId, event.senderHandle).authorized
         );
-        return this.formatAutomaticMessagesInfo(isAdmin);
+        return this.formatAutomaticMessagesInfo(isAdmin, botName);
       }
       const dmRawCombined = combineWithReplyContext(trimmed, event.replyToText);
       const dmMunicipality = dmWasteCtx ? dmWasteCtx.municipality : group.municipality;
@@ -2224,6 +2284,7 @@ export class BotOrchestrator {
             media: event.media,
             isPrivateChat: true,
             channel: dmChannel,
+            botName,
           });
         }
       }
@@ -2255,6 +2316,7 @@ export class BotOrchestrator {
         mediaKind: event.media?.kind,
         hasPendingSwapForUser: false,
         context: dmContext,
+        botName,
       });
 
       const dmMisroutedToGroup =
@@ -2297,6 +2359,7 @@ export class BotOrchestrator {
             media: event.media,
             isPrivateChat: true,
             channel: dmChannel,
+            botName,
           });
         }
         case "regulation_summary":
@@ -2322,7 +2385,7 @@ export class BotOrchestrator {
               this.adminAuth.authorize(event.channel, event.senderId, event.senderHandle)
                 .authorized
           );
-          return this.formatPrivateChatHelpText(isAdmin);
+          return this.formatPrivateChatHelpText(isAdmin, botName);
         }
         case "update_municipality":
           return this.handlePersonalDmMunicipality(event, dmIntent.municipalityName ?? "");
@@ -2333,6 +2396,7 @@ export class BotOrchestrator {
             requestedYear: dmIntent.recapYear ?? extractYearFromText(trimmed),
             now,
             timezone: this.cfg.defaultTimezone,
+            adapter,
           });
         case "chat":
           if (DM_GROUP_QUERY_RE.test(trimmed)) {
@@ -2366,6 +2430,7 @@ export class BotOrchestrator {
               media: event.media,
               isPrivateChat: true,
               channel: dmChannel,
+              botName,
             });
           }
           return (
@@ -2439,6 +2504,7 @@ export class BotOrchestrator {
       mediaKind: event.media?.kind,
       hasPendingSwapForUser: hasPendingSwap,
       context,
+      botName,
     });
 
     switch (intent.intent) {
@@ -2494,6 +2560,7 @@ export class BotOrchestrator {
           wasteRulesText: wasteCtx.wasteRulesText,
           streetMatchesText,
           media: event.media,
+          botName,
         });
       }
       case "regulation_summary":
@@ -2508,6 +2575,7 @@ export class BotOrchestrator {
           now,
           timezone: group.timezone,
           groupId: group.id,
+          adapter,
         });
       case "update_regulation":
         return this.handleUpdateWasteRegulation(
@@ -2587,7 +2655,7 @@ export class BotOrchestrator {
       case "cancel_action":
         return this.handleCancelPending(group, now, event.senderId);
       case "help":
-        return this.formatHelpText(group);
+        return this.formatHelpText(group, botName);
       case "chat":
       case "unknown":
       default:
@@ -2834,7 +2902,11 @@ export class BotOrchestrator {
       households.some((h) => h.participates);
 
     if (!hasActiveConfig) {
-      await this.census.startGroupCensus({ group, adapter });
+      await this.census.startGroupCensus({
+        group,
+        adapter,
+        botName: await this.resolveBotName(group.channel, adapter),
+      });
       return null;
     }
 
@@ -3268,7 +3340,11 @@ export class BotOrchestrator {
         await this.repo.updateGroupOnboarding(group.id, {
           pendingActionJson: null,
         });
-        await this.census.startGroupCensus({ group, adapter });
+        await this.census.startGroupCensus({
+          group,
+          adapter,
+          botName: await this.resolveBotName(group.channel, adapter),
+        });
         return isDm ? "✅ Censimento riavviato nel gruppo!" : null;
       }
 
@@ -4414,6 +4490,7 @@ export class BotOrchestrator {
           await this.llm.summarizeWasteRegulation({
             municipality: wasteCtx.municipality,
             wasteRulesText: wasteCtx.wasteRulesText,
+            botName: await this.resolveBotName(group.channel),
           })
         ).trim();
         if (summary) {
@@ -4576,7 +4653,10 @@ export class BotOrchestrator {
     );
   }
 
-  private async formatAutomaticMessagesInfo(isAdmin: boolean): Promise<string> {
+  private async formatAutomaticMessagesInfo(
+    isAdmin: boolean,
+    botName: string = DEFAULT_BOT_NAME
+  ): Promise<string> {
     let adminSection = "";
     if (isAdmin) {
       const stats = await this.repo.getLatestYearEndRecapDeliveryStats().catch(() => null);
@@ -4588,7 +4668,7 @@ export class BotOrchestrator {
         : `\n\n🔒 *Dettaglio admin:* nessun riepilogo annuale inviato finora.`;
     }
     return (
-      `ℹ️ *Messaggi automatici di EcoTurni*\n\n` +
+      `ℹ️ *Messaggi automatici di ${botName}*\n\n` +
       `• 🎉 *Riepilogo annuale:* il *31 dicembre dalle 18:00* ogni residente di un gruppo *attivo* con turni o interazioni nell'anno riceve in chat privata il *proprio* riepilogo (contenuto personale, mai pubblicato nei gruppi).\n` +
       `• 🔔 *Promemoria turni:* solo nel gruppo condominiale, all'orario configurato.\n` +
       `• 🔕 I gruppi *silenziati* o in *staging* non ricevono messaggi automatici, né nel gruppo né in privato.` +
@@ -4596,7 +4676,11 @@ export class BotOrchestrator {
     );
   }
 
-  private formatPrivateChatHelpText(isAdmin = false): string {
+  private formatPrivateChatHelpText(
+    isAdmin = false,
+    botName: string = DEFAULT_BOT_NAME
+  ): string {
+    const titleBrand = botName === DEFAULT_BOT_NAME ? "EcoTurni AI" : botName;
     const adminSection = isAdmin
       ? `\n\n🔒 *Comandi Admin (visibili solo a te):*\n` +
         `• */silenzioso* — aggiungi/configura un gruppo in silenzio (link WhatsApp o finestra Telegram)\n` +
@@ -4604,7 +4688,7 @@ export class BotOrchestrator {
         `• */admin* / */wa* — dashboard analytics e pairing WhatsApp`
       : "";
     return (
-      `♻️ *EcoTurni AI — Chat privata*\n\n` +
+      `♻️ *${titleBrand} — Chat privata*\n\n` +
       `Qui in chat privata posso aiutarti con la *raccolta differenziata* e il tuo riepilogo personale:\n` +
       `• _"Dove butto le batterie?"_ o una *foto* del rifiuto\n` +
       `• _"Abito in via ..., quando passano per il ritiro porta a porta?"_\n` +
@@ -4618,9 +4702,13 @@ export class BotOrchestrator {
     );
   }
 
-  private formatHelpText(group: CondoGroup): string {
+  private formatHelpText(
+    group: CondoGroup,
+    botName: string = DEFAULT_BOT_NAME
+  ): string {
+    const titleBrand = botName === DEFAULT_BOT_NAME ? "EcoTurni AI" : botName;
     return (
-      `♻️ *EcoTurni AI — Assistente Condominiale*\n` +
+      `♻️ *${titleBrand} — Assistente Condominiale*\n` +
       (group.municipality ? `🏛️ Comune configurato: *${group.municipality}*\n\n` : "\n") +
       `Scrivimi o rispondimi in *linguaggio naturale* citandomi (anche con foto o PDF), ad esempio:\n` +
       `• _"A chi tocca il prossimo turno?"_\n` +
@@ -4934,10 +5022,12 @@ export class BotOrchestrator {
       try {
         // 1. Paced anti-spam census DM dispatch (never dispatch for muted groups)
         if (group.onboardingState === "census_in_progress" && !group.remindersMuted) {
+          const botName = await this.resolveBotName(group.channel, adapter);
           censusDmsSent += await this.census.dispatchStaggeredDms(
             group,
             adapter,
-            this.cfg.censusDmsPerTick
+            this.cfg.censusDmsPerTick,
+            botName
           );
         }
 
@@ -5077,6 +5167,7 @@ export class BotOrchestrator {
     if (defaultLocal.isoDate.endsWith("-12-31") && defaultLocal.hhmm >= recapTime) {
       yearEndRecapsSent = await this.yearRecap.dispatchYearEndRecaps({
         adapterResolver,
+        botNameResolver: (ch) => this.resolveBotName(ch, adapterResolver(ch)),
         year: Number(defaultLocal.isoDate.slice(0, 4)),
         cutoffDateIso: defaultLocal.isoDate,
         maxPerTick: this.cfg.yearEndRecapsPerTick ?? 10,
@@ -6362,13 +6453,17 @@ export class BotOrchestrator {
     now: Date,
     customNote?: string | null
   ): Promise<string> {
-    const { webUrl, icsUrl } = await this.getCalendarUrls(group, now);
+    const [urls, botName] = await Promise.all([
+      this.getCalendarUrls(group, now),
+      this.resolveBotName(group.channel),
+    ]);
+    const { webUrl, icsUrl } = urls;
     const muniNote = group.municipality ? ` (${group.municipality})` : "";
     const noteBlock = customNote?.trim()
       ? `\n\n📝 ${customNote.trim().replace(/\*\*/g, "*")}`
       : "";
     return (
-      `👋 *Ciao a tutti! Sono EcoTurni* ♻️\n\n` +
+      `👋 *Ciao a tutti! Sono ${botName}* ♻️\n\n` +
       `Da oggi vi aiuto a gestire i turni dei bidoni e la raccolta differenziata per *${group.name}*${muniNote}.\n\n` +
       `• 🔔 *Promemoria turni:* avviso automatico nel gruppo alle *${group.reminderTime}* nei giorni di esposizione.\n` +
       `• 📅 *Turni e scambi:* citami nel gruppo o usa \`/turni\`, \`/oggi\`, \`/fatto\`, \`/scambio\`.\n` +
@@ -7747,9 +7842,11 @@ export class BotOrchestrator {
             households,
             event
           );
+          const stagingBotName = await this.resolveBotName(targetGroup.channel);
           const plan = await this.llm.parseAdminStagingCommands({
             messageText: trimmedDm,
             context: llmContext,
+            botName: stagingBotName,
           });
           const readOnlyCmds = plan.commands.filter(
             (c) =>

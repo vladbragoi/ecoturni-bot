@@ -1088,11 +1088,13 @@ app.get("/c/:tokenWithExt", async (c) => {
     group,
     signingSecret,
   });
+  const botName = (await repo.getBotProfileName(group.channel)) ?? undefined;
   const html = renderCalendarHtml({
     group,
     households,
     shifts,
     icsUrl,
+    botName,
   });
 
   await analytics.record({

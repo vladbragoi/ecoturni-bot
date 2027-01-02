@@ -100,7 +100,10 @@ export class CensusService {
     group: CondoGroup;
     adapter: ChannelAdapter;
     initialParticipants?: GroupParticipant[];
+    botName?: string;
   }): Promise<{ totalMembers: number; addedCount: number }> {
+    const brand = params.botName?.trim() || "EcoTurni";
+    const groupBrand = brand === "EcoTurni" ? "EcoTurni AI" : brand;
     let participants = params.initialParticipants ?? [];
     if (participants.length === 0) {
       participants = await params.adapter.fetchGroupParticipants(
@@ -125,7 +128,7 @@ export class CensusService {
         : `Sto contattando in privato ciascun membro (in modo graduale) per chiedere:`;
 
     const welcomeMessage =
-      `♻️ *Ciao ${params.group.name}! Sono EcoTurni AI.*\n\n` +
+      `♻️ *Ciao ${params.group.name}! Sono ${groupBrand}.*\n\n` +
       `Gestisco in automatico i turni dei bidoni e i dubbi sulla differenziata senza bisogno di fogli Excel o configurazioni manuali.\n\n` +
       `📋 *Step 1 — Censimento rapido (${memberCountLabel})*\n` +
       `${introLine}\n` +
@@ -151,18 +154,20 @@ export class CensusService {
   async dispatchStaggeredDms(
     group: CondoGroup,
     adapter: ChannelAdapter,
-    maxPerTick: number
+    maxPerTick: number,
+    botName?: string
   ): Promise<number> {
     if (group.onboardingState !== "census_in_progress") {
       return 0;
     }
+    const brand = botName?.trim() || "EcoTurni";
 
     const pending = await this.repo.listPendingCensusMembers(group.id, maxPerTick);
     let sent = 0;
 
     for (const member of pending) {
       const dmText =
-        `👋 Ciao *${member.displayName}*! Sono *EcoTurni*, il bot del gruppo *${group.name}*.\n\n` +
+        `👋 Ciao *${member.displayName}*! Sono *${brand}*, il bot del gruppo *${group.name}*.\n\n` +
         `Per organizzare i turni dei bidoni in modo equo, rispondimi pure a parole tue:\n` +
         `1️⃣ Partecipi ai turni di esposizione? _(Sì / No)_\n` +
         `2️⃣ Condividi l'appartamento con qualcun altro nel gruppo? Se sì, dimmi con chi (es. *"Io e Marco siamo nello stesso appartamento, i turni li seguo io"*) così vi assegno *un unico turno* come famiglia!`;
@@ -187,6 +192,7 @@ export class CensusService {
     member: GroupMember;
     text: string;
     media?: MediaAttachment;
+    botName?: string;
   }): Promise<{ parsed: ParsedCensusReply | null; errorReply?: string }> {
     const allMembers = await this.repo.listMembers(params.group.id);
     const otherMembers = allMembers.filter((m) => m.id !== params.member.id);
@@ -205,6 +211,7 @@ export class CensusService {
         messageText: params.text,
         otherMemberNames: otherMembers.map((m) => m.displayName),
         media: params.media,
+        botName: params.botName,
       });
     }
 

@@ -25,6 +25,7 @@ type PairingSnapshot struct {
 	Paired            bool   `json:"paired"`
 	Connected         bool   `json:"connected"`
 	JID               string `json:"jid,omitempty"`
+	BotName           string `json:"botName,omitempty"`
 	QRSVG             string `json:"qrSvg,omitempty"`
 	QRExpiresAt       string `json:"qrExpiresAt,omitempty"`
 	PairCode          string `json:"pairCode,omitempty"`
@@ -168,6 +169,7 @@ func (b *Bridge) getPairingSnapshot() PairingSnapshot {
 			Paired:    true,
 			Connected: connected,
 			JID:       jid,
+			BotName:   b.resolveBotProfileName(),
 		}
 	}
 

@@ -18,6 +18,7 @@ export interface BridgePairingSnapshot {
   paired: boolean;
   connected: boolean;
   jid?: string;
+  botName?: string;
   qrSvg?: string;
   qrExpiresAt?: string;
   pairCode?: string;
@@ -199,6 +200,13 @@ export class HttpBridgeAdapter implements ChannelAdapter {
 
   async getPairingStatus(): Promise<BridgeCallResult<BridgePairingSnapshot>> {
     return this.postJsonDetailed<BridgePairingSnapshot>("/api/pairing/status", {});
+  }
+
+  async getBotDisplayName(): Promise<string | null> {
+    const res = await this.getPairingStatus();
+    if (!res.ok) return null;
+    const raw = typeof res.data.botName === "string" ? res.data.botName.trim() : "";
+    return raw || null;
   }
 
   async startQrPairing(): Promise<BridgeCallResult<BridgePairingSnapshot>> {

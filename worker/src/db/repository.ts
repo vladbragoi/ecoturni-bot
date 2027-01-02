@@ -2286,4 +2286,34 @@ export class CondoRepository {
       .bind(channel, adminUserId)
       .run();
   }
+
+  async getBotProfileName(channel: string): Promise<string | null> {
+    const row = await this.db
+      .prepare("SELECT display_name FROM bot_profiles WHERE channel = ?")
+      .bind(channel)
+      .first<{ display_name?: unknown }>();
+    const raw = typeof row?.display_name === "string" ? row.display_name.trim() : "";
+    return raw || null;
+  }
+
+  async upsertBotProfileName(channel: string, displayName: string): Promise<void> {
+    const cleaned = displayName
+      .replace(/[*_`[\]()]/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 80)
+      .trim();
+    if (!cleaned) return;
+    await this.db
+      .prepare(
+        `INSERT INTO bot_profiles (channel, display_name, updated_at)
+         VALUES (?, ?, datetime('now'))
+         ON CONFLICT(channel) DO UPDATE SET
+           display_name = excluded.display_name,
+           updated_at = datetime('now')
+         WHERE display_name != excluded.display_name`
+      )
+      .bind(channel, cleaned)
+      .run();
+  }
 }

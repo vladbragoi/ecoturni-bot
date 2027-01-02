@@ -78,6 +78,7 @@ type OutboundWebhookMessage struct {
 	EventID          string           `json:"eventId"`
 	ChatID           string           `json:"chatId"`
 	ChatName         string           `json:"chatName,omitempty"`
+	BotName          string           `json:"botName,omitempty"`
 	IsGroup          bool             `json:"isGroup"`
 	SenderID         string           `json:"senderId"`
 	SenderName       string           `json:"senderName"`
@@ -97,6 +98,7 @@ type OutboundGroupJoined struct {
 	EventID      string             `json:"eventId"`
 	ChatID       string             `json:"chatId"`
 	ChatName     string             `json:"chatName"`
+	BotName      string             `json:"botName,omitempty"`
 	Participants []GroupParticipant `json:"participants"`
 	TimestampIso string             `json:"timestampIso"`
 }
@@ -249,6 +251,25 @@ func stripBotMention(text, botUser string) string {
 	return strings.TrimSpace(strings.Join(strings.Fields(cleaned), " "))
 }
 
+func (b *Bridge) resolveBotProfileName() string {
+	if b.client == nil || b.client.Store == nil {
+		return ""
+	}
+	raw := strings.TrimSpace(b.client.Store.BusinessName)
+	if raw == "" {
+		raw = strings.TrimSpace(b.client.Store.PushName)
+	}
+	if raw == "" {
+		return ""
+	}
+	collapsed := strings.Join(strings.Fields(raw), " ")
+	runes := []rune(collapsed)
+	if len(runes) > 80 {
+		collapsed = strings.TrimSpace(string(runes[:80]))
+	}
+	return collapsed
+}
+
 func (b *Bridge) resolveSenderPhoneUser(ctx context.Context, sender types.JID, senderAlt types.JID) string {
 	if sender.Server == types.DefaultUserServer || sender.Server == types.LegacyUserServer {
 		return sender.User
@@ -376,6 +397,7 @@ func (b *Bridge) handleWhatsAppEvent(rawEvt any) {
 			EventID:      fmt.Sprintf("join-%d", time.Now().UnixNano()),
 			ChatID:       evt.JID.ToNonAD().String(),
 			ChatName:     groupInfo.Name,
+			BotName:      b.resolveBotProfileName(),
 			Participants: b.extractParticipants(groupInfo),
 			TimestampIso: time.Now().UTC().Format(time.RFC3339),
 		})
@@ -553,6 +575,7 @@ func (b *Bridge) forwardIncomingMessage(evt *events.Message) {
 		EventID:          evt.Info.ID,
 		ChatID:           chatID,
 		ChatName:         chatName,
+		BotName:          b.resolveBotProfileName(),
 		IsGroup:          evt.Info.IsGroup,
 		SenderID:         evt.Info.Sender.ToNonAD().String(),
 		SenderName:       senderName,

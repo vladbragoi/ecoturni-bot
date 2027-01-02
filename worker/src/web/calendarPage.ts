@@ -72,24 +72,26 @@ interface ParsedWasteRules {
 
 function formatHeading(
   groupName: string,
-  municipality: string | null
+  municipality: string | null,
+  botName?: string
 ): { docTitle: string; eyebrow: string; heading: string } {
-  const trimmedName = groupName.trim() || "EcoTurni";
+  const brand = botName?.trim() || "EcoTurni";
+  const trimmedName = groupName.trim() || brand;
   const normalized = trimmedName.toLowerCase();
-  const isDefaultBrand = normalized === "ecoturni";
+  const isDefaultBrand = normalized === "ecoturni" || normalized === brand.toLowerCase();
 
   if (isDefaultBrand) {
     const trimmedMunicipality = municipality?.trim();
     return {
-      docTitle: trimmedMunicipality ? `EcoTurni — ${trimmedMunicipality}` : "EcoTurni",
+      docTitle: trimmedMunicipality ? `${brand} — ${trimmedMunicipality}` : brand,
       eyebrow: "Calendario turni",
-      heading: "EcoTurni",
+      heading: brand,
     };
   }
 
   return {
-    docTitle: `EcoTurni — ${trimmedName}`,
-    eyebrow: "EcoTurni",
+    docTitle: `${brand} — ${trimmedName}`,
+    eyebrow: brand,
     heading: trimmedName,
   };
 }
@@ -259,10 +261,14 @@ export function renderCalendarHtml(params: {
   households: Household[];
   shifts: ShiftWithHousehold[];
   icsUrl: string;
+  botName?: string;
 }): string {
+  const brand = params.botName?.trim() || "EcoTurni";
+  const safeFooterBrand = escapeHtml(brand === "EcoTurni" ? "EcoTurni AI" : brand);
   const { docTitle, eyebrow, heading } = formatHeading(
     params.group.name,
-    params.group.municipality
+    params.group.municipality,
+    brand
   );
   const safeDocTitle = escapeHtml(docTitle);
   const safeEyebrow = escapeHtml(eyebrow);
@@ -1536,7 +1542,7 @@ export function renderCalendarHtml(params: {
     ${householdsHtml}
     ${scheduleHtml}
     ${rulesHtml}
-    <footer>Generato automaticamente da EcoTurni AI</footer>
+    <footer>Generato automaticamente da ${safeFooterBrand}</footer>
   </main>
   <script>${CALENDAR_PRINT_SCRIPT}</script>
 </body>

@@ -12,6 +12,7 @@ describe("D1 Migrations Clean Apply & Schema Hardening", () => {
     expect(migrations).toContain("0011_hardening_and_indexes.sql");
     expect(migrations).toContain("0012_silent_group_staging.sql");
     expect(migrations).toContain("0013_staging_expiry_reminders.sql");
+    expect(migrations).toContain("0014_bot_profiles.sql");
 
     const { sqlite } = createTestD1();
 
@@ -25,6 +26,7 @@ describe("D1 Migrations Clean Apply & Schema Hardening", () => {
     expect(tableNames.has("municipal_regulations")).toBe(true);
     expect(tableNames.has("municipal_street_schedules")).toBe(true);
     expect(tableNames.has("admin_silent_staging")).toBe(true);
+    expect(tableNames.has("bot_profiles")).toBe(true);
 
     const indexes = sqlite
       .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
