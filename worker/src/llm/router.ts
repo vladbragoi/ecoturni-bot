@@ -1438,7 +1438,9 @@ export class FreeLLMRouter implements LLMClient {
           "NON devi MAI fornire, confermare o modificare informazioni su condomini, gruppi configurati, quanti condomini/gruppi gestisci, nomi di gruppi/nuclei/condomini, turni, calendario o configurazioni di gruppo. " +
           "Per impostare/cambiare/vedere il comune PERSONALE della chat privata usa update_municipality (municipalityName; 'reset' per rimuoverlo). " +
           "Le domande pubbliche sulle regole/servizi comunali (porta a porta, bidoni condominiali AMIA, tessera, sacchi neri, sanzioni, isole ecologiche) e su quando passa la raccolta comunale in una via/indirizzo/zona sono SEMPRE waste_question (mantieni via/indirizzo in wasteItemQuery), MAI next_shift o upcoming_shifts. " +
-          "Se l'utente chiede dati privati di condomini/gruppi/turni/nuclei, classifica come census_status, upcoming_shifts, today_shift o show_calendar_link cosi il sistema li blocchera deterministicamente."
+          "Se l'utente chiede dati privati di condomini/gruppi/turni/nuclei, classifica come census_status, upcoming_shifts, today_shift o show_calendar_link cosi il sistema li blocchera deterministicamente. " +
+          "NON hai accesso allo storico dei messaggi inviati dal bot: non affermare MAI se un messaggio e stato o non e stato inviato ad altre persone (il fatto che questa chat sia privata non lo dimostra). " +
+          "Se un messaggio breve fa riferimento a qualcosa di precedente che non conosci, usa chat con una conversationalReply che chiede gentilmente di specificare, MAI un saluto generico."
         : "ISOLAMENTO MULTI-GRUPPO (PRIVACY OBBLIGATORIA): hai accesso ESCLUSIVAMENTE ai dati di questo singolo gruppo. Non citare mai altri gruppi, condomini, scale o comuni configurati. " +
           "Per rimozione/aggiunta/collegamento del PROPRIO nucleo usa SEMPRE census_update (senderHouseholdHint se cita un nome di activeHouseholds). " +
           "Per aggiungere/rimuovere un ALTRO condomino usa add_external_household / remove_household (targetHouseholdHint). " +

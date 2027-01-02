@@ -1482,6 +1482,8 @@ export class CondoRepository {
     year: number;
     cutoffDateIso: string;
     groupId?: string;
+    /** Only aggregate memberships in live groups (active and not muted/silent staging). */
+    onlyLiveGroups?: boolean;
   }): Promise<{
     displayName: string;
     totalShifts: number;
@@ -1490,10 +1492,16 @@ export class CondoRepository {
     busiestMonth: { monthIndex: number; count: number } | null;
     swapsAccepted: number;
   } | null> {
+    const liveGroupFilter = params.onlyLiveGroups
+      ? ` AND g.onboarding_state = 'active' AND g.reminders_muted = 0`
+      : "";
     const memberships = params.groupId
       ? await this.db
           .prepare(
-            `SELECT display_name, household_id FROM members WHERE group_id = ? AND external_user_id = ?`
+            `SELECT m.display_name, m.household_id
+             FROM members m
+             JOIN groups g ON g.id = m.group_id
+             WHERE m.group_id = ? AND m.external_user_id = ?${liveGroupFilter}`
           )
           .bind(params.groupId, params.externalUserId)
           .all<Record<string, unknown>>()
@@ -1502,7 +1510,7 @@ export class CondoRepository {
             `SELECT m.display_name, m.household_id
              FROM members m
              JOIN groups g ON g.id = m.group_id
-             WHERE g.channel = ? AND m.external_user_id = ?`
+             WHERE g.channel = ? AND m.external_user_id = ?${liveGroupFilter}`
           )
           .bind(params.channel, params.externalUserId)
           .all<Record<string, unknown>>();
@@ -1650,6 +1658,8 @@ export class CondoRepository {
           AND r.external_user_id = m.external_user_id
           AND r.recap_year = ?
          WHERE r.external_user_id IS NULL
+           AND g.onboarding_state = 'active'
+           AND g.reminders_muted = 0
          ORDER BY g.channel ASC, m.external_user_id ASC
          LIMIT ?`
       )
@@ -1660,6 +1670,32 @@ export class CondoRepository {
       channel: String(r.channel),
       externalUserId: String(r.external_user_id),
     }));
+  }
+
+  async getLatestYearEndRecapDeliveryStats(): Promise<{
+    year: number;
+    sent: number;
+    skipped: number;
+    unreachable: number;
+  } | null> {
+    const row = await this.db
+      .prepare(
+        `SELECT recap_year,
+                SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END) AS sent,
+                SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END) AS skipped,
+                SUM(CASE WHEN status = 'unreachable' THEN 1 ELSE 0 END) AS unreachable
+         FROM year_end_recaps_sent
+         WHERE recap_year = (SELECT MAX(recap_year) FROM year_end_recaps_sent)
+         GROUP BY recap_year`
+      )
+      .first<Record<string, unknown>>();
+    if (!row || row.recap_year === null || row.recap_year === undefined) return null;
+    return {
+      year: Number(row.recap_year),
+      sent: Number(row.sent ?? 0),
+      skipped: Number(row.skipped ?? 0),
+      unreachable: Number(row.unreachable ?? 0),
+    };
   }
 
   async markYearEndRecapStatus(params: {

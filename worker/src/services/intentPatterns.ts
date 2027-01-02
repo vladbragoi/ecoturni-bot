@@ -102,6 +102,10 @@ export const DM_PUBLIC_COLLECTION_RE =
 export const DM_GREETING_ONLY_RE =
   /^(?:\/(?:start|inizia)(?:@\w+)?|ciao|salve|buongiorno|buonasera|buonanotte|hey|ehi|hello|hi|eccomi)[!.,?\s]*$/i;
 
+/** Private-chat questions about messages sent by the bot itself (who received them, similar messages, etc.). */
+export const DM_BOT_MESSAGE_META_RE =
+  /\b(?:quest[oa]\s+messaggio|(?:tuo|vostro)\s+messaggio|messagg[io]\s+(?:simil[ei]|automatic[oi]|del\s+bot|di\s+ecoturni|inviat[oi]|mandat[oi])|(?:inviat|mandat|spedit|arrivat)[oaie]\s+(?:anche\s+)?(?:a|ad|agli|alle)\s+altr[ie]|riepilog(?:o|hi)\s+(?:annual[ei]|di\s+fine\s+anno)\s+(?:inviat|mandat|spedit)\w*|a\s+chi\s+(?:è|e|hai|avete)\s+(?:stato\s+|stati\s+)?(?:inviat|mandat|spedit)\w*)/i;
+
 export const DM_META_OR_ACK_RE =
   /^(?:grazie(?:\s+mille|\s+tant[eo])?|ok(?:ay)?|va\s+bene|perfetto|capito|chiaro|ottimo|bene|top|super|d['’]accordo|s[ìi]|no|ciao|salve|buongiorno|buonasera|buonanotte|arrivederci|a\s+presto|chi\s+sei|come\s+funzion[ai]|cosa\s+(?:sai|puoi)\s+fare|che\s+cos['’][eè]\s+ecoturni|aiuto|comandi)[!.,?\s]*$/i;
 

@@ -173,6 +173,7 @@ export class YearRecapService {
         year: params.year,
         cutoffDateIso: params.cutoffDateIso,
         groupId: params.groupId,
+        onlyLiveGroups: params.isAutomaticYearEnd === true,
       }),
       this.analytics
         ? this.analytics.getUserYearInteractionCounts({

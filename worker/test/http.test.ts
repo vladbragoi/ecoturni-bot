@@ -856,17 +856,18 @@ describe("Separate Anonymous Analytics Dashboard & API", () => {
       participates: true,
       rotationOrder: 1,
     });
-    await repo.replaceFutureShifts(group.id, "2026-01-01", [
-      { groupId: group.id, shiftDate: "2026-02-02", binName: "plastica", householdId: hh1.id, status: "completed", note: null },
-      { groupId: group.id, shiftDate: "2026-02-09", binName: "Plastica", householdId: hh1.id, status: "scheduled", note: null },
-      { groupId: group.id, shiftDate: "2026-03-02", binName: "carta", householdId: hh2.id, status: "completed", note: null },
+    const testYear = new Date().getUTCFullYear();
+    await repo.replaceFutureShifts(group.id, `${testYear}-01-01`, [
+      { groupId: group.id, shiftDate: `${testYear}-02-02`, binName: "plastica", householdId: hh1.id, status: "completed", note: null },
+      { groupId: group.id, shiftDate: `${testYear}-02-09`, binName: "Plastica", householdId: hh1.id, status: "scheduled", note: null },
+      { groupId: group.id, shiftDate: `${testYear}-03-02`, binName: "carta", householdId: hh2.id, status: "completed", note: null },
     ]);
     const swap = await repo.createShiftSwap({
       groupId: group.id,
       requesterHouseholdId: hh1.id,
       targetHouseholdId: hh2.id,
-      requesterWeekStart: "2026-02-02",
-      targetWeekStart: "2026-03-02",
+      requesterWeekStart: `${testYear}-02-02`,
+      targetWeekStart: `${testYear}-03-02`,
     });
     await repo.applySwap(swap);
 
@@ -897,7 +898,7 @@ describe("Separate Anonymous Analytics Dashboard & API", () => {
     await analytics.recordAnnualRecapSnapshot({
       channel: "telegram",
       rawUserId: "555111222",
-      year: 2026,
+      year: testYear,
       schemaVersion: 2,
       deliveryStatus: "sent",
       metrics: {
@@ -911,7 +912,7 @@ describe("Separate Anonymous Analytics Dashboard & API", () => {
     await repo.markYearEndRecapStatus({
       channel: "telegram",
       externalUserId: "555111222",
-      year: 2026,
+      year: testYear,
       status: "sent",
     });
 
@@ -935,21 +936,21 @@ describe("Separate Anonymous Analytics Dashboard & API", () => {
     const countsAfterPrune = await analytics.getUserYearInteractionCounts({
       channel: "telegram",
       rawUserId: "555111222",
-      year: 2026,
+      year: testYear,
     });
     expect(countsAfterPrune).toEqual({ totalInteractions: 2, wasteQuestions: 1 });
 
     // Unauthorized access to new endpoints returns 401
     expect(
-      (await worker.fetch(new Request("https://ecoturni.example.com/api/analytics/annual?year=2026"), authedEnv, makeCtx(waitPromises))).status
+      (await worker.fetch(new Request(`https://ecoturni.example.com/api/analytics/annual?year=${testYear}`), authedEnv, makeCtx(waitPromises))).status
     ).toBe(401);
     expect(
-      (await worker.fetch(new Request("https://ecoturni.example.com/api/analytics/export?year=2026&format=csv"), authedEnv, makeCtx(waitPromises))).status
+      (await worker.fetch(new Request(`https://ecoturni.example.com/api/analytics/export?year=${testYear}&format=csv`), authedEnv, makeCtx(waitPromises))).status
     ).toBe(401);
 
     // Authorized annual report API includes rollups, future features, domain metrics, and snapshots with zero PII
     const annualRes = await worker.fetch(
-      new Request("https://ecoturni.example.com/api/analytics/annual?year=2026", {
+      new Request(`https://ecoturni.example.com/api/analytics/annual?year=${testYear}`, {
         headers: { Authorization: "Bearer annual-secret-token" },
       }),
       authedEnv,
@@ -976,7 +977,7 @@ describe("Separate Anonymous Analytics Dashboard & API", () => {
       };
       recapDelivery: { sent: number; snapshotsCount: number; schemaVersions: number[] };
     };
-    expect(annualJson.year).toBe(2026);
+    expect(annualJson.year).toBe(testYear);
     expect(annualJson.monthlyTrend).toHaveLength(12);
     expect(annualJson.monthlyTrend[1]?.totalShifts).toBe(2);
     expect(annualJson.featureBreakdown.some((f) => f.action === "future_feature_x")).toBe(true);
@@ -996,7 +997,7 @@ describe("Separate Anonymous Analytics Dashboard & API", () => {
 
     // CSV exports for rollups and snapshots
     const rollupsCsvRes = await worker.fetch(
-      new Request("https://ecoturni.example.com/api/analytics/export?year=2026&dataset=rollups&format=csv", {
+      new Request(`https://ecoturni.example.com/api/analytics/export?year=${testYear}&dataset=rollups&format=csv`, {
         headers: { Authorization: "Bearer annual-secret-token" },
       }),
       authedEnv,
@@ -1004,14 +1005,14 @@ describe("Separate Anonymous Analytics Dashboard & API", () => {
     );
     expect(rollupsCsvRes.status).toBe(200);
     expect(rollupsCsvRes.headers.get("Content-Type")).toContain("text/csv");
-    expect(rollupsCsvRes.headers.get("Content-Disposition")).toContain("ecoturni-analytics-2026-rollups.csv");
+    expect(rollupsCsvRes.headers.get("Content-Disposition")).toContain(`ecoturni-analytics-${testYear}-rollups.csv`);
     const rollupsCsv = await rollupsCsvRes.text();
     expect(rollupsCsv).toContain("year_month,event_type,action,channel");
     expect(rollupsCsv).toContain("future_feature_x");
     expect(rollupsCsv).not.toContain("555111222");
 
     const snapshotsCsvRes = await worker.fetch(
-      new Request("https://ecoturni.example.com/api/analytics/export?year=2026&dataset=snapshots&format=csv", {
+      new Request(`https://ecoturni.example.com/api/analytics/export?year=${testYear}&dataset=snapshots&format=csv`, {
         headers: { Authorization: "Bearer annual-secret-token" },
       }),
       authedEnv,
@@ -1026,7 +1027,7 @@ describe("Separate Anonymous Analytics Dashboard & API", () => {
 
     // Full JSON export
     const allJsonRes = await worker.fetch(
-      new Request("https://ecoturni.example.com/api/analytics/export?year=2026&dataset=all&format=json", {
+      new Request(`https://ecoturni.example.com/api/analytics/export?year=${testYear}&dataset=all&format=json`, {
         headers: { Authorization: "Bearer annual-secret-token" },
       }),
       authedEnv,
@@ -1038,13 +1039,13 @@ describe("Separate Anonymous Analytics Dashboard & API", () => {
       snapshots: unknown[];
       summary: { year: number };
     };
-    expect(allJson.summary.year).toBe(2026);
+    expect(allJson.summary.year).toBe(testYear);
     expect(allJson.rollups.length).toBeGreaterThanOrEqual(2);
     expect(allJson.snapshots).toHaveLength(1);
 
     // Dashboard HTML renders annual section & export links with zero <script>
     const htmlRes = await worker.fetch(
-      new Request("https://ecoturni.example.com/admin/analytics?year=2026", {
+      new Request(`https://ecoturni.example.com/admin/analytics?year=${testYear}`, {
         headers: { Authorization: "Bearer annual-secret-token" },
       }),
       authedEnv,
@@ -1052,7 +1053,7 @@ describe("Separate Anonymous Analytics Dashboard & API", () => {
     );
     expect(htmlRes.status).toBe(200);
     const html = await htmlRes.text();
-    expect(html).toContain("Analisi Annuale, Riepiloghi &amp; Feature (2026)");
+    expect(html).toContain(`Analisi Annuale, Riepiloghi &amp; Feature (${testYear})`);
     expect(html).toContain("Export Rollup CSV");
     expect(html).toContain("Export Snapshot CSV");
     expect(html).toContain("Export Completo JSON");

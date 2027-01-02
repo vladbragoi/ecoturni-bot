@@ -49,6 +49,7 @@ import {
   DM_ELLIPTICAL_EXCLUDE_RE,
   DM_ELLIPTICAL_WASTE_RE,
   DM_GREETING_ONLY_RE,
+  DM_BOT_MESSAGE_META_RE,
   DM_GROUP_QUERY_RE,
   DM_META_OR_ACK_RE,
   DM_PUBLIC_COLLECTION_RE,
@@ -2171,6 +2172,13 @@ export class BotOrchestrator {
     }
 
     if (isDm) {
+      if (DM_BOT_MESSAGE_META_RE.test(trimmed) && !event.media) {
+        const isAdmin = Boolean(
+          this.adminAuth?.isConfigured() &&
+            this.adminAuth.authorize(event.channel, event.senderId, event.senderHandle).authorized
+        );
+        return this.formatAutomaticMessagesInfo(isAdmin);
+      }
       const dmRawCombined = combineWithReplyContext(trimmed, event.replyToText);
       const dmMunicipality = dmWasteCtx ? dmWasteCtx.municipality : group.municipality;
       const isDmMunicipalityChange =
@@ -4545,6 +4553,26 @@ export class BotOrchestrator {
       `📄 Nuova lunghezza: *${summary.length}* caratteri${replaceNote}\n` +
       `📝 Anteprima: _"${truncatePreview(summary)}"_\n\n` +
       `✅ Rispondi *"confermo"* (o */confermo*) per salvare, oppure *"annulla"* (o */annulla*) per annullare.`
+    );
+  }
+
+  private async formatAutomaticMessagesInfo(isAdmin: boolean): Promise<string> {
+    let adminSection = "";
+    if (isAdmin) {
+      const stats = await this.repo.getLatestYearEndRecapDeliveryStats().catch(() => null);
+      adminSection = stats
+        ? `\n\n🔒 *Dettaglio admin — riepilogo ${stats.year}:*\n` +
+          `• Inviati in privato: *${stats.sent}*\n` +
+          `• Saltati (nessuna attività): *${stats.skipped}*\n` +
+          `• Non recapitati: *${stats.unreachable}*`
+        : `\n\n🔒 *Dettaglio admin:* nessun riepilogo annuale inviato finora.`;
+    }
+    return (
+      `ℹ️ *Messaggi automatici di EcoTurni*\n\n` +
+      `• 🎉 *Riepilogo annuale:* il *31 dicembre dalle 18:00* ogni residente di un gruppo *attivo* con turni o interazioni nell'anno riceve in chat privata il *proprio* riepilogo (contenuto personale, mai pubblicato nei gruppi).\n` +
+      `• 🔔 *Promemoria turni:* solo nel gruppo condominiale, all'orario configurato.\n` +
+      `• 🔕 I gruppi *silenziati* o in *staging* non ricevono messaggi automatici, né nel gruppo né in privato.` +
+      adminSection
     );
   }
 
@@ -7625,6 +7653,7 @@ export class BotOrchestrator {
         !REGULATION_KEYWORD_RE.test(trimmedDm) &&
         !DM_GREETING_ONLY_RE.test(trimmedDm) &&
         !DM_META_OR_ACK_RE.test(trimmedDm) &&
+        !DM_BOT_MESSAGE_META_RE.test(trimmedDm) &&
         !isEllipticalWaste &&
         this.llm.isConfigured &&
         this.llm.parseAdminStagingCommands

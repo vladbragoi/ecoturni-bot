@@ -3641,6 +3641,215 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(JSON.stringify(sentSnapshots[0]?.metrics)).not.toContain("Mario");
   });
 
+  it("never sends automatic year-end recap DMs to residents of muted/silent-staging or non-active groups and aggregates only live-group activity", async () => {
+    const localDb = createInMemoryD1();
+    const localRepo = new CondoRepository(localDb);
+    const analytics = new AnalyticsService(localDb, "recap-live-salt");
+    const orch = new BotOrchestrator(
+      localRepo,
+      createMockLLM(),
+      {
+        defaultTimezone: "Europe/Rome",
+        defaultReminderTime: "09:00",
+        publicBaseUrl: "https://ecoturni.example.com",
+        censusDmsPerTick: 2,
+        yearEndRecapTime: "18:00",
+        yearEndRecapsPerTick: 10,
+      },
+      analytics
+    );
+
+    const { group: liveGroup } = await localRepo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100701",
+      name: "Condominio Live Test",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    await localRepo.updateGroupOnboarding(liveGroup.id, { onboardingState: "active" });
+
+    const { group: mutedGroup } = await localRepo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100702",
+      name: "Condominio Staging Test",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    await localRepo.updateGroupOnboarding(mutedGroup.id, {
+      onboardingState: "active",
+      remindersMuted: true,
+    });
+
+    const { group: setupGroup } = await localRepo.findOrCreateGroup({
+      channel: "telegram",
+      externalChatId: "-100703",
+      name: "Condominio Setup Test",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    await localRepo.updateGroupOnboarding(setupGroup.id, { onboardingState: "awaiting_schedule" });
+
+    await localRepo.upsertParticipants(liveGroup.id, [
+      { externalUserId: "u-both", displayName: "Mario Rossi" },
+    ]);
+    await localRepo.upsertParticipants(mutedGroup.id, [
+      { externalUserId: "u-both", displayName: "Mario Rossi" },
+      { externalUserId: "u-staging-only", displayName: "Luca Bianchi" },
+    ]);
+    await localRepo.upsertParticipants(setupGroup.id, [
+      { externalUserId: "u-setup-only", displayName: "Anna Verdi" },
+    ]);
+
+    const assign = async (groupId: string, userId: string, label: string) => {
+      const m = (await localRepo.getMemberByExternalUser(groupId, userId))!;
+      const hh = await localRepo.createHousehold({ groupId, label, participates: true, rotationOrder: 0 });
+      await localRepo.assignMemberToHousehold({ memberId: m.id, householdId: hh.id, participates: true, isPrimaryContact: true, censusStatus: "confirmed" });
+      return hh;
+    };
+    const hhLive = await assign(liveGroup.id, "u-both", "Famiglia Live");
+    const hhMutedBoth = await assign(mutedGroup.id, "u-both", "Famiglia Staging Mario");
+    const hhMutedOnly = await assign(mutedGroup.id, "u-staging-only", "Famiglia Staging Luca");
+    const hhSetup = await assign(setupGroup.id, "u-setup-only", "Famiglia Setup");
+
+    await localRepo.replaceFutureShifts(liveGroup.id, "2026-01-01", [
+      { groupId: liveGroup.id, shiftDate: "2026-04-06", binName: "carta", householdId: hhLive.id, status: "completed", note: null },
+    ]);
+    await localRepo.replaceFutureShifts(mutedGroup.id, "2026-01-01", [
+      { groupId: mutedGroup.id, shiftDate: "2026-12-07", binName: "vetro", householdId: hhMutedBoth.id, status: "scheduled", note: null },
+      { groupId: mutedGroup.id, shiftDate: "2026-12-14", binName: "vetro", householdId: hhMutedBoth.id, status: "scheduled", note: null },
+      { groupId: mutedGroup.id, shiftDate: "2026-12-21", binName: "umido", householdId: hhMutedOnly.id, status: "scheduled", note: null },
+    ]);
+    await localRepo.replaceFutureShifts(setupGroup.id, "2026-01-01", [
+      { groupId: setupGroup.id, shiftDate: "2026-12-28", binName: "plastica", householdId: hhSetup.id, status: "scheduled", note: null },
+    ]);
+
+    const delivered: Array<{ userId: string; text: string }> = [];
+    const fakeAdapter: ChannelAdapter = {
+      channel: "telegram",
+      async sendMessage() { return true; },
+      async sendDirectMessage(userId, text) {
+        delivered.push({ userId, text });
+        return true;
+      },
+      async fetchGroupParticipants() { return []; },
+    };
+
+    const recapTime = new Date("2026-12-31T17:30:00.000Z");
+    const tick = await orch.runScheduledTick(() => fakeAdapter, recapTime);
+    expect(tick.yearEndRecapsSent).toBe(1);
+    expect(delivered.map((d) => d.userId)).toEqual(["u-both"]);
+    expect(delivered[0]?.text).toContain("Carta");
+    expect(delivered[0]?.text).not.toContain("Vetro");
+    expect(delivered[0]?.text).not.toContain("Condominio Staging Test");
+
+    const stats = await localRepo.getLatestYearEndRecapDeliveryStats();
+    expect(stats).toEqual({ year: 2026, sent: 1, skipped: 0, unreachable: 0 });
+    expect(await localRepo.listPendingYearEndRecapUsers(2026, 50)).toEqual([]);
+  });
+
+  it("answers private-chat questions about the bot's own messages deterministically without LLM hallucinations, with delivery counts only for admins", async () => {
+    const localDb = createInMemoryD1();
+    const localRepo = new CondoRepository(localDb);
+    const analytics = new AnalyticsService(localDb, "meta-dm-salt");
+    const adminAuth = new AdminAuthService(localDb, {
+      publicBaseUrl: "https://ecoturni.example.com",
+      sessionSecret: "meta-dm-session-secret",
+      analyticsSalt: "meta-dm-salt",
+      allowlist: {
+        telegramUserIds: [],
+        telegramUsernames: [],
+        whatsappNumbers: ["390001112222"],
+      },
+    });
+    const throwingLlm: LLMClient = {
+      ...createMockLLM(),
+      async parseUserIntent() { throw new Error("router must not be called"); },
+      async classifyWasteItem() { throw new Error("waste classifier must not be called"); },
+      async parseAdminStagingCommands() { throw new Error("staging router must not be called"); },
+    };
+    const orch = new BotOrchestrator(
+      localRepo,
+      throwingLlm,
+      {
+        defaultTimezone: "Europe/Rome",
+        defaultReminderTime: "09:00",
+        publicBaseUrl: "https://ecoturni.example.com",
+        censusDmsPerTick: 2,
+      },
+      analytics,
+      adminAuth
+    );
+    await localRepo.markYearEndRecapStatus({ channel: "whatsapp", externalUserId: "90030001@lid", year: 2026, status: "sent" });
+    await localRepo.markYearEndRecapStatus({ channel: "whatsapp", externalUserId: "90030002@lid", year: 2026, status: "skipped" });
+
+    const adapter = new MockAdapter();
+    const now = new Date("2026-12-31T17:11:00.000Z");
+    const { group: stagingGroup } = await localRepo.findOrCreateGroup({
+      channel: "whatsapp",
+      externalChatId: "120363000000000199@g.us",
+      name: "Condominio Staging Meta Test",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    await localRepo.updateGroupOnboarding(stagingGroup.id, {
+      onboardingState: "active",
+      remindersMuted: true,
+    });
+    await localRepo.upsertAdminSilentStaging({
+      channel: "whatsapp",
+      adminUserId: "390001112222@s.whatsapp.net",
+      targetGroupId: stagingGroup.id,
+      armedSilentJoin: false,
+      expiresAtIso: new Date(now.getTime() + 60 * 60_000).toISOString(),
+    });
+    const sendDm = async (senderId: string, text: string, eventId: string) => {
+      await orch.handleEvent(
+        {
+          type: "message",
+          channel: "whatsapp",
+          eventId,
+          chatId: senderId,
+          isGroup: false,
+          senderId,
+          senderName: "Mario Rossi",
+          text,
+          isMentioningBot: false,
+          isReplyToBot: false,
+          timestampIso: now.toISOString(),
+        },
+        adapter,
+        now
+      );
+      return adapter.directMessages.at(-1)?.text ?? "";
+    };
+
+    const residentReply = await sendDm(
+      "390009998888@s.whatsapp.net",
+      "È stato inviato questo messaggio anche ad altri condomini?",
+      "meta-dm-1"
+    );
+    expect(residentReply).toContain("Messaggi automatici di EcoTurni");
+    expect(residentReply).toContain("Riepilogo annuale");
+    expect(residentReply).not.toContain("Dettaglio admin");
+    expect(residentReply).not.toContain("conversazione privata 1-a-1");
+
+    const adminReply = await sendDm("390001112222@s.whatsapp.net", "Messaggi simili invece?", "meta-dm-2");
+    expect(adminReply).toContain("Messaggi automatici di EcoTurni");
+    expect(adminReply).toContain("Dettaglio admin — riepilogo 2026");
+    expect(adminReply).toContain("Inviati in privato: *1*");
+    expect(adminReply).toContain("Saltati (nessuna attività): *1*");
+    expect(adminReply).not.toContain("90030001");
+
+    const adminStagingQuestionReply = await sendDm(
+      "390001112222@s.whatsapp.net",
+      "È stato inviato questo messaggio anche ad altri condomini?",
+      "meta-dm-3"
+    );
+    expect(adminStagingQuestionReply).toContain("Messaggi automatici di EcoTurni");
+    expect(adminStagingQuestionReply).toContain("Dettaglio admin — riepilogo 2026");
+    expect(adminStagingQuestionReply).not.toContain("conversazione privata 1-a-1");
+  });
+
   it("serves on-demand /riepilogo and natural-language year_recap safely in DM and strictly scoped per group in group chats", async () => {
     const adapter = new MockAdapter();
     const localDb = createInMemoryD1();
