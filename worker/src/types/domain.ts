@@ -150,7 +150,8 @@ export type ResolvedAdminStagingOp =
       previousMunicipality: string | null;
     }
   | { kind: "mute_group" }
-  | { kind: "unmute_group" };
+  | { kind: "unmute_group" }
+  | { kind: "send_group_welcome"; messageText: string };
 
 export interface CondoGroup {
   id: string;

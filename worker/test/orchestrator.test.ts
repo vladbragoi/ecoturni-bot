@@ -7915,4 +7915,150 @@ describe("EcoTurni Zero-Admin End-to-End Flow", () => {
     expect(wasteCalls).toHaveLength(1);
     expect(waAdapter.groupMessages).toHaveLength(0);
   });
+
+  it("supports confirmed send_group_welcome in admin staging (preserving pending unmute_group), respects annulla, and prevents group-question privacy fallthrough", async () => {
+    const localDb = createInMemoryD1();
+    const localRepo = new CondoRepository(localDb);
+    const analytics = new AnalyticsService(localDb, "welcome-staging-salt");
+    const adminAuth = new AdminAuthService(localDb, {
+      publicBaseUrl: "https://ecoturni.example.com",
+      sessionSecret: "welcome-session-secret",
+      analyticsSalt: "welcome-staging-salt",
+      allowlist: {
+        telegramUserIds: [],
+        telegramUsernames: [],
+        whatsappNumbers: ["390001112222"],
+      },
+    });
+    const { group } = await localRepo.findOrCreateGroup({
+      channel: "whatsapp",
+      externalChatId: "120363000000000299@g.us",
+      name: "Condominio Benvenuto Test",
+      timezone: "Europe/Rome",
+      reminderTime: "09:00",
+    });
+    await localRepo.updateGroupOnboarding(group.id, {
+      onboardingState: "active",
+      remindersMuted: true,
+      municipality: "Verona",
+    });
+    await localRepo.upsertParticipants(group.id, [
+      { externalUserId: "90040001@lid", displayName: "Mario Rossi", phoneOrHandle: "390001110077" },
+    ]);
+
+    const now = new Date("2027-01-02T20:00:00.000Z");
+    const adminId = "390001112222@s.whatsapp.net";
+    await localRepo.upsertAdminSilentStaging({
+      channel: "whatsapp",
+      adminUserId: adminId,
+      targetGroupId: group.id,
+      armedSilentJoin: false,
+      expiresAtIso: new Date(now.getTime() + 60 * 60_000).toISOString(),
+    });
+
+    const mockLlm: LLMClient = {
+      ...createMockLLM(),
+      async parseUserIntent() {
+        throw new Error("parseUserIntent must not be called for admin staging group questions");
+      },
+      async parseAdminStagingCommands({ messageText }) {
+        if (/attivalo/i.test(messageText)) {
+          return {
+            understood: true,
+            commands: [{ command: "unmute_group" }],
+            clarificationQuestion: null,
+          };
+        }
+        if (/benvenuto/i.test(messageText)) {
+          return {
+            understood: true,
+            commands: [{ command: "send_group_welcome", customNote: "Buon inizio!" }],
+            clarificationQuestion: null,
+          };
+        }
+        return {
+          understood: false,
+          commands: [{ command: "unknown" }],
+          clarificationQuestion: null,
+        };
+      },
+    };
+
+    const waAdapter = new MockAdapter();
+    const orch = new BotOrchestrator(
+      localRepo,
+      mockLlm,
+      {
+        defaultTimezone: "Europe/Rome",
+        defaultReminderTime: "09:00",
+        publicBaseUrl: "https://ecoturni.example.com",
+        censusDmsPerTick: 2,
+      },
+      analytics,
+      adminAuth
+    );
+
+    const sendDm = async (eventId: string, text: string) => {
+      await orch.handleEvent(
+        {
+          type: "message",
+          channel: "whatsapp",
+          eventId,
+          chatId: adminId,
+          isGroup: false,
+          senderId: adminId,
+          senderName: "Mario Rossi",
+          text,
+          isMentioningBot: false,
+          isReplyToBot: false,
+          timestampIso: now.toISOString(),
+        },
+        waAdapter,
+        now
+      );
+      return waAdapter.directMessages.at(-1)?.text ?? "";
+    };
+
+    // 1. Stage unmute_group
+    const unmutePreview = await sendDm("wl-1", "attivalo nel gruppo");
+    expect(unmutePreview).toContain("Attiva risposte e promemoria in *Condominio Benvenuto Test*");
+    expect(waAdapter.groupMessages).toHaveLength(0);
+
+    // 2. Ask an unsupported question mentioning the group -> in-context staging reply (never privacy block)
+    const fallbackReply = await sendDm("wl-2", "Puoi cambiare la foto del gruppo?");
+    expect(fallbackReply).toContain("Stai gestendo in modalità admin *Condominio Benvenuto Test*");
+    expect(fallbackReply).toContain("Modifica in attesa di conferma");
+    expect(fallbackReply).not.toContain("non ho accesso a informazioni sui gruppi");
+    expect(waAdapter.groupMessages).toHaveLength(0);
+
+    // 3. Follow up requesting welcome message while unmute_group is pending -> preview preserves BOTH ops
+    const welcomePreview = await sendDm(
+      "wl-3",
+      "Puoi scrivere un messaggio di benvenuto appena ti attivo nel gruppo?"
+    );
+    expect(welcomePreview).toContain("Invia messaggio di benvenuto in *Condominio Benvenuto Test*");
+    expect(welcomePreview).toContain("Attiva risposte e promemoria in *Condominio Benvenuto Test*");
+    expect(welcomePreview).toContain("Ciao a tutti! Sono EcoTurni");
+    expect(welcomePreview).toContain("https://ecoturni.example.com/c/");
+    expect(welcomePreview).toContain("Buon inizio!");
+    expect(welcomePreview).toContain("applicare e inviare il messaggio nel gruppo");
+    expect(waAdapter.groupMessages).toHaveLength(0);
+
+    // 4. Confirm -> unmutes group AND sends exactly 1 welcome message to the group
+    const confirmReply = await sendDm("wl-4", "Confermo");
+    expect(confirmReply).toContain("attivato");
+    expect(confirmReply).toContain("Messaggio di benvenuto inviato in *Condominio Benvenuto Test*");
+    expect(confirmReply).not.toContain("Nessun messaggio inviato al gruppo");
+    expect(waAdapter.groupMessages).toHaveLength(1);
+    expect(waAdapter.groupMessages[0]?.chatId).toBe(group.externalChatId);
+    expect(waAdapter.groupMessages[0]?.text).toContain("Ciao a tutti! Sono EcoTurni");
+    expect((await localRepo.getGroupById(group.id))?.remindersMuted).toBe(false);
+
+    // 5. On an already active group, send_group_welcome can be previewed and cancelled cleanly
+    const activePreview = await sendDm("wl-5", "manda un messaggio di benvenuto");
+    expect(activePreview).toContain("Invia messaggio di benvenuto");
+    const cancelReply = await sendDm("wl-6", "annulla");
+    expect(cancelReply).toContain("invio del messaggio di benvenuto nel gruppo");
+    expect(waAdapter.groupMessages).toHaveLength(1);
+  });
 });

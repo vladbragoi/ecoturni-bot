@@ -246,6 +246,7 @@ const ADMIN_STAGING_COMMANDS_JSON_SCHEMA = {
               "set_municipality",
               "mute_group",
               "unmute_group",
+              "send_group_welcome",
               "unknown",
             ],
           },
@@ -256,6 +257,7 @@ const ADMIN_STAGING_COMMANDS_JSON_SCHEMA = {
           displayNameHint: { type: ["string", "null"] },
           municipality: { type: ["string", "null"] },
           shiftScope: { type: ["string", "null"], enum: ["today", "upcoming", null] },
+          customNote: { type: ["string", "null"] },
         },
         required: ["command"],
       },
@@ -1549,11 +1551,13 @@ export class FreeLLMRouter implements LLMClient {
       "- set_municipality (municipality): imposta il comune del gruppo\n" +
       "- mute_group: mette il gruppo in modalità silenziosa\n" +
       "- unmute_group: attiva promemoria e risposte nel gruppo\n" +
+      "- send_group_welcome (customNote?): prepara in anteprima un messaggio di benvenuto/presentazione del bot da inviare nel gruppo (es. \"puoi scrivere un messaggio di benvenuto nel gruppo?\", \"manda il benvenuto\", \"attivalo e scrivi un messaggio di benvenuto\"). Se il gruppo è muto e l'admin chiede di attivarlo insieme al benvenuto (\"appena ti attivo\", \"attivalo e manda il benvenuto\"), emetti sia unmute_group sia send_group_welcome. Imposta customNote solo se l'admin richiede un testo o una nota personalizzata.\n" +
       "- unknown: usa ONLY se il messaggio non è un comando di gestione del gruppo in staging.\n" +
       "Regole importanti:\n" +
       "- Preferisci sempre gli indici esatti 'M#' per memberSelector e 'N#' per householdSelector quando puoi dedurli con certezza da <group_context> (anche usando le ultime 4 cifre 'last4').\n" +
       "- NON indovinare MAI un nucleo N# esistente se il nome richiesto NON è presente in Nuclei (N#): emetti `create_household` (con il nome pulito senza telefono) seguito dai `link_member`, oppure chiedi chiarimento con `clarificationQuestion`.\n" +
       "- Supporta più comandi nella stessa frase (restituisci tutti gli elementi in `commands`).\n" +
+      "- Se l'admin fa una domanda sulle capacità di gestione del gruppo in staging che non corrisponde a un comando eseguibile, imposta understood=false, commands=[{command:'unknown'}] e rispondi in modo chiaro e conciso dentro clarificationQuestion.\n" +
       "- Per domande generali sulla raccolta differenziata, dove buttare un rifiuto, orari comunali, vie o regolamento, restituisci SEMPRE `{ understood: false, commands: [{ command: 'unknown' }], clarificationQuestion: null }` così il messaggio prosegue al flusso normale.\n" +
       "- Rispondi esclusivamente con JSON valido conforme allo schema.";
 

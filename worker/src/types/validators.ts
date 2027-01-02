@@ -564,6 +564,7 @@ export type AdminStagingCommandName =
   | "set_municipality"
   | "mute_group"
   | "unmute_group"
+  | "send_group_welcome"
   | "unknown";
 
 export interface ParsedAdminStagingCommand {
@@ -575,6 +576,7 @@ export interface ParsedAdminStagingCommand {
   displayNameHint?: string | null;
   municipality?: string | null;
   shiftScope?: "today" | "upcoming" | null;
+  customNote?: string | null;
 }
 
 export interface ParsedAdminStagingPlan {
@@ -596,6 +598,7 @@ const VALID_ADMIN_STAGING_COMMANDS = new Set<AdminStagingCommandName>([
   "set_municipality",
   "mute_group",
   "unmute_group",
+  "send_group_welcome",
   "unknown",
 ]);
 
@@ -638,6 +641,7 @@ export function validateAdminStagingPlan(raw: unknown): ParsedAdminStagingPlan {
       displayNameHint: asCappedNullableString(rec.displayNameHint, 120),
       municipality: asCappedNullableString(rec.municipality, 120),
       shiftScope,
+      customNote: asCappedNullableString(rec.customNote, 400),
     });
   }
 

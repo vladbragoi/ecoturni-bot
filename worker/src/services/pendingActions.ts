@@ -341,6 +341,15 @@ export function parsePendingAction(raw: string | null): PendingAction | null {
           operations.push({ kind: "mute_group" });
         } else if (op.kind === "unmute_group") {
           operations.push({ kind: "unmute_group" });
+        } else if (
+          op.kind === "send_group_welcome" &&
+          typeof op.messageText === "string" &&
+          op.messageText.trim()
+        ) {
+          operations.push({
+            kind: "send_group_welcome",
+            messageText: op.messageText.trim().slice(0, 3000),
+          });
         }
       }
       if (operations.length > 0) {
@@ -436,6 +445,12 @@ export function describePendingAction(group: CondoGroup): string | null {
         : `sostituzione turno: ${action.requesterHouseholdLabel} al posto di ${action.targetHouseholdLabel} (${action.shiftSummary})`;
     }
     if (action.type === "admin_staging_commands") {
+      if (
+        action.operations.length === 1 &&
+        action.operations[0]?.kind === "send_group_welcome"
+      ) {
+        return "invio del messaggio di benvenuto nel gruppo";
+      }
       const n = action.operations.length;
       return `esecuzione di ${n} ${n === 1 ? "modifica" : "modifiche"} in staging`;
     }

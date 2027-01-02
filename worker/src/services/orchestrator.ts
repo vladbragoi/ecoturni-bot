@@ -3105,6 +3105,7 @@ export class BotOrchestrator {
         ]);
         const liveHouseholds: Household[] = [...initialHouseholds];
         const results: string[] = [];
+        let sentGroupMessage = false;
 
         for (const op of pendingAction.operations) {
           if (op.kind === "create_household") {
@@ -3231,6 +3232,19 @@ export class BotOrchestrator {
             results.push(
               `✅ Gruppo *${group.name}* attivato (risposte su citazione e promemoria attivi).`
             );
+          } else if (op.kind === "send_group_welcome") {
+            const sent = await adapter.sendMessage({
+              chatId: group.externalChatId,
+              text: op.messageText,
+            });
+            if (sent) {
+              sentGroupMessage = true;
+              results.push(`📣 Messaggio di benvenuto inviato in *${group.name}*.`);
+            } else {
+              results.push(
+                `⚠️ Non sono riuscito a inviare il messaggio di benvenuto in *${group.name}*.`
+              );
+            }
           }
         }
 
@@ -3244,8 +3258,10 @@ export class BotOrchestrator {
           status: "ok",
         });
 
-        // Never echo admin silent staging actions to the group chat.
-        return `${results.join("\n")}\n_(Nessun messaggio inviato al gruppo.)_`;
+        // Only append the silent disclaimer when no message was actually dispatched to the group.
+        return sentGroupMessage
+          ? results.join("\n")
+          : `${results.join("\n")}\n_(Nessun messaggio inviato al gruppo.)_`;
       }
 
       if (pendingAction.type === "restart_census") {
@@ -4274,6 +4290,10 @@ export class BotOrchestrator {
         return pendingAction.mode === "swap"
           ? `❌ Scambio turno tra *${pendingAction.requesterHouseholdLabel}* e *${pendingAction.targetHouseholdLabel}* annullato. Il calendario non è stato modificato.`
           : `❌ Sostituzione turno (*${pendingAction.requesterHouseholdLabel}* al posto di *${pendingAction.targetHouseholdLabel}*) annullata. Il calendario non è stato modificato.`;
+      }
+      if (pendingAction.type === "admin_staging_commands") {
+        const desc = describePendingAction(group) ?? "operazione in staging";
+        return `❌ Operazione annullata: *${desc}*. Nessuna modifica applicata al gruppo.`;
       }
       return "❌ Riavvio del censimento annullato. Configurazione e turni non sono stati modificati.";
     }
@@ -5965,13 +5985,14 @@ export class BotOrchestrator {
     };
   }
 
-  private resolveAdminStagingLlmMutations(params: {
+  private async resolveAdminStagingLlmMutations(params: {
     target: CondoGroup;
     commands: ParsedAdminStagingCommand[];
     members: GroupMember[];
     households: Household[];
     event: IncomingMessageEvent;
-  }): { operations: ResolvedAdminStagingOp[]; errors: string[] } {
+    now: Date;
+  }): Promise<{ operations: ResolvedAdminStagingOp[]; errors: string[] }> {
     const operations: ResolvedAdminStagingOp[] = [];
     const errors: string[] = [];
     const simulatedMembers: GroupMember[] = params.members.map((m) => ({ ...m }));
@@ -5980,10 +6001,13 @@ export class BotOrchestrator {
     const normalizedEventText = rawEventText.toLowerCase();
     const hasFirstPersonCue = ADMIN_FIRST_PERSON_SELF_RE.test(rawEventText);
 
-    // Pre-sort so create_household always runs before link_member while keeping relative order
+    // Pre-sort so create_household runs first and send_group_welcome runs last (after unmute_group).
     const orderedCommands = [
       ...params.commands.filter((c) => c.command === "create_household"),
-      ...params.commands.filter((c) => c.command !== "create_household"),
+      ...params.commands.filter(
+        (c) => c.command !== "create_household" && c.command !== "send_group_welcome"
+      ),
+      ...params.commands.filter((c) => c.command === "send_group_welcome"),
     ];
 
     // Extract normalized phone tails (last 8 digits) present in the admin message
@@ -6305,10 +6329,54 @@ export class BotOrchestrator {
         operations.push({ kind: "mute_group" });
       } else if (cmd.command === "unmute_group") {
         operations.push({ kind: "unmute_group" });
+      } else if (cmd.command === "send_group_welcome") {
+        // Preserve a pending unmute_group when the admin follows up asking for a welcome message.
+        if (
+          params.target.remindersMuted &&
+          !operations.some((op) => op.kind === "unmute_group")
+        ) {
+          const existingPending = parsePendingAction(params.target.pendingActionJson);
+          const hasPendingUnmute =
+            existingPending &&
+            !isPendingActionExpired(existingPending, params.now) &&
+            existingPending.type === "admin_staging_commands" &&
+            existingPending.operations.some((op) => op.kind === "unmute_group");
+          if (hasPendingUnmute) {
+            operations.push({ kind: "unmute_group" });
+          }
+        }
+        const messageText = await this.formatGroupWelcomeMessage(
+          params.target,
+          params.now,
+          cmd.customNote
+        );
+        operations.push({ kind: "send_group_welcome", messageText });
       }
     }
 
     return { operations, errors };
+  }
+
+  private async formatGroupWelcomeMessage(
+    group: CondoGroup,
+    now: Date,
+    customNote?: string | null
+  ): Promise<string> {
+    const { webUrl, icsUrl } = await this.getCalendarUrls(group, now);
+    const muniNote = group.municipality ? ` (${group.municipality})` : "";
+    const noteBlock = customNote?.trim()
+      ? `\n\n📝 ${customNote.trim().replace(/\*\*/g, "*")}`
+      : "";
+    return (
+      `👋 *Ciao a tutti! Sono EcoTurni* ♻️\n\n` +
+      `Da oggi vi aiuto a gestire i turni dei bidoni e la raccolta differenziata per *${group.name}*${muniNote}.\n\n` +
+      `• 🔔 *Promemoria turni:* avviso automatico nel gruppo alle *${group.reminderTime}* nei giorni di esposizione.\n` +
+      `• 📅 *Turni e scambi:* citami nel gruppo o usa \`/turni\`, \`/oggi\`, \`/fatto\`, \`/scambio\`.\n` +
+      `• ♻️ *Dubbi differenziata:* chiedimi dove buttare un rifiuto (anche con una foto) qui o in chat privata, oppure usa \`/regolamento\`.\n\n` +
+      `🌐 *Calendario Web / Stampa PDF:* ${webUrl}\n` +
+      `📲 *Abbonamento Google / Apple Calendar (.ics):* ${icsUrl}` +
+      noteBlock
+    );
   }
 
   private formatAdminStagingPendingPreview(
@@ -6340,13 +6408,21 @@ export class BotOrchestrator {
       if (op.kind === "mute_group") {
         return `• Metti *${target.name}* in modalità silenziosa`;
       }
+      if (op.kind === "send_group_welcome") {
+        return `• 📣 Invia messaggio di benvenuto in *${target.name}*:\n\n${op.messageText}`;
+      }
       return `• Attiva risposte e promemoria in *${target.name}*`;
     });
+
+    const sendsGroupMsg = operations.some((op) => op.kind === "send_group_welcome");
+    const footer = sendsGroupMsg
+      ? `✅ Rispondi *"confermo"* (o */confermo*) per applicare e inviare il messaggio nel gruppo, oppure *"annulla"* (o */annulla*) per annullare.`
+      : `✅ Rispondi *"confermo"* (o */confermo*) per applicare in silenzio, oppure *"annulla"* (o */annulla*) per annullare.`;
 
     return (
       `⚠️ *Conferma modifiche in staging — "${target.name}"*\n\n` +
       `${lines.join("\n")}\n\n` +
-      `✅ Rispondi *"confermo"* (o */confermo*) per applicare in silenzio, oppure *"annulla"* (o */annulla*) per annullare.`
+      footer
     );
   }
 
@@ -7160,12 +7236,13 @@ export class BotOrchestrator {
           this.listOrderedAdminMembers(target.id),
           this.repo.listHouseholds(target.id),
         ]);
-        const { operations, errors } = this.resolveAdminStagingLlmMutations({
+        const { operations, errors } = await this.resolveAdminStagingLlmMutations({
           target,
           commands: [{ command: "remove_member", memberSelector: subArg }],
           members,
           households,
           event,
+          now,
         });
         if (errors.length > 0 || operations.length === 0) {
           await adapter.sendDirectMessage(
@@ -7471,12 +7548,13 @@ export class BotOrchestrator {
                   this.listOrderedAdminMembers(targetGroup.id),
                   this.repo.listHouseholds(targetGroup.id),
                 ]);
-                const { operations, errors } = this.resolveAdminStagingLlmMutations({
+                const { operations, errors } = await this.resolveAdminStagingLlmMutations({
                   target: targetGroup,
                   commands,
                   members,
                   households,
                   event,
+                  now,
                 });
                 if (errors.length > 0 || operations.length === 0) {
                   const body =
@@ -7689,7 +7767,8 @@ export class BotOrchestrator {
               c.command === "remove_member" ||
               c.command === "set_municipality" ||
               c.command === "mute_group" ||
-              c.command === "unmute_group"
+              c.command === "unmute_group" ||
+              c.command === "send_group_welcome"
           );
 
           if (plan.understood && (readOnlyCmds.length > 0 || mutatingCmds.length > 0)) {
@@ -7745,12 +7824,13 @@ export class BotOrchestrator {
               return true;
             }
 
-            const { operations, errors } = this.resolveAdminStagingLlmMutations({
+            const { operations, errors } = await this.resolveAdminStagingLlmMutations({
               target: targetGroup,
               commands: mutatingCmds,
               members,
               households,
               event,
+              now,
             });
             if (errors.length > 0 || operations.length === 0) {
               const parts = [...readChunks];
@@ -7803,7 +7883,7 @@ export class BotOrchestrator {
           if (
             !plan.understood &&
             plan.clarificationQuestion &&
-            /\b(?:nucle[oi]|membr\w*|associ\w*|colleg\w*|scolleg\w*|dissoci\w*|esent\w*|grupp\w*|comun\w*|turn[oi]|calendari\w*)\b/i.test(
+            /\b(?:nucle[oi]|membr\w*|associ\w*|colleg\w*|scolleg\w*|dissoci\w*|esent\w*|grupp\w*|condomin\w*|comun\w*|turn[oi]|calendari\w*|benvenut\w*|messagg\w*|annunci\w*|attiv\w*|disattiv\w*|mut\w*|silenz\w*|staging)\b/i.test(
               trimmedDm
             )
           ) {
@@ -7839,12 +7919,43 @@ export class BotOrchestrator {
       }
 
       // E3d. Helpful admin staging syntax fallback instead of non-admin privacy block
-      if (
+      const isMemberStagingQuery =
         !event.media &&
         !WASTE_QUESTION_RE.test(trimmedDm) &&
         /\b(?:nucle[oi]|membr\w*|associ\w*|colleg\w*|scolleg\w*|dissoci\w*|esent\w*)\b/i.test(
           trimmedDm
-        )
+        );
+      if (isMemberStagingQuery) {
+        await this.repo.upsertAdminSilentStaging({
+          channel: event.channel,
+          adminUserId: event.senderId,
+          targetGroupId: targetGroup.id,
+          armedSilentJoin: false,
+          expiresAtIso,
+        });
+        await adapter.sendDirectMessage(
+          event.senderId,
+          `${resumedPrefix}${this.appendStagingPendingReminder(
+            `ℹ️ Non ho capito l'operazione sui membri per *${targetGroup.name}*.\n\n` +
+              `Esempi rapidi:\n` +
+              `• _mostrami i membri non associati_\n` +
+              `• _+39... è nel nucleo con Nome_\n` +
+              `• _Nome +39... è nel mio nucleo_\n` +
+              `• _esenta M4_ / _scollega M2_`,
+            targetGroup,
+            now
+          )}`
+        );
+        return true;
+      }
+
+      if (
+        !event.media &&
+        !WASTE_QUESTION_RE.test(trimmedDm) &&
+        !REGULATION_KEYWORD_RE.test(trimmedDm) &&
+        !DM_PUBLIC_COLLECTION_RE.test(trimmedDm) &&
+        !DM_BOT_MESSAGE_META_RE.test(trimmedDm) &&
+        /\b(?:grupp\w*|benvenut\w*|annunci\w*|staging)\b/i.test(trimmedDm)
       ) {
         await this.repo.upsertAdminSilentStaging({
           channel: event.channel,
@@ -7855,12 +7966,15 @@ export class BotOrchestrator {
         });
         await adapter.sendDirectMessage(
           event.senderId,
-          `${resumedPrefix}ℹ️ Non ho capito l'operazione sui membri per *${targetGroup.name}*.\n\n` +
-            `Esempi rapidi:\n` +
-            `• _mostrami i membri non associati_\n` +
-            `• _+39... è nel nucleo con Nome_\n` +
-            `• _Nome +39... è nel mio nucleo_\n` +
-            `• _esenta M4_ / _scollega M2_`
+          `${resumedPrefix}${this.appendStagingPendingReminder(
+            `ℹ️ Stai gestendo in modalità admin *${targetGroup.name}*.\n\n` +
+              `Ecco cosa puoi chiedermi qui in chat privata:\n` +
+              `• _manda un messaggio di benvenuto nel gruppo_\n` +
+              `• _attiva il gruppo_ / _metti il gruppo in silenzio_\n` +
+              `• _mostra membri_, _turni_, _stato_ o _link calendario_`,
+            targetGroup,
+            now
+          )}`
         );
         return true;
       }
